@@ -105,6 +105,17 @@ if (process.argv.includes('--doctor')) {
   (async () => {
     const checks = [];
     const ok = (name, pass, hint) => checks.push({ name, pass: !!pass, hint: hint || '' });
+    // Distro-aware install hints: Omarchy/Arch uses pacman, not Fedora's dnf (the old text was wrong there).
+    let osRelease = '';
+    try { osRelease = (await import('node:fs')).readFileSync('/etc/os-release', 'utf8'); } catch {}
+    const archLike = /^(ID|ID_LIKE)=.*\b(arch|omarchy)\b/mi.test(osRelease);
+    const fedoraLike = /^ID(_LIKE)?=.*\b(fedora|rhel|centos)\b/mi.test(osRelease);
+    const pm = archLike ? 'pacman -S' : fedoraLike ? 'dnf install' : 'apt install';
+    const pkg = (what) => archLike
+      ? `Install: ${pm} ${what === 'eng' ? 'tesseract tesseract-data-eng' : what === 'ara' ? 'tesseract tesseract-data-ara' : what}`
+      : fedoraLike
+        ? `Install: ${pm} ${what === 'eng' ? 'tesseract tesseract-langpack-eng' : what === 'ara' ? 'tesseract tesseract-langpack-ara' : what}`
+        : `Install: ${pm} ${what === 'eng' ? 'tesseract-ocr tesseract-ocr-eng' : what === 'ara' ? 'tesseract-ocr tesseract-ocr-ara' : what === 'tesseract' ? 'tesseract-ocr' : what}`;
     // AT-SPI accessibility
     try {
       const { execSync } = await import('node:child_process');
@@ -135,7 +146,7 @@ if (process.argv.includes('--doctor')) {
       try { execSync('command -v ydotool', { stdio: 'ignore' }); ydotool = true; } catch {}
       try { execSync('pgrep -x ydotoold', { stdio: 'ignore' }); daemon = true; } catch {}
       try { const fs = await import('node:fs'); fs.accessSync('/dev/uinput', fs.constants.W_OK); uinput = true; } catch {}
-      ok('ydotool installed', ydotool, 'Install ydotool (dnf install ydotool)');
+      ok('ydotool installed (optional fallback; the portal/libei path is primary)', ydotool, pkg('ydotool'));
       ok('ydotoold running', daemon, 'Start: systemctl --user enable --now ydotoold');
       ok('/dev/uinput writable', uinput, 'Add udev rule: echo \'KERNEL=="uinput", GROUP="input", MODE="0660"\' | sudo tee /etc/udev/rules.d/80-uinput.rules; sudo udevadm control --reload-rules');
     } catch (e) { ok('ydotool checks', false, e?.message); }
@@ -153,9 +164,10 @@ if (process.argv.includes('--doctor')) {
       let t = false, eng = false, ara = false;
       try { execSync('command -v tesseract', { stdio: 'ignore' }); t = true; } catch {}
       try { const out = execSync('tesseract --list-langs 2>/dev/null', { encoding: 'utf8' }); eng = /eng/.test(out); ara = /ara/.test(out); } catch {}
-      ok('tesseract installed', t, 'Install: dnf install tesseract');
-      ok('tesseract eng language data', eng, 'Install: dnf install tesseract-langpack-eng');
-      ok('tesseract ara language data', ara, 'Install: dnf install tesseract-langpack-ara');
+      ok('tesseract installed', t, pkg('tesseract'));
+      ok('tesseract eng language data', eng, pkg('eng'));
+      // Arabic is optional: English OCR must not be reported as broken when only ara is missing.
+      ok('tesseract ara language data (optional)', true, ara ? '' : pkg('ara'));
     } catch (e) { ok('tesseract checks', false, e?.message); }
     // env
     ok('DBUS_SESSION_BUS_ADDRESS set', !!process.env.DBUS_SESSION_BUS_ADDRESS, 'Export DBUS_SESSION_BUS_ADDRESS in the sidecar environment');
@@ -163,7 +175,7 @@ if (process.argv.includes('--doctor')) {
     ok('YDOTOOL_SOCKET set (optional)', true, process.env.YDOTOOL_SOCKET ? process.env.YDOTOOL_SOCKET : 'Not set; ydotool uses its default socket');
     // Wayland note
     console.log('Wayland:', !!process.env.WAYLAND_DISPLAY);
-    console.log('Global input requires ydotool/libei/portal; GNOME may show a permission prompt.');
+    console.log('Global input uses the libei/portal path (primary) or ydotool; Wayland compositors (GNOME, Hyprland, KDE) may show a permission prompt.');
     for (const c of checks) console.log(`${c.pass ? 'PASS' : 'FAIL'}: ${c.name}${c.pass ? '' : ' -- ' + c.hint}`);
     const failed = checks.filter(c => !c.pass).length;
     process.exit(failed ? 1 : 0);

@@ -1,0 +1,272 @@
+// Proactive Agent (V2.6): Analyzes context and suggests/performs proactive actions.
+import { getEpisodicMemory } from '../memory/episodic.mjs';
+import { getSemanticMemory } from '../memory/semantic.mjs';
+import { getProactiveScheduler } from './scheduler.mjs';
+
+export class ProactiveAgent {
+  constructor(opts = {}) {
+    this.episodic = getEpisodicMemory(opts.episodic);
+    this.semantic = getSemanticMemory(opts.semantic);
+    this.scheduler = getProactiveScheduler(opts.scheduler);
+    this.enabled = opts.enabled !== false;
+    this.suggestionThreshold = opts.suggestionThreshold || 0.7;
+    this.maxSuggestions = opts.maxSuggestions || 3;
+  }
+
+  async initialize() {
+    await this.episodic.initialize();
+    await this.semantic.initialize();
+    await this.scheduler.initialize();
+  }
+
+  // Analyze current context and generate proactive suggestions
+  async analyzeContext(context = {}) {
+    if (!this.enabled) return { suggestions: [] };
+
+    const suggestions = [];
+    const now = Date.now();
+
+    // 1. Check for recurring patterns in episodic memory
+    const patternSuggestions = await this.detectPatterns(context);
+    suggestions.push(...patternSuggestions);
+
+    // 2. Check for time-based suggestions
+    const timeSuggestions = this.generateTimeBasedSuggestions(context);
+    suggestions.push(...timeSuggestions);
+
+    // 3. Check for memory-based suggestions
+    const memorySuggestions = await this.generateMemorySuggestions(context);
+    suggestions.push(...memorySuggestions);
+
+    // 4. Check for semantic knowledge suggestions
+    const knowledgeSuggestions = await this.generateKnowledgeSuggestions(context);
+    suggestions.push(...knowledgeSuggestions);
+
+    // Sort by confidence and limit
+    suggestions.sort((a, b) => b.confidence - a.confidence);
+    return { suggestions: suggestions.slice(0, this.maxSuggestions) };
+  }
+
+  async detectPatterns(context) {
+    const suggestions = [];
+    const recent = await this.episodic.retrieve('', {
+      limit: 100,
+      since: Date.now() - 7 * 86400000, // Last week
+    });
+
+    // Group by time of day
+    const byHour = {};
+    for (const episode of recent) {
+      const hour = new Date(episode.timestamp).getHours();
+      byHour[hour] = (byHour[hour] || 0) + 1;
+    }
+
+    // Find most active hours
+    const currentHour = new Date().getHours();
+    if (byHour[currentHour] && byHour[currentHour] > 5) {
+      suggestions.push({
+        type: 'pattern',
+        title: 'Recurring activity detected',
+        description: `You often work around this time (${byHour[currentHour]} sessions this week)`,
+        action: 'continue_work',
+        confidence: Math.min(0.9, byHour[currentHour] / 20),
+        metadata: { hour: currentHour, count: byHour[currentHour] },
+      });
+    }
+
+    // Find recurring tool sequences
+    const sequences = this.findToolSequences(recent);
+    for (const seq of sequences) {
+      if (seq.count > 3) {
+        suggestions.push({
+          type: 'workflow',
+          title: 'Recurring workflow detected',
+          description: `You often run: ${seq.tools.join(' → ')}`,
+          action: 'suggest_skill',
+          confidence: Math.min(0.8, seq.count / 10),
+          metadata: { tools: seq.tools, count: seq.count },
+        });
+      }
+    }
+
+    return suggestions;
+  }
+
+  findToolSequences(episodes) {
+    const sequences = new Map();
+    for (const episode of episodes) {
+      if (episode.metadata?.toolSequence) {
+        const key = episode.metadata.toolSequence.join('|');
+        const existing = sequences.get(key) || { tools: episode.metadata.toolSequence, count: 0 };
+        existing.count++;
+        sequences.set(key, existing);
+      }
+    }
+    return Array.from(sequences.values()).sort((a, b) => b.count - a.count).slice(0, 5);
+  }
+
+  generateTimeBasedSuggestions(context) {
+    const suggestions = [];
+    const now = new Date();
+    const hour = now.getHours();
+    const day = now.getDay(); // 0 = Sunday
+
+    // Morning routine
+    if (hour >= 8 && hour <= 10) {
+      suggestions.push({
+        type: 'routine',
+        title: 'Morning planning',
+        description: 'Would you like to review your schedule and priorities for today?',
+        action: 'show_schedule',
+        confidence: 0.6,
+        metadata: { time: 'morning' },
+      });
+    }
+
+    // End of day
+    if (hour >= 17 && hour <= 19) {
+      suggestions.push({
+        type: 'routine',
+        title: 'End of day wrap-up',
+        description: 'Summarize today\'s progress and plan tomorrow?',
+        action: 'daily_summary',
+        confidence: 0.7,
+        metadata: { time: 'evening' },
+      });
+    }
+
+    // Weekend planning
+    if (day === 0 || day === 6) {
+      suggestions.push({
+        type: 'routine',
+        title: 'Weekly review',
+        description: 'Review this week\'s accomplishments and plan next week?',
+        action: 'weekly_review',
+        confidence: 0.5,
+        metadata: { time: 'weekend' },
+      });
+    }
+
+    return suggestions;
+  }
+
+  async generateMemorySuggestions(context) {
+    const suggestions = [];
+    const stats = await this.episodic.stats();
+
+    // Memory cleanup suggestion
+    if (stats.total > 5000) {
+      suggestions.push({
+        type: 'maintenance',
+        title: 'Memory cleanup recommended',
+        description: `You have ${stats.total} memories. Consider archiving old entries.`,
+        action: 'compress_memory',
+        confidence: 0.6,
+        metadata: { totalMemories: stats.total },
+      });
+    }
+
+    // Unconsolidated memories
+    if (stats.total - stats.compressed > 100) {
+      suggestions.push({
+        type: 'maintenance',
+        title: 'Knowledge consolidation available',
+        description: 'New memories can be consolidated into searchable knowledge.',
+        action: 'consolidate_memory',
+        confidence: 0.5,
+        metadata: { unconsolidated: stats.total - stats.compressed },
+      });
+    }
+
+    return suggestions;
+  }
+
+  async generateKnowledgeSuggestions(context) {
+    const suggestions = [];
+    const stats = await this.semantic.stats();
+
+    if (stats.entities > 0 && stats.entities < 10) {
+      suggestions.push({
+        type: 'knowledge',
+        title: 'Build your knowledge base',
+        description: 'Add more entities and relationships to improve proactive suggestions.',
+        action: 'add_knowledge',
+        confidence: 0.4,
+        metadata: { entityCount: stats.entities },
+      });
+    }
+
+    return suggestions;
+  }
+
+  // Create a proactive task from a suggestion
+  async createProactiveTask(suggestion) {
+    const taskDef = {
+      name: `proactive_${suggestion.type}_${Date.now()}`,
+      description: suggestion.description,
+      schedule: this.suggestionToSchedule(suggestion),
+      action: { tool: suggestion.action, args: suggestion.metadata || {} },
+      conditions: this.suggestionToConditions(suggestion),
+    };
+    return this.scheduler.createTask(taskDef);
+  }
+
+  suggestionToSchedule(suggestion) {
+    switch (suggestion.type) {
+      case 'routine':
+        return '@daily';
+      case 'maintenance':
+        return '@every 1h';
+      case 'pattern':
+        return '@every 30m';
+      default:
+        return '@every 1h';
+    }
+  }
+
+  suggestionToConditions(suggestion) {
+    const conditions = [];
+    if (suggestion.metadata?.time === 'morning') {
+      conditions.push({ type: 'time_range', start: 8, end: 10 });
+    }
+    if (suggestion.metadata?.time === 'evening') {
+      conditions.push({ type: 'time_range', start: 17, end: 19 });
+    }
+    return conditions;
+  }
+
+  // Record tool usage for pattern detection
+  async recordToolUsage(toolName, args, result, context = {}) {
+    await this.episodic.store({
+      type: 'tool_usage',
+      content: `Used ${toolName}`,
+      metadata: {
+        tool: toolName,
+        args,
+        result: result ? 'success' : 'failure',
+        toolSequence: context.toolSequence,
+      },
+      tags: ['tool_usage', toolName],
+    });
+  }
+
+  // Get agent status
+  getStatus() {
+    return {
+      enabled: this.enabled,
+      scheduler: this.scheduler.getStats(),
+    };
+  }
+}
+
+let defaultAgent = null;
+export function getProactiveAgent(opts = {}) {
+  if (!defaultAgent) defaultAgent = new ProactiveAgent(opts);
+  return defaultAgent;
+}
+
+export async function initializeProactiveAgent(opts = {}) {
+  const agent = getProactiveAgent(opts);
+  await agent.initialize();
+  return agent;
+}

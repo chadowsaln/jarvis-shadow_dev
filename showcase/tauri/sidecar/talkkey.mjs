@@ -21,7 +21,7 @@ export const talkKeyState = ({ key = '', voiceOn = false, ready = false, error =
   const hint = !voiceOn ? 'Turn on Voice control first.'
     : !ready ? 'Download the voice model first.'
       : error ? `Another app already uses ${error}. Clear it to pick another key.`
-        : !hotkeys ? (key ? `In your desktop's Keyboard Shortcuts settings, bind ${key} to “Talk to me” below.` : 'On Wayland, choose a key in your desktop Keyboard Shortcuts settings and bind it to “Talk to me” below.')
+        : !hotkeys ? (key ? `In your desktop's Keyboard Shortcuts settings (Hyprland: add a bindkey line to ~/.config/hypr/hyprland.conf), bind ${key} to “Talk to me” below.` : 'On Wayland, choose a key in your desktop Keyboard Shortcuts settings (Hyprland: ~/.config/hypr/hyprland.conf) and bind it to “Talk to me” below.')
           : key ? `Hold ${key} to talk; release to send.`
             : 'Choose a function key to start listening hands-free; hold to talk, release to send.';
   // Voice off is a state, not an instruction: the switch is off, so say what that means rather than "hold the keys".

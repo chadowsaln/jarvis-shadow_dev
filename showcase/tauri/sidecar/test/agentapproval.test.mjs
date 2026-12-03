@@ -388,15 +388,17 @@ const press = (request, decision, now = Date.now()) => answerFor(request, decisi
   const memoryWrites = ['remember_commitment', 'update_commitment', 'forget_fact'];
   const shell = ['run_command', 'run_diagnostic', 'list_commitments'];
   const nativeHands = process.platform === 'darwin' || process.env.ROAMIES_HANDS ? ['act_in_app', 'list_windows', 'read_window'] : [];
-  const linuxNative = process.platform === 'linux' ? ['linux_capture_screen', 'linux_click_element', 'linux_find_element', 'linux_focus_window', 'linux_list_apps', 'linux_list_windows', 'linux_move_mouse', 'linux_ocr', 'linux_press_key', 'linux_set_text', 'linux_type_text'] : [];
+  const linuxNative = process.platform === 'linux' ? ['linux_capture_screen', 'linux_click_element', 'linux_find_element', 'linux_focus_window', 'linux_list_apps', 'linux_list_windows', 'linux_move_mouse', 'linux_ocr', 'linux_press_key', 'linux_set_text', 'linux_type_text', 'linux_locate', 'linux_windows'] : [];
   // Batch 2-5: the desktop adapter tools. Reading windows/monitors/clipboard observes; clicking, typing, dragging,
   // scrolling and window control are actions within the default grant; quitting an app, deleting files, killing processes
   // or running skills are sensitive and ask.
   const readOnlyDesktop = ['clipboard_read', 'monitors', 'process_list', 'scheduled_tasks_list', 'screen_look', 'window_list'];
-  const trustedDesktop = ['browser_interact', 'cancel_scheduled_task', 'clipboard_write', 'desktop_click', 'desktop_drag', 'desktop_key', 'desktop_type', 'execute_plan', 'schedule_task', 'volume_control', 'window_control'];
+  const trustedDesktop = ['cancel_scheduled_task', 'clipboard_write', 'desktop_click', 'desktop_drag', 'desktop_key', 'desktop_type', 'execute_plan', 'schedule_task', 'volume_control', 'window_control'];
   const assistDesktop = ['desktop_scroll'];
   const sensitiveDesktop = ['app_quit', 'delete_file', 'process_kill', 'skill_run'];
-  const expected = [...desktop, ...memoryWrites, ...shell, ...nativeHands, ...linuxNative, ...readOnly, ...observeAsk, ...mutating, ...readOnlyDesktop, ...trustedDesktop, ...assistDesktop, ...sensitiveDesktop].sort();
+  const desktopControl = ['linux_act'];
+  const browserControl = ['browser_interact'];
+  const expected = [...desktop, ...memoryWrites, ...shell, ...nativeHands, ...linuxNative, ...readOnly, ...observeAsk, ...mutating, ...readOnlyDesktop, ...trustedDesktop, ...assistDesktop, ...sensitiveDesktop, ...desktopControl, ...browserControl].sort();
   assert.deepEqual(names, expected, 'every tool is offered, and only the reviewed ones');
   // The desktop operator's own verbs are reachable at the default grant (trusted).
   for (const n of ['open', 'take_screenshot', 'draw', 'read_file']) {
@@ -433,6 +435,12 @@ const press = (request, decision, now = Date.now()) => answerFor(request, decisi
     assert.ok(t, `${n} offered`);
     assert.equal(defaultToolPermission(t).level, 'trusted', `${n} is trusted-level`);
     assert.equal(defaultToolPermission(t).requiresApproval, false, `${n} needs no approval at trusted`);
+  }
+  for (const n of browserControl) {
+    const t = rt.tools.find((x) => x.name === n);
+    assert.ok(t, `${n} offered`);
+    assert.equal(defaultToolPermission(t).level, 'browser_control', `${n} is browser_control-level`);
+    assert.equal(defaultToolPermission(t).requiresApproval, false, `${n} needs no approval at browser_control`);
   }
   for (const n of assistDesktop) {
     const t = rt.tools.find((x) => x.name === n);

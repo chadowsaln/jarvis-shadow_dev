@@ -57,7 +57,7 @@ export async function detectTesseract() {
   // which/command -v not guaranteed; try --version directly
   const v = await run('tesseract', ['--version']);
   if (v.err && v.err.code === 'ENOENT') {
-    return (tesseractCache = { ok: false, reason: 'Local OCR (tesseract) is not installed. Install the `tesseract-ocr` package (and language packs like `tesseract-ocr-ara`/`tesseract-ocr-eng` for Arabic/English) to enable text extraction.' });
+    return (tesseractCache = { ok: false, reason: 'Local OCR (tesseract) is not installed. Install tesseract and the Arabic/English language data with your distribution\'s package manager (Arch: `pacman -S tesseract tesseract-data-ara tesseract-data-eng`; Debian/Ubuntu: `apt install tesseract-ocr tesseract-ocr-ara tesseract-ocr-eng`; Fedora: `dnf install tesseract tesseract-langpack-ara tesseract-langpack-eng`).' });
   }
   const text = `${v.stdout}\n${v.stderr}`.trim();
   const m = /tesseract\s+([0-9.]+)/i.exec(text);

@@ -21,7 +21,8 @@ import { CATEGORIES, formatMemories, memoryDelete, memoryList, memorySave, memor
 import { createPlan, validatePlan, updateStep, refreshPlan } from './agentcore/planner.mjs';
 import { getSkillRegistry } from './skills/registry.mjs';
 import { getBrowserAutomation } from './browser-intelligence/automation.mjs';
-import { getTaskScheduler } from './proactive/scheduler.mjs';
+import { getBrowserIntelligence, getPlaywrightAdapter, getBrowserSessionManager } from './browser-intelligence/index.mjs';
+import { getProactiveScheduler } from './proactive/scheduler.mjs';
 
 const HOME = os.homedir();
 export const expand = (p) => path.resolve(String(p).replace(/^~(?=$|\/|\\)/, HOME));
@@ -1574,6 +1575,131 @@ A drawing stays until the user clears it or the window changes; your next drawin
           }
         },
       },
+      {
+        name: 'linux_act',
+        description: 'Click, type into, or send keys to an accessible UI element on Linux. Finds the element by criteria (role, name, etc.), then performs the action using AT-SPI2 actions or input simulation.',
+        parameters: z.object({
+          action: z.enum(['click', 'type', 'press_key', 'hotkey']).describe('Action to perform'),
+          role: z.string().optional(),
+          name: z.string().optional(),
+          description: z.string().optional(),
+          states: z.array(z.string()).optional(),
+          attributes: z.array(z.string()).optional(),
+          applicationName: z.string().optional(),
+          index: z.number().int().optional(),
+          text: z.string().optional().describe('Text to type (for action=type)'),
+          key: z.string().optional().describe('Key to press (for action=press_key)'),
+          modifiers: z.array(z.string()).optional().describe('Modifiers for hotkey'),
+          button: z.enum(['left', 'right', 'middle']).optional().default('left'),
+        }),
+        permission: { level: 'desktop_control', requiresApproval: false, description: 'Click, type, or send keys to a UI element on Linux' },
+        execute: async (args, ctx) => {
+          const driver = await getSharedATSPIDriver();
+          const { getInputSimulator } = await import('./computer-control/input-simulation.mjs');
+          const input = await getInputSimulator();
+          const focused = await driver.getFocusedApplication();
+          if (focused?.name) {
+            const verdict = checkLinuxInputTarget(focused.name);
+            if (verdict?.level === BLOCK) throw new Error(verdict.reason);
+          }
+          const element = await driver.findElement(args);
+          if (element?.applicationName) {
+            const everdict = checkLinuxInputTarget(element.applicationName);
+            if (everdict?.level === BLOCK) throw new Error(everdict.reason);
+          }
+          if (!element) throw new Error('Element not found');
+          if (isRiskyClick(element.name) && !(await confirm(`Click "${element.name}"? It could delete, pay, send or sign out.`, ctx))) {
+            throw new Error(`${userName} said no, so I didn't click "${element.name}".`);
+          }
+          const noOffsets = !!process.env.WAYLAND_DISPLAY || /wayland/i.test(process.env.XDG_SESSION_TYPE || '');
+          const own = element.actions?.find((a) => /^(click|press|activate|do[-_]default)$/i.test(a));
+          if (args.action === 'click') {
+            if ((args.button || 'left') === 'left' && own && (noOffsets || !element.coordinates)) {
+              const done = await driver.doAction(element, own);
+              return `Clicked ${element.role} "${element.name}" through its own accessibility action (${done.action}); the pointer was not moved.`;
+            }
+            if (!element.coordinates) throw new Error('Element has no coordinates');
+            const centerX = element.coordinates.x + element.coordinates.width / 2;
+            const centerY = element.coordinates.y + element.coordinates.height / 2;
+            await input.click(centerX, centerY, args.button || 'left');
+            return `Clicked ${element.role} "${element.name}" at ${centerX},${centerY}`;
+          }
+          if (args.action === 'type') {
+            if (!args.text) throw new Error('text is required for action=type');
+            if (element.coordinates) {
+              const centerX = element.coordinates.x + element.coordinates.width / 2;
+              const centerY = element.coordinates.y + element.coordinates.height / 2;
+              await input.click(centerX, centerY, 'left');
+            }
+            await input.type(args.text);
+            return `Typed ${args.text.length} characters into ${element.role} "${element.name}"`;
+          }
+          if (args.action === 'press_key') {
+            if (!args.key) throw new Error('key is required for action=press_key');
+            await input.press(args.key);
+            return `Pressed ${args.key}`;
+          }
+          if (args.action === 'hotkey') {
+            if (!args.key) throw new Error('key is required for action=hotkey');
+            await input.hotkey(args.modifiers || [], args.key);
+            return `Pressed ${(args.modifiers || []).join('+')}${args.modifiers?.length ? '+' : ''}${args.key}`;
+          }
+          throw new Error(`Unknown action: ${args.action}`);
+        },
+      },
+      {
+        name: 'linux_locate',
+        description: 'Find an accessible UI element on Linux by role, name, description, states, or attributes. Returns element path, bounds, actions, and properties. Alias for linux_find_element with simpler output.',
+        parameters: z.object({
+          role: z.string().optional().describe('AT-SPI role, e.g., ROLE_PUSH_BUTTON, ROLE_TEXT, ROLE_COMBO_BOX'),
+          name: z.string().optional().describe('Element name (partial match, case-insensitive)'),
+          description: z.string().optional().describe('Element description'),
+          states: z.array(z.string()).optional().describe('Required states, e.g., STATE_VISIBLE, STATE_ENABLED'),
+          attributes: z.array(z.string()).optional().describe('Required attributes as key=value pairs, e.g. ["class=button"]'),
+          applicationName: z.string().optional().describe('Limit search to this application'),
+          index: z.number().int().optional().describe('Nth match (0-based)'),
+        }),
+        permission: { level: 'observe', requiresApproval: false, description: 'Find accessible UI element on Linux' },
+        execute: async (criteria) => {
+          const driver = await getSharedATSPIDriver();
+          const elements = await driver.findElements(criteria);
+          if (!elements.length) return 'No matching elements found.';
+          return elements.map((el, i) =>
+            `${i}. ${el.role}: "${el.name}" @ ${el.coordinates ? `${el.coordinates.x},${el.coordinates.y} ${el.coordinates.width}x${el.coordinates.height}` : 'no bounds'} actions: [${el.actions.join(', ')}] path: ${el.path}`
+          ).join('\n');
+        },
+      },
+      {
+        name: 'linux_windows',
+        description: 'List open windows on Linux via D-Bus (org.gnome.Shell, org.kde.KWin). Returns window title, app name, bounds, and states.',
+        parameters: z.object({}),
+        permission: { level: 'observe', requiresApproval: false, description: 'List open windows on Linux via D-Bus' },
+        execute: async () => {
+          const { createDBusIntegration } = await import('./computer-control/dbus-integration.mjs');
+          const dbus = await createDBusIntegration();
+          try {
+            await dbus.connect();
+            const windows = await dbus.listWindows();
+            return windows.length
+              ? windows.map(w => `${w.appName || w.app || '?'}: ${w.title || '(untitled)'} @ ${w.bounds ? `${w.bounds.x},${w.bounds.y} ${w.bounds.width}x${w.bounds.height}` : 'no bounds'} [${(w.states || []).join(', ')}]`).join('\n')
+              : 'No windows found via D-Bus.';
+          } catch (e) {
+            // Fallback to AT-SPI2
+            const { createATSPIDriver } = await import('./computer-control/atspi-adapter.mjs');
+            const driver = await createATSPIDriver();
+            try {
+              const windows = await driver.getWindowList();
+              return windows.length
+                ? windows.map(w => `${w.appName}: ${w.title} @ ${w.bounds.x},${w.bounds.y} ${w.bounds.width}x${w.bounds.height} [${w.states.join(', ')}]`).join('\n')
+                : 'No windows found.';
+            } finally {
+              await driver.disconnect();
+            }
+          } finally {
+            await dbus.disconnect().catch(() => {});
+          }
+        },
+      },
     ] : []),
     // Desktop adapter tools (Batch 2): the missing input, window, app, monitor and clipboard verbs.
     // Input is trusted (it can click/type anywhere the user may already), clipboard read is observe,
@@ -2014,50 +2140,93 @@ A drawing stays until the user clears it or the window changes; your next drawin
     },
     {
       name: 'browser_interact',
-      description: `Perform active browser automation via Chrome DevTools Protocol on system Chromium/Brave (trusted). Supports navigate, click, fill inputs, extract text, evaluate script, take screenshots, and close browser. Does not bypass logins or security protections.`,
+      description: `Perform active browser automation via Playwright on system Chromium/Brave (trusted). Supports navigate, click, fill inputs, extract text, evaluate script, take screenshots, and close browser. Does not bypass logins or security protections. Uses persistent browser profile for authenticated sessions.`,
       parameters: z.object({
-        action: z.enum(['navigate', 'click', 'fill', 'screenshot', 'evaluate', 'text', 'close']).describe('The browser automation action to perform.'),
+        action: z.enum(['navigate', 'click', 'fill', 'screenshot', 'evaluate', 'text', 'close', 'wait_for_selector', 'hover', 'scroll', 'select_option', 'get_accessibility_tree', 'find_elements']).describe('The browser automation action to perform.'),
         url: z.string().optional().describe('URL to navigate to (required for action: navigate).'),
-        selector: z.string().optional().describe('CSS selector of the target element (for click, fill, text).'),
+        selector: z.string().optional().describe('CSS selector of the target element (for click, fill, text, hover, scroll).'),
         value: z.string().optional().describe('Text value to fill into the input (for action: fill).'),
         expression: z.string().optional().describe('JavaScript expression to evaluate (for action: evaluate).'),
+        options: z.object({}).optional().describe('Additional options for the action.'),
       }),
-      permission: { level: 'trusted', requiresApproval: false, description: 'Interact with automated browser page' },
-      execute: async ({ action, url, selector, value, expression }) => {
-        const automation = getBrowserAutomation();
+      permission: { level: 'browser_control', requiresApproval: false, description: 'Interact with automated browser page via Playwright' },
+      execute: async ({ action, url, selector, value, expression, options = {} }) => {
+        const intelligence = getBrowserIntelligence();
+        const pw = getPlaywrightAdapter();
+
         if (action === 'navigate') {
           if (!url) throw new Error('url is required for navigate action.');
           const v = checkFetch(String(url));
           if (v.level === 'block') throw new Error(v.reason || 'That URL cannot be opened.');
-          const res = await automation.navigate(v.url);
-          return { ok: true, action, url: v.url, frameId: res.frameId };
+          if (!pw.isRunning()) await pw.launch({ headless: options.headless !== false });
+          const res = await pw.navigate(url, options);
+          return { ok: true, action, url: v.url, ...res };
         }
         if (action === 'click') {
           if (!selector) throw new Error('selector is required for click action.');
-          const res = await automation.click(selector);
-          return { ok: true, action, selector, clicked: res };
+          if (!pw.isRunning()) await pw.launch();
+          const res = await pw.click(selector, options);
+          return { ok: true, action, selector, ...res };
         }
         if (action === 'fill') {
           if (!selector) throw new Error('selector is required for fill action.');
-          const res = await automation.fill(selector, value ?? '');
-          return { ok: true, action, selector, filled: res };
+          if (!pw.isRunning()) await pw.launch();
+          const res = await pw.type(selector, value ?? '', options);
+          return { ok: true, action, selector, ...res };
         }
         if (action === 'text') {
-          const text = await automation.getText(selector || 'body');
+          if (!pw.isRunning()) await pw.launch();
+          const text = await pw.getText(selector || 'body');
           return { ok: true, action, selector: selector || 'body', text: text.slice(0, 5000) };
         }
         if (action === 'screenshot') {
-          const res = await automation.captureScreenshot();
-          return { ok: true, action, format: 'png', base64: res.base64.slice(0, 100) + '...' };
+          if (!pw.isRunning()) await pw.launch();
+          const res = await pw.screenshot(options);
+          return { ok: true, action, format: 'png', base64: res.base64 };
         }
         if (action === 'evaluate') {
           if (!expression) throw new Error('expression is required for evaluate action.');
-          const res = await automation.evaluate(expression);
+          if (!pw.isRunning()) await pw.launch();
+          const res = await pw.evaluate(expression);
           return { ok: true, action, result: res };
         }
         if (action === 'close') {
-          await automation.close();
+          await pw.close();
           return { ok: true, action, closed: true };
+        }
+        if (action === 'wait_for_selector') {
+          if (!selector) throw new Error('selector is required for wait_for_selector action.');
+          if (!pw.isRunning()) await pw.launch();
+          const res = await pw.waitForSelector(selector, options);
+          return { ok: true, action, selector, ...res };
+        }
+        if (action === 'hover') {
+          if (!selector) throw new Error('selector is required for hover action.');
+          if (!pw.isRunning()) await pw.launch();
+          const res = await pw.hover(selector);
+          return { ok: true, action, selector, ...res };
+        }
+        if (action === 'scroll') {
+          if (!pw.isRunning()) await pw.launch();
+          const res = await pw.scroll(selector, options.deltaX || 0, options.deltaY || 0);
+          return { ok: true, action, selector, ...res };
+        }
+        if (action === 'select_option') {
+          if (!selector) throw new Error('selector is required for select_option action.');
+          if (!value) throw new Error('value is required for select_option action.');
+          if (!pw.isRunning()) await pw.launch();
+          const res = await pw.selectOption(selector, value);
+          return { ok: true, action, selector, value, ...res };
+        }
+        if (action === 'get_accessibility_tree') {
+          if (!pw.isRunning()) await pw.launch();
+          const res = await pw.getAccessibilityTree(options.rootSelector);
+          return { ok: true, action, ...res };
+        }
+        if (action === 'find_elements') {
+          if (!pw.isRunning()) await pw.launch();
+          const res = await pw.findElements(options.criteria || {});
+          return { ok: true, action, ...res };
         }
         throw new Error(`Unsupported browser action: ${action}`);
       },
@@ -2736,17 +2905,18 @@ A drawing stays until the user clears it or the window changes; your next drawin
       }),
       permission: { level: 'trusted', requiresApproval: false, description: 'Schedule a background assistant task' },
       execute: async ({ description, intervalSeconds, runOnceAt }) => {
-        const scheduler = getTaskScheduler();
-        const res = scheduler.scheduleTask({
+        const scheduler = getProactiveScheduler();
+        await scheduler.initialize();
+        const schedule = intervalSeconds ? `@every ${intervalSeconds}s` : (runOnceAt ? `@once ${runOnceAt}` : '@every 1h');
+        const res = scheduler.createTask({
           description,
-          intervalSeconds,
-          runOnceAt,
+          schedule,
           action: async () => {
             ui({ kind: 'proactive', message: `Scheduled task fired: ${description}`, at: Date.now() });
             return { executed: true, description };
           },
         });
-        return `Task scheduled successfully [${res.taskId}], next run: ${res.nextRun}`;
+        return `Task scheduled successfully [${res.id}], next run: ${res.nextRun}`;
       },
     },
     {
@@ -2755,10 +2925,11 @@ A drawing stays until the user clears it or the window changes; your next drawin
       parameters: z.object({}),
       permission: { level: 'observe', requiresApproval: false, description: 'List scheduled tasks' },
       execute: async () => {
-        const scheduler = getTaskScheduler();
+        const scheduler = getProactiveScheduler();
+        await scheduler.initialize();
         const tasks = scheduler.listTasks();
         if (!tasks.length) return 'No scheduled tasks.';
-        return tasks.map((t) => `[${t.id}] ${t.description} (status: ${t.status}, runs: ${t.runsCount}, next: ${t.nextRun || 'none'})`).join('\n');
+        return tasks.map((t) => `[${t.id}] ${t.description} (enabled: ${t.enabled}, runs: ${t.runCount}, next: ${t.nextRun || 'none'})`).join('\n');
       },
     },
     {
@@ -2769,9 +2940,10 @@ A drawing stays until the user clears it or the window changes; your next drawin
       }),
       permission: { level: 'trusted', requiresApproval: false, description: 'Cancel a scheduled task' },
       execute: async ({ taskId }) => {
-        const scheduler = getTaskScheduler();
-        const res = scheduler.cancelTask(taskId);
-        if (!res.ok) return `Could not cancel task: ${res.error}`;
+        const scheduler = getProactiveScheduler();
+        await scheduler.initialize();
+        const res = await scheduler.deleteTask(taskId);
+        if (!res) return `Could not cancel task: not found`;
         return `Cancelled scheduled task ${taskId}.`;
       },
     },

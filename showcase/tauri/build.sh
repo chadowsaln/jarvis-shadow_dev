@@ -38,5 +38,7 @@ if [ "$(uname)" = "Darwin" ] && [ -z "${APPLE_SIGNING_IDENTITY:-}" ]; then
   export APPLE_SIGNING_IDENTITY="${APPLE_SIGNING_IDENTITY:--}"
 fi
 # ./build.sh release --target <triple> builds for one target (used by the release workflow).
+# Release bundles go through the Tauri CLI (`cargo tauri build`). If it is not installed yet, install it once with
+# `cargo install tauri-cli --version "^2"` (or add `tauri-cli = "=2.12.5"` under [dev-dependencies] in Cargo.toml).
 MODE="${1:-}"; [ $# -gt 0 ] && shift
 if [ "$MODE" = "dev" ]; then cargo build; else cargo tauri build ${TAURI_BUNDLES:+--bundles $TAURI_BUNDLES} "$@"; fi

@@ -147,3 +147,42 @@ export async function getDBusIntegration() {
 }
 export { DBusIntegration };
 export { fileUriPath };
+
+// Window listing via D-Bus (GNOME Shell / KWin)
+async function listWindowsViaDBus(bus) {
+  // Try GNOME Shell first
+  try {
+    const obj = await bus.getProxyObject('org.gnome.Shell', '/org/gnome/Shell');
+    const iface = obj.getInterface('org.gnome.Shell');
+    const windows = await iface.GetWindows();
+    // windows is an array of arrays: [id, title, app, x, y, width, height, states...]
+    return (windows || []).map(w => ({
+      id: String(w[0]),
+      title: String(w[1] || ''),
+      appName: String(w[2] || ''),
+      bounds: { x: Number(w[3] || 0), y: Number(w[4] || 0), width: Number(w[5] || 0), height: Number(w[6] || 0) },
+      states: (w[7] || []).map(String),
+    }));
+  } catch {}
+  // Try KWin
+  try {
+    const obj = await bus.getProxyObject('org.kde.KWin', '/org/kde/KWin');
+    const iface = obj.getInterface('org.kde.KWin');
+    const windows = await iface.getWindows();
+    // KWin returns array of objects
+    return (windows || []).map(w => ({
+      id: String(w.id || ''),
+      title: String(w.title || ''),
+      appName: String(w.resourceClass || w.resourceName || ''),
+      bounds: { x: Number(w.x || 0), y: Number(w.y || 0), width: Number(w.width || 0), height: Number(w.height || 0) },
+      states: Array.isArray(w.states) ? w.states.map(String) : [],
+    }));
+  } catch {}
+  return [];
+}
+
+// Add listWindows method to DBusIntegration prototype
+DBusIntegration.prototype.listWindows = async function() {
+  if (!this.bus) await this.connect();
+  return listWindowsViaDBus(this.bus);
+};

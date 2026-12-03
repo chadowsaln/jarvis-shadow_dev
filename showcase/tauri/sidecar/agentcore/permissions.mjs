@@ -6,12 +6,20 @@ import { createHash } from 'node:crypto';
 // Five-level permission model. Levels are ordered 0..4; a grant only ever satisfies
 // requirements at or below it. There is no implicit or default grant: host code must
 // pass `grantedLevel` explicitly or every tool call is denied.
+// Extended levels for V2.2+ (browser, desktop, skills, workflows).
 export const PERMISSION_LEVEL = Object.freeze({
   observe: 'observe',               // 0 - read-only, no side effects
   assist: 'assist',                 // 1 - reversible, low-impact local actions
   trusted: 'trusted',               // 2 - user-visible writes with limited scope
   sensitive: 'sensitive',           // 3 - sensitive or broad-scope actions, needs approval
-  administrative: 'administrative', // 4 - system-level / destructive (not used in this batch)
+  administrative: 'administrative', // 4 - system-level / destructive
+  // Extended levels (V2.2+). They keep their own names in metadata, but rank at the nearest base
+  // level so a normal `trusted` grant still reaches browser automation and `sensitive` reaches
+  // desktop input. Ranking them 5 made every browser/desktop tool unreachable by default.
+  browser_control: 'browser_control',      // same trust as `trusted` (2)
+  desktop_control: 'desktop_control',      // same trust as `sensitive` (3)
+  skill_execution: 'skill_execution',      // same trust as `sensitive` (3)
+  workflow_replay: 'workflow_replay',      // same trust as `sensitive` (3)
 });
 
 export const PERMISSION_LEVEL_ORDER = Object.freeze({
@@ -20,6 +28,10 @@ export const PERMISSION_LEVEL_ORDER = Object.freeze({
   [PERMISSION_LEVEL.trusted]: 2,
   [PERMISSION_LEVEL.sensitive]: 3,
   [PERMISSION_LEVEL.administrative]: 4,
+  [PERMISSION_LEVEL.browser_control]: 2,
+  [PERMISSION_LEVEL.desktop_control]: 3,
+  [PERMISSION_LEVEL.skill_execution]: 3,
+  [PERMISSION_LEVEL.workflow_replay]: 3,
 });
 
 /** Accepts only the five canonical level names. Anything else (e.g. legacy "high") is invalid. */

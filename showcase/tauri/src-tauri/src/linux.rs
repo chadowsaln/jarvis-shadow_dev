@@ -56,7 +56,12 @@ pub(crate) fn init() {
         if env("DISPLAY").is_some_and(|d| !d.is_empty()) {
             std::env::set_var("GDK_BACKEND", "x11");
         } else {
-            eprintln!("JARVIS V2 needs XWayland on a Wayland session (no DISPLAY is set): windows can't be placed or kept on top without it");
+            eprintln!(
+                "JARVIS V2 needs XWayland on this Wayland session, but DISPLAY is not set: windows can't be placed or kept on top without it.\n\
+                 Hyprland: add `exec-once = Xwayland` to ~/.config/hypr/hyprland.conf and restart the session.\n\
+                 Other compositors: enable XWayland if it is off, or start the app with `DISPLAY=:0 jarvis_v2`.\n\
+                 The app keeps running with reduced window control until then."
+            );
         }
     }
 }
@@ -318,7 +323,7 @@ fn portal_screenshot(interactive: bool) -> Result<PathBuf, String> {
     use zbus::blocking::{Connection, Proxy};
     use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value as V};
     static N: AtomicU32 = AtomicU32::new(0);
-    const NO_PORTAL: &str = "This desktop has no screenshot portal (install xdg-desktop-portal and the one for your desktop, e.g. xdg-desktop-portal-gnome, -kde or -wlr).";
+    const NO_PORTAL: &str = "This desktop has no screenshot portal (install xdg-desktop-portal and the one for your desktop, e.g. xdg-desktop-portal-gnome, xdg-desktop-portal-kde, xdg-desktop-portal-wlr or xdg-desktop-portal-hyprland).";
     let err = |e: zbus::Error| e.to_string();
     let conn = Connection::session().map_err(err)?;
     let token = format!("roamies_{}_{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed));

@@ -16,7 +16,16 @@ export function platformLine(platform, { macVersion = '', arch = '', release = '
     const wayland = session !== 'x11';
     // XDG_CURRENT_DESKTOP reads "ubuntu:GNOME": the last part is the desktop itself.
     const de = String(desktop).split(':').filter(Boolean).pop() ?? '';
-    return `Platform: Linux${distro ? ` (${distro})` : ''} on ${arch === 'arm64' ? 'Arm' : 'x64'}, ${de ? `the ${de} desktop` : 'a desktop'} on ${wayland ? 'Wayland' : 'X11'}. Use PC keys: Ctrl, not Cmd; the end and start of a document are Ctrl+End and Ctrl+Home, of a line End and Home. run_command runs in bash with the GNU tools (grep -P, sed -i with no '', date -d all work), not the macOS ones. Software comes from the distro's own package manager (apt, dnf, pacman, zypper) or Flatpak or Snap: check which is there before naming one, and installing needs the user's password, so give them the command instead of running sudo. Paths look like /home/name, and ~ is the user's folder.${wayland ? " Wayland keeps apps from seeing the pointer, clicks and keys in other apps: you can't tell where the user's cursor is or what they clicked, so a draw beat never waits for a click or hover (beats play one after another), and nothing follows their cursor." : ''}`;
+    // A known distro gets one package manager, not a list of four to guess from. Omarchy is Arch.
+    const d = String(distro).toLowerCase();
+    const pm = /\b(omarchy|arch|manjaro|endeavour|garuda|cachyos)\b/.test(d) ? 'pacman'
+      : /\b(fedora|rhel|centos|rocky|alma|oracle)\b/.test(d) ? 'dnf'
+        : /\b(ubuntu|debian|mint|pop|elementary|zorin|kali)\b/.test(d) ? 'apt'
+          : /\b(opensuse|suse)\b/.test(d) ? 'zypper' : '';
+    const packages = pm
+      ? `Software comes from ${pm}, this distro's package manager, or Flatpak or Snap: name the ${pm} command for an install and let the user run it, because installing needs their password.`
+      : "Software comes from the distro's own package manager (apt, dnf, pacman, zypper) or Flatpak or Snap: check which is there before naming one, and installing needs the user's password, so give them the command instead of running sudo.";
+    return `Platform: Linux${distro ? ` (${distro})` : ''} on ${arch === 'arm64' ? 'Arm' : 'x64'}, ${de ? `the ${de} desktop` : 'a desktop'} on ${wayland ? 'Wayland' : 'X11'}. Use PC keys: Ctrl, not Cmd; the end and start of a document are Ctrl+End and Ctrl+Home, of a line End and Home. run_command runs in bash with the GNU tools (grep -P, sed -i with no '', date -d all work), not the macOS ones. ${packages} Paths look like /home/name, and ~ is the user's folder.${wayland ? " Wayland keeps apps from seeing the pointer, clicks and keys in other apps: you can't tell where the user's cursor is or what they clicked, so a draw beat never waits for a click or hover (beats play one after another), and nothing follows their cursor." : ''}`;
   }
   return `Platform: ${platform}.`;
 }
@@ -32,7 +41,8 @@ export function linuxSession(env = process.env) {
 export const seesPointer = (platform, session) => platform !== 'linux' || session === 'x11';
 
 /** Whether the app can hold global shortcuts and watch the talk keys itself. On Wayland no app can: there the
- *  user binds keys to `roamies --summon`, `--talk` and the rest in the desktop's keyboard settings. */
+ *  user binds keys to `roamies --summon`, `--talk` and the rest in the desktop's keyboard settings — GNOME's
+ *  Settings panel, or `~/.config/hypr/hyprland.conf` (a `bind = ... , exec, roamies --talk` line) on Hyprland. */
 export const hasHotkeys = (platform, session) => platform !== 'linux' || session === 'x11';
 
 /** The pairs offered for the type-to-ask shortcut (a quick tap of two modifier keys), the default first. The setup

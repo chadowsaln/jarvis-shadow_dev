@@ -34,12 +34,12 @@ const rows = [
   }],
   ['Wayland, a key picked', { hotkeys: false }, {
     usable: false, locked: false,
-    hint: 'In your desktop\'s Keyboard Shortcuts settings, bind F8 to “Talk to me” below.',
+    hint: 'In your desktop\'s Keyboard Shortcuts settings (Hyprland: add a bindkey line to ~/.config/hypr/hyprland.conf), bind F8 to “Talk to me” below.',
     summary: 'Bind F8 to Talk to me in Keyboard settings',
   }],
   ['Wayland, no key yet', { hotkeys: false, key: '' }, {
     usable: false, locked: false,
-    hint: 'On Wayland, choose a key in your desktop Keyboard Shortcuts settings and bind it to “Talk to me” below.',
+    hint: 'On Wayland, choose a key in your desktop Keyboard Shortcuts settings (Hyprland: ~/.config/hypr/hyprland.conf) and bind it to “Talk to me” below.',
     summary: 'Press your talk shortcut to talk',
   }],
 ];

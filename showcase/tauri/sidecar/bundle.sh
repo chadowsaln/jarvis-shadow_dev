@@ -16,7 +16,8 @@ rm -rf dist && mkdir -p dist/node_modules
 # Native/optional deps used by computer-control and dbus-next/tesseract are external to avoid bundling issues.
 WEB_EXT=(--external:@mozilla/readability --external:turndown --external:turndown-plugin-gfm --external:unpdf \
   --external:x11 --external:usocket --external:abstract-socket --external:dbus-next \
-  --external:tesseract.js --external:better-sqlite3 --external:pino --external:tesseract.js-core)
+  --external:tesseract.js --external:better-sqlite3 --external:pino --external:tesseract.js-core \
+  --external:playwright --external:playwright-core)
 "$ES" sidekick.mjs --bundle --platform=node --format=esm --target=node22 --outfile=dist/sidekick.mjs \
   --external:@huggingface/transformers --external:ogg-opus-decoder "${WEB_EXT[@]}" \
   --banner:js="import { createRequire as __cr } from 'node:module'; const require = __cr(import.meta.url);" \
@@ -29,7 +30,7 @@ WEB_EXT=(--external:@mozilla/readability --external:turndown --external:turndown
 # The readers and their dependencies, laid out as npm installed them (a nested copy travels with its parent).
 # One that's missing only costs web_fetch its Markdown: it falls back to plain text.
 # External runtime deps (kept external above) must also be copied when present so the bundled sidecar can import them.
-node - linkedom @mozilla/readability turndown turndown-plugin-gfm unpdf dbus-next tesseract.js tesseract.js-core better-sqlite3 pino <<'EOF'
+node - linkedom @mozilla/readability turndown turndown-plugin-gfm unpdf dbus-next tesseract.js tesseract.js-core better-sqlite3 pino playwright <<'EOF'
 const fs = require('node:fs'), path = require('node:path');
 const done = new Set();
 function copy(name, from) {
