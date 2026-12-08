@@ -100,12 +100,25 @@ try {
     backend.close();
   }
 
-  // --- a desktop without ei_text is known from the ready line, not guessed.
+  // --- a desktop without ei_text is known from the ready line, and falls back to ei_keyboard / clipboard paste.
   {
+    await fs.writeFile(log, '');
     process.env.FAKE_TEXT = '0';
-    const off = new LibeiBackend({ helper });
-    await off.move(0, 0);
+    const copied = [];
+    const off = new LibeiBackend({ helper, writeClipboard: async (t) => { copied.push(t); return true; } });
+    off._fallback = false; // simulate ydotool absent
+    await off.click(12, 34, 'right'); // string button argument (used by linux-backend.mjs)
     assert.equal(off.text, false, 'the ready line says the desktop cannot type text');
+    await off.type('Hi!\n');
+    await off.type('مرحبا');
+    const calls = (await fs.readFile(log, 'utf8')).trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(calls[0].cmd, 'click');
+    assert.equal(calls[0].button, 'right', 'string button argument must be preserved');
+    // 'H' = Shift+h ([42,35]), 'i' = [23], '!' = Shift+1 ([42,2]), '\n' = Enter ([28])
+    assert.deepEqual(calls.slice(1, 5).map((c) => c.codes), [[42, 35], [23], [42, 2], [28]], 'ASCII types via ei_keyboard evdev codes');
+    // Non-ASCII copied to clipboard then pasted with Control+v ([29, 47])
+    assert.deepEqual(copied, ['مرحبا']);
+    assert.deepEqual(calls[5].codes, [29, 47], 'non-ASCII pastes via Control+v');
     delete process.env.FAKE_TEXT;
     off.close();
   }

@@ -1,6 +1,6 @@
 // The safety rules: what runs on its own, what needs a yes, what never runs. Run: npm test
 import assert from 'node:assert/strict';
-import { ASK, BLOCK, SAFE, checkDrawAction, checkLink, checkLinuxInputTarget, checkOpen, checkRead, checkUrl, checkWrite, classifyCommand, isPrivateAddress, isYes, splitCommand } from '../safety.mjs';
+import { ASK, BLOCK, SAFE, checkDrawAction, checkLink, checkLinuxInputTarget, checkLiveScreenApp, checkOpen, checkRead, checkUrl, checkWrite, classifyCommand, isPrivateAddress, isYes, redactLiveEvent, splitCommand } from '../safety.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import nodePath from 'node:path';
@@ -431,3 +431,55 @@ assert.equal(checkLinuxInputTarget('authenticator').level, BLOCK);
 assert.equal(checkLinuxInputTarget('footage').level, SAFE);
 assert.equal(checkLinuxInputTarget('gedit').level, SAFE);
 console.log('linux hands-off tests: passed');
+
+// Live Screen Call privacy & redaction rules (Phase 4)
+for (const app of ['1password', '1Password', 'bitwarden', 'keepassxc', 'seahorse', 'gnome-authenticator', 'proton-pass']) {
+  assert.equal(checkLiveScreenApp(app, 'Window').level, BLOCK, `expected ${app} to be blocked`);
+}
+assert.equal(checkLiveScreenApp('custom-vault', 'My Vault', { extraBlockedApps: ['custom-vault'] }).level, BLOCK);
+
+for (const title of [
+  'Bank Login - Google Chrome (Incognito)',
+  'Mozilla Firefox (Private Browsing)',
+  'Edge InPrivate',
+  '.env - Visual Studio Code',
+  '.env.production — vim',
+  '~/.ssh/id_rsa - nano',
+  'id_ed25519',
+  'secrets.yaml - code',
+  'auth.json - code',
+  'Unlock Keyring',
+  'Enter Password to continue',
+  'Two-Factor Authentication (2FA)',
+]) {
+  assert.equal(checkLiveScreenApp('code', title).level, BLOCK, `expected title "${title}" to be blocked`);
+}
+
+assert.equal(checkLiveScreenApp('code', 'main.rs - Visual Studio Code').level, SAFE);
+assert.equal(checkLiveScreenApp('firefox', 'MDN Web Docs — Mozilla Firefox').level, SAFE);
+assert.equal(checkLiveScreenApp('gnome-terminal', 'shadow@fedora:~/jarvis-shadow_dev').level, SAFE);
+assert.equal(checkLiveScreenApp('', '').level, SAFE);
+assert.equal(checkLiveScreenApp('', '', { strictPrivacyMode: true }).level, BLOCK);
+
+const rawEv = {
+  url: 'wss://generativelanguage.googleapis.com/ws?key=AIzaSecret123&alt=json',
+  realtimeInput: {
+    audio: { mimeType: 'audio/pcm;rate=16000', data: Buffer.from([1, 2, 3, 4]).toString('base64') },
+  },
+  pcm: Buffer.from([10, 20, 30, 40, 50, 60]).toString('base64'),
+  nested: { link: 'https://example.com/api?foo=1&key=TOPSECRET' },
+};
+const redacted = redactLiveEvent(rawEv);
+assert.equal(redacted.realtimeInput.audio.data, '[4 bytes]');
+assert.equal(redacted.pcm, '[6 bytes]');
+assert.equal(redacted.url.includes('AIzaSecret123'), false);
+assert.equal(redacted.nested.link.includes('TOPSECRET'), false);
+assert.ok(rawEv.url.includes('AIzaSecret123'), 'redactLiveEvent must not mutate input');
+console.log('live screen safety & redaction tests: passed');
+
+// Verification command safety
+import { checkVerificationCommand } from '../safety.mjs';
+assert.equal(checkVerificationCommand('ls', []).level, SAFE);
+assert.equal(checkVerificationCommand('rm', ['-rf', '/']).level, BLOCK);
+assert.equal(checkVerificationCommand('sh', ['-c', 'id']).level, BLOCK);
+console.log('verification command safety tests: passed');

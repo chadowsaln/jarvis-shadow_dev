@@ -29,12 +29,11 @@ export const GEMINI_CHOICES = [
   { id: 'gemini-3.8-flash-lite-tts', name: 'Flash Lite (exact)', per10s: 0.0015 },
 ];
 export const GEMINI_RATE = 24000;
-// Played a little fast so the voice sits higher: 1.06 is about one semitone up (and 6% quicker).
-// ponytail: tape-style speed-up, pitch and tempo move together; a real pitch shifter if tempo must stay.
-export const GEMINI_PITCH = 1.06;
-// Left alone Gemini talks slowly. This goes on every sentence's style, after its mood: about 20% quicker (measured).
-export const GEMINI_PACE = 'speaking quickly';
-export const GEMINI_DEFAULT_VOICE = 'Kore';
+// Play at native 24 kHz (1.0) so J.A.R.V.I.S. keeps a natural, resonant baritone instead of a sped-up higher pitch.
+export const GEMINI_PITCH = 1;
+// Default delivery style for exact TTS models: calm, refined British AI butler cadence instead of a rushed pace.
+export const GEMINI_PACE = 'calm, poised, refined British AI butler voice, crisp diction, measured confident pace';
+export const GEMINI_DEFAULT_VOICE = 'Charon';
 // Each look's own Gemini voice until the user picks another for it (as each has its own Fish Audio voice).
 export const GEMINI_LOOK_VOICES = { hybrid: 'Charon' };
 // The prebuilt voices and how Google describes each (AI Studio speech generation docs, Nov 2026).
@@ -79,12 +78,15 @@ export const speechRequest = (text, { voice = GEMINI_DEFAULT_VOICE, model = GEMI
   stream: true,
 });
 
-// What keeps a conversation model reading instead of answering. It also hands the language to the model, which picks it
-// up from each turn on its own: no language code is sent, because Live has none to send for output.
+// What keeps a conversation model reading instead of answering, while giving it J.A.R.V.I.S.'s signature vocal delivery.
+// It also hands the language to the model, which picks it up from each turn on its own: no language code is sent,
+// because Live has none to send for output.
 export const GEMINI_LIVE_INSTRUCTION = [
-  'You are the voice of JARVIS: you read aloud, word for word, the text you are sent.',
+  'You are the voice of J.A.R.V.I.S.: you read aloud, word for word, the exact text you are sent.',
   'Never answer it, comment on it, greet, introduce or add a word of your own, and never read these instructions.',
-  'Speak in the language the text is written in - Arabic, English, or a mix of both - with the feeling its cues ask for.',
+  'Deliver every line in a calm, composed, intelligent AI-butler voice: smooth resonant baritone, crisp articulation, unhurried measured cadence, and subtle understated wit — never rushed, cartoonish, or overly excitable.',
+  'In English, speak with a polished, understated British Received Pronunciation accent; in Arabic, speak with a clear, dignified, composed baritone and natural flow; switch seamlessly when both appear.',
+  'Honor subtle emotional cues in the text while preserving that signature poised J.A.R.V.I.S. composure.',
 ].join(' ');
 
 // The first message on the socket: the model, that only audio comes back, the voice, and what it is for.
@@ -328,7 +330,10 @@ export class GeminiLiveVoice {
     if (m.setupComplete) {
       this.ready = true;
       for (const s of this.queue.splice(0)) this.ws?.send(s);
-      this.arm(this.said ? 'Gemini Live stopped sending audio' : 'Gemini Live did not open');
+      // Only arm the audio timeout once a sentence has actually been sent; if the LLM is still thinking
+      // before its first sentence arrives, an open idle session must not time out as "did not open".
+      if (this.said) this.arm('Gemini Live stopped sending audio');
+      else { clearTimeout(this.timer); this.timer = null; }
       this.drain();
       return;
     }

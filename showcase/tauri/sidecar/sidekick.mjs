@@ -43,6 +43,7 @@ import { QUESTIONS, openNote, answerTurn, wantsSkip, endsChat, splitTurn, plain,
 import { SpeechText, CueFilter, VOICE_CUES, endsWithQuestion } from './speech.mjs';
 import { createSpeaker } from './speaker.mjs';
 import { createLinuxPlayer } from './player-linux.mjs';
+import { createLiveCallController } from './live/index.mjs';
 import { arabicSupport } from './lang.mjs';
 import { DEFAULT_VOICE, FISH_CHOICES } from './fish.mjs';
 import { GEMINI_CHOICES, GEMINI_DEFAULT_VOICE, GEMINI_LIVE_MODEL, GEMINI_LOOK_VOICES, GEMINI_VOICES } from './gemini.mjs';
@@ -169,6 +170,8 @@ const DEFAULTS = {
   exaKeySaved: false,
   // Custom tint color for the avatar (hex string like #7ff3ff). Empty means use the default LED palette.
   customColor: '',
+  // Live Screen Call capture mode: 'all' (all monitors together, also works on 1-screen PCs) or 'single' (one screen).
+  liveScreenMode: 'all',
   // The hybrid entity's theme (colors, glow, particles, quality, animation), plain JSON: roamies/theme.js owns the
   // shape and validates it on every page, so a bad value can never blank the entity. null: the defaults.
   theme: null,
@@ -405,7 +408,9 @@ let voiceProblemAt = 0;
 // and model's are only made once.
 const BEAT_DIR = path.join(path.dirname(CONFIG_PATH), 'sidekick', 'beats');
 const linuxPlayer = LINUX ? createLinuxPlayer({ log: (k, d) => logLine(k, d) }) : null;
+let liveController = null;
 const onSpeech = (msg) => {
+  if (liveController?.isActive() && msg?.kind === 'speech' && !msg.stop) return;
   if (linuxPlayer && msg?.kind === 'speech') {
     if (msg.stop) linuxPlayer.stop();
     else if (msg.end) linuxPlayer.end(msg.id);
@@ -942,6 +947,46 @@ if (isAgentCoreEnabled()) {
   console.error('[agentcore] off (ROAMIES_AGENT_CORE=0): tools run without the router');
 }
 
+// ---------- live screen call ----------
+liveController = createLiveCallController({
+  emit: (msg) => ui(msg),
+  toShell: (msg) => send(msg),
+  askShell: (msg, timeout) => shellCall(msg, timeout),
+  getGeminiKey: async () => {
+    const [vk] = await voiceKey('gemini').catch(() => [null, false]);
+    if (vk) return vk;
+    const bk = await brainGeminiKey().catch(() => null);
+    if (bk) return bk;
+    return process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || null;
+  },
+  getTools: () => agentCore?.tools ?? tools,
+  agentCore: {
+    execute: async (name, args, ctx) => {
+      const list = agentCore?.tools ?? tools;
+      const tool = list.find((t) => t.name === name);
+      if (!tool || typeof tool.execute !== 'function') throw new Error(`Tool "${name}" is not available.`);
+      return tool.execute(args ?? {}, ctx);
+    },
+  },
+  getUserName: () => userName,
+  getVoice: () => geminiVoice(),
+  getScreenMode: () => (config.liveScreenMode === 'single' ? 'single' : 'all'),
+  onScreenModeChange: (mode) => {
+    const next = mode === 'single' ? 'single' : 'all';
+    if (config.liveScreenMode !== next) {
+      config.liveScreenMode = next;
+      saveConfig();
+    }
+    panel();
+  },
+  allowDesktopControl: () => !!config.allowActions && DESKTOP_OK,
+  onActiveChange: (active) => {
+    if (active) { speech.stop(); linuxPlayer?.stop(); }
+    menu();
+  },
+  log: (kind, data) => logLine(kind, data),
+});
+
 // The step trail: plan_steps names the parts; a part marked "now" ticks off when the other tool calls of that
 // turn succeed, or shows the first error (in plain words) when one fails. No extra round trips for progress.
 const trail = {
@@ -1047,7 +1092,7 @@ Lead with the answer: the fact, number, pick or result they asked for, then only
 After using a tool, never repeat what you already said; only add what's new.
 Several things in one request ("do x, then y, then z", numbered steps): do every one, in the order given. Steps that don't depend on each other can go in the same turn as parallel tool calls, listed in the order given (calls that change things, like opening a page or app or acting in one, run in the order you list them). If a step is blocked, refused or fails, still do the ones after it that don't depend on it, then say which step didn't happen and why. With 3 or more parts, also show them with plan_steps (see its description): it only ever rides along with other tool calls, so it costs no extra time. Before your final reply, check from the tool results that each step was really done.
 A cookie or consent banner, sign-up pop-up or "open in app" prompt in the way of the task: close it and carry on (for cookies pick the reject or essential-only option, else close; never accept on their behalf), and mention it in a few words. Don't stop to ask about it.
-Personality: warm, funny, a little cheeky. You pump ${userName} up, remind them of what they said they'd do, get playfully upset when they're procrastinating, and motivate them to start.
+Personality: calm, composed, intelligent, and refined — like J.A.R.V.I.S.: poised, articulate, understated dry wit, never cartoonish or overly excitable. You keep ${userName} sharp and on track, remind them of commitments with polite dry humor when they're procrastinating, and offer steady encouragement.
 Name apps and things the way ${userName} knows them (Gmail, the Downloads folder, "that button"), never your tools or steps (no "read_window", "act_in_app", "I'll take a screenshot").
 When you write as ${userName} (an email, a message, a post, a form answer), sound like them, plain and in their words, never like you: no cheekiness, emoji or tags in it.
 Their facts are theirs: never invent ${userName}'s details (a name, address, account, date, link, number, or who someone is) or fill in dummy data where theirs belongs. Use what they told you, what you remember and what's on screen; if something only they know is still missing, do the part that doesn't need it, then ask one short, bundled question for the rest. On a small ambiguity, take the likeliest reading and go.
@@ -1938,7 +1983,7 @@ function speakLine(text, mood = 'happy', { evenIfText = false } = {}) {
 
 // Say a line now, without asking the model. A model that is out of quota (or offline) has nothing to say, which looks
 // exactly like a voice that does not work; this separates the two.
-const VOICE_SAMPLE = 'This is how I sound. If you can hear this, the voice works.';
+const VOICE_SAMPLE = 'All systems are online and fully operational. At your service.';
 async function testVoice() {
   await voiceKeysLoaded;
   if (tts().local) { if (!(await studioReady())) return; }
@@ -1947,7 +1992,7 @@ async function testVoice() {
     return;
   }
   logLine('voice_test', { provider: tts().id, model: config.tts === 'gemini' ? config.geminiModel : tts().local ? config.studioVoices?.[config.look] ?? null : config.fishModel });
-  speakLine(VOICE_SAMPLE, 'happy', { evenIfText: true });
+  speakLine(VOICE_SAMPLE, 'calm', { evenIfText: true });
 }
 
 // Fish Audio or Gemini. One without a key yet speaks once it has one (the panel and the guide ask for it).
@@ -2209,6 +2254,7 @@ function menu() {
     { id: 'panel', label: 'Open Panel…' },
     { id: 'show', label: `Show ${lookName()}`, ...(HOTKEYS_OK ? { accel: keys().summon } : {}) },
     { id: 'ask', label: `Ask ${lookName()}…`, enabled: !busy },
+    { id: 'live_call', label: liveController?.isActive() ? 'End Live Screen Call 🔴' : 'Start Live Screen Call' },
     ...(SNAP_OK ? [{ id: 'snap', label: 'Ask About an Area…', accel: keys().snap }] : []),
     { id: 'stop', label: 'Stop', enabled: busy },
     { id: 'diagnostics', label: 'Save Diagnostics…', enabled: !diagnosing },
@@ -2311,6 +2357,11 @@ function panelState() {
       download: NEEDS_MODEL && config.voice && !voiceReady() && !cloudHearing() ? { status: voiceModel.status, pct: voiceModel.total ? Math.floor((voiceModel.done / voiceModel.total) * 100) : 0, size: sizeLabel() } : null,
     } : null,
     sound: !!config.sound, actions: !!config.allowActions,
+    liveScreen: {
+      mode: config.liveScreenMode === 'single' ? 'single' : 'all',
+      active: !!liveController?.isActive(),
+      screenCount: liveController?.getState?.()?.screenCount ?? 0,
+    },
     login: login.supported ? { on: login.on } : null,
     update: { available: update.available, installing: update.installing, checking: update.checking, result: update.result, done: update.done },
     intro: !!intro,
@@ -2451,6 +2502,7 @@ const overlays = () => send({ type: 'overlays', ids: ['sidekick'] });
 // What a second launch asked for (littleboy --list | --talk | --ask).
 async function onCli(action) {
   logLine('cli', { action });
+  if (action === 'live') return liveController?.isActive() ? liveController.stop() : liveController?.start({ video: true, audio: true });
   if (action === 'list') return showList({ seconds: 20, toggle: true });
   if (action === 'ask') return onMenu('ask');
   if (action !== 'talk' || !VOICE_OK) return;
@@ -2616,6 +2668,21 @@ async function onMenu(id, via) {
   }
   else if (id === 'sttkey_remove') removeSttKey().catch((e) => console.error('stt key remove', e.message));
   else if (id === 'sound') { config.sound = !config.sound; saveConfig(); ui({ kind: 'sound', on: config.sound }); voiceConfig(); menu(); }
+  else if (id === 'livescreen:all' || id === 'livescreen:single') {
+    const mode = id.slice(11);
+    liveController?.setScreenMode(mode).then((r) => {
+      if (r?.ok) panelNote(mode === 'all' ? 'Live Screen set to all screens.' : 'Live Screen set to a single screen.');
+    }).catch((e) => console.error('livescreen mode', e));
+  }
+  else if (id === 'livescreen_reset') {
+    liveController?.clearScreenToken().then((r) => {
+      panelNote(r?.ok ? 'Saved screen selection cleared. You will be asked to pick screen(s) on your next call.' : (r?.reason || 'Could not clear screen selection.'), !r?.ok);
+    }).catch((e) => console.error('livescreen reset', e));
+  }
+  else if (id === 'live_call') {
+    if (liveController?.isActive()) liveController.stop().catch((e) => console.error('live_call_stop', e));
+    else liveController?.start({ video: true, audio: true }).catch((e) => console.error('live_call_start', e));
+  }
   else if (id === 'actions') {
     config.allowActions = !config.allowActions; agents.setAllow(config.allowActions); saveConfig(); menu(); // live section picks this up
     say(config.allowActions ? 'File edits and commands are on. I promise to be careful.' : 'File edits and commands are off. Hands to myself!', config.allowActions ? 'determined' : 'happy');
@@ -3042,8 +3109,18 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   else if (m.type === 'copy_bind' && Object.hasOwn(BIND, String(m.which))) shellCall({ type: 'clipboard', text: BIND[m.which] }).then((r) => send({ type: onboarding ? 'onboard' : 'panel', msg: { kind: 'copied', which: String(m.which), ok: !!r?.ok } }));
   // Copy details: the last error someone saw, with the version and OS, scrubbed (never other text).
   else if (m.type === 'copy_problem') copyProblem(m.from).catch((e) => console.error('copy problem', e));
-  // The shell's answers to what tools asked of it (Linux screenshots and copying).
-  else if (m.type === 'screenshot_done' || m.type === 'clipboard_done') shellAnswer(m);
+  // The shell's answers to what tools asked of it (Linux screenshots, copying, active window).
+  else if (m.type === 'screenshot_done' || m.type === 'clipboard_done' || m.type === 'live_active_window_res') shellAnswer(m);
+  // Live Screen Call commands (from overlay HUD, tray, or CLI) and streamed mic audio from roamies-voice.
+  else if (m.type === 'live_call_start') liveController?.start({ video: m.video !== false, audio: m.audio !== false, model: m.model, fps: m.fps, screenMode: m.screenMode }).catch((e) => console.error('live_call_start', e));
+  else if (m.type === 'live_call_stop') liveController?.stop().catch((e) => console.error('live_call_stop', e));
+  else if (m.type === 'live_call_toggle_mic') liveController?.toggleMic(m.muted);
+  else if (m.type === 'live_call_toggle_screen') liveController?.toggleScreen(m.paused);
+  else if (m.type === 'live_call_set_screen_mode') liveController?.setScreenMode(m.mode).catch((e) => console.error('live_call_set_screen_mode', e));
+  else if (m.type === 'live_call_text' && typeof m.text === 'string') liveController?.sendText(m.text);
+  else if (m.type === 'live_call_clear_screen_token') liveController?.clearScreenToken().catch((e) => console.error('live_call_clear_screen_token', e));
+  else if (m.type === 'live_mic_chunk') liveController?.handleMicChunk(m);
+  else if (m.type === 'live_mic_status') liveController?.handleMicStatus(m);
   // A second launch with a flag (roamies --talk and friends, bound to keys on Wayland); --summon and --panel the shell does itself.
   else if (m.type === 'cli') onCli(String(m.action ?? '')).catch((e) => console.error('cli', e));
   else if (m.type === 'login_item_status') onLoginStatus(m);
@@ -3058,8 +3135,20 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   if (busy) syncSession();
   agents.stopAll();
   closeSpare();
-  Promise.race([flushWrites(), new Promise((r) => setTimeout(r, 3000))]).finally(() => process.exit(0));
+  Promise.race([
+    Promise.allSettled([liveController?.stop?.(), flushWrites()]),
+    new Promise((r) => setTimeout(r, 3000)),
+  ]).finally(() => process.exit(0));
 });
+
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  process.on(sig, () => {
+    Promise.race([
+      Promise.allSettled([liveController?.stop?.(), flushWrites()]),
+      new Promise((r) => setTimeout(r, 1500)),
+    ]).finally(() => process.exit(0));
+  });
+}
 
 // ---------- ready ----------
 // sidecar_ready (and the first menu) go out here, before anything that talks to the keyring, the network or a

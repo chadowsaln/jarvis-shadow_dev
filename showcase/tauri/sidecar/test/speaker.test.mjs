@@ -187,7 +187,7 @@ const tick = () => new Promise((r) => setTimeout(r, 0));
   assert.deepEqual(v.said, ['One sec.'], 'the beat is said live');
   assert.equal(v.key, 'g-key'); assert.equal(v.voice, 'Puck'); assert.equal(v.model, 'gemini-3.8-live');
   v.onAudio(new Uint8Array([1, 0]));
-  assert.equal(out.at(-1).rate, 25440, 'played a semitone up');
+  assert.equal(out.at(-1).rate, 24000, 'played at native 24 kHz baritone pitch');
   // A failure that isn't the key: said as it is, and not tried again (there's no cheaper model than this one).
   const r2 = sp.start(); r2.say('Hi.');
   made.at(-1).onError(Object.assign(new Error('Gemini: No matching speaker voice'), { heard: false, status: 400 })); await tick(); await tick();
@@ -267,7 +267,7 @@ const tick = () => new Promise((r) => setTimeout(r, 0));
   sp2.setProvider('gemini'); sp2.setVoice('Puck'); sp2.setKey('g-key'); await settle();
   assert.equal(made.length, 0); assert.equal(sp2.ready, 2); assert.equal(writes.length, 1, 'nothing new to keep');
   const r = sp2.start(); assert.equal(r.beat(), true);
-  assert.equal(out.at(-1).rate, 25440); assert.ok([...Object.values(kept.get(writes[0]).beats)].includes(out.at(-1).pcm));
+  assert.equal(out.at(-1).rate, 24000); assert.ok([...Object.values(kept.get(writes[0]).beats)].includes(out.at(-1).pcm));
   assert.deepEqual(made.at(-1).said, [], 'not said live');
   // Another voice: its own beats, made once the first lot is out of the way.
   made.length = 0;

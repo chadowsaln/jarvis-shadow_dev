@@ -2,7 +2,8 @@
   "bundle": {
     "externalBin": [
       "binaries/roamies-voice",
-      "binaries/roamies-input"
+      "binaries/roamies-input",
+      "binaries/roamies-screen"
     ],
     "linux": {
       "appimage": {

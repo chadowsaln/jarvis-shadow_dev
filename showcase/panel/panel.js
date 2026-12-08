@@ -215,11 +215,11 @@
     const u = state.update, b = $('head-update'), v = u.available;
     const fresh = u.result?.ok && Date.now() - (u.result.at ?? 0) < FRESH;
     const [label, aria, kind, off] =
-      u.done ? ['Done', `Roamies ${u.done} is installed. Restarting`, 'ghost', true]
-      : u.installing ? ['Updating…', `Installing Roamies ${v}`, 'ghost', true]
-      : v ? [`Update to ${v}`, `Install Roamies ${v} and restart`, 'primary', false]
+      u.done ? ['Done', `JARVIS V2 ${u.done} is installed. Restarting`, 'ghost', true]
+      : u.installing ? ['Updating…', `Installing JARVIS V2 ${v}`, 'ghost', true]
+      : v ? [`Update to ${v}`, `Install JARVIS V2 ${v} and restart`, 'primary', false]
       : u.checking ? ['Checking…', 'Checking for updates', 'ghost', true]
-      : fresh ? ['Up to date', `Roamies ${state.version} is up to date`, 'ghost', true]
+      : fresh ? ['Up to date', `JARVIS V2 ${state.version} is up to date`, 'ghost', true]
       : u.result ? ['Check again', "Couldn't check for updates. Check again", 'ghost', false]
       : ['Check for updates', 'Check for updates', 'ghost', false];
     b.hidden = false; b.textContent = label; b.disabled = off;
@@ -234,10 +234,10 @@
   // Quit asks first: the first press turns it into Confirm for 4 s, the second quits.
   const quitB = $('head-quit');
   let quitTimer = 0;
-  const unarmQuit = () => { clearTimeout(quitTimer); quitB.setAttribute('aria-pressed', 'false'); quitB.setAttribute('aria-label', 'Quit Roamies'); };
+  const unarmQuit = () => { clearTimeout(quitTimer); quitB.setAttribute('aria-pressed', 'false'); quitB.setAttribute('aria-label', 'Quit JARVIS V2'); };
   quitB.addEventListener('click', () => {
     if (quitB.getAttribute('aria-pressed') === 'true') { unarmQuit(); act('quit'); return; }
-    quitB.setAttribute('aria-pressed', 'true'); quitB.setAttribute('aria-label', 'Confirm: quit Roamies');
+    quitB.setAttribute('aria-pressed', 'true'); quitB.setAttribute('aria-label', 'Confirm: quit JARVIS V2');
     quitTimer = setTimeout(unarmQuit, 4000);
   });
   function mark(page, why) {
@@ -394,7 +394,7 @@
     if (seen.look && state.look !== seen.look) { avatar.setLook(state.look); avatar.act('wave'); quip(QUIPS[state.look] ?? 'Hi!'); }
     else avatar.setLook(state.look);
     avatar.setForm(state.size);
-    if (state.update.available && state.update.available !== seen.update && seen.look) { avatar.act('hype'); quip(`Roamies ${state.update.available} is here!`); }
+    if (state.update.available && state.update.available !== seen.update && seen.look) { avatar.act('hype'); quip(`JARVIS V2 ${state.update.available} is here!`); }
     seen.look = state.look; seen.update = state.update.available;
   }
 
@@ -724,7 +724,7 @@
         el('span', { className: 'acct-name' }, p.label, p.on ? el('span', { className: 'led on', role: 'img', 'aria-label': p.method === 'local' ? 'Connected' : 'Signed in', 'data-tip': p.method === 'local' ? 'Connected' : 'Signed in' }) : null),
         p.on ? el('span', { className: 'row-btns' },
           p.key ? changeKey(p) : null,
-          ui.key === p.id ? null : armed(p.signedIn && !p.keySaved ? 'Sign out' : 'Remove', 'Confirm', `signout:${p.id}`, `signout:${p.id}`, `Remove ${p.label} from Roamies`))
+          ui.key === p.id ? null : armed(p.signedIn && !p.keySaved ? 'Sign out' : 'Remove', 'Confirm', `signout:${p.id}`, `signout:${p.id}`, `Remove ${p.label} from JARVIS V2`))
           : state.loggingIn === p.id ? el('span', { className: 'waiting', textContent: 'Signing in…' })
           : p.method === 'local' ? connect(p)
           : p.method === 'oauth' ? (p.key ? el('span', { className: 'links' }, signIn(p), addKey(p)) : signIn(p))
@@ -1234,14 +1234,31 @@
   function behaviorPage() {
     const b = state.bind;
     const v = state.voice;
+    const ls = state.liveScreen ?? { mode: 'all', active: false, screenCount: 0 };
+    const lsMode = ls.mode === 'single' ? 'single' : 'all';
     return [
-      group('Permissions & startup', 'Choose what Roamies can do and when it starts.', null,
+      group('Live Screen Call', 'Choose whether JARVIS sees all monitors together or a single screen during a live call.', null,
+        el('div', { className: 'setting' },
+          el('span', {}, 'Screens to share',
+            el('small', { textContent: lsMode === 'all'
+              ? 'All monitors combined in one view (works on single-screen and multi-screen devices)'
+              : 'Pick one specific monitor or window to share' })),
+          picks('Live Screen mode', [['all', 'All screens'], ['single', 'Single screen']], lsMode,
+            (mode) => act(`livescreen:${mode}`), 'livescreen', {
+              all: 'Capture every monitor together in one combined view. On a single-screen device, captures that screen directly.',
+              single: 'Capture one monitor or window at a time.',
+            })),
+        el('div', { className: 'setting' },
+          el('span', {}, 'Screen permission',
+            el('small', { textContent: 'Reset the remembered screen picker so you can choose monitors again' })),
+          link('Choose again', () => act('livescreen_reset'), { k: 'livescreen-reset', aria: 'Clear remembered Live Screen selection' }))),
+      group('Permissions & startup', 'Choose what JARVIS V2 can do and when it starts.', null,
         toggle('Sound effects', 'Short cues for listening and actions', state.sound, () => act('sound'), 'sound'),
         toggle('Allow file edits and commands', 'Risky actions still ask first', state.actions, () => act('actions'), 'actions'),
-        state.login ? toggle('Open at login', 'Start Roamies when you sign in', state.login.on, () => act('login'), 'login') : null),
+        state.login ? toggle('Open at login', 'Start JARVIS V2 when you sign in', state.login.on, () => act('login'), 'login') : null),
       state.voice ? group('Listening', 'Control when the microphone opens.', null,
         toggle('Auto-listen', state.voice.on ? 'Listen after a spoken reply that asks a question' : 'Turn on Voice control first', state.voice.autoListen, () => act('autolisten'), 'autolisten'),
-        state.voice.mac ? toggle('Wake word', state.voice.on ? 'Say “Hey Roamies” to start listening; mic stays active' : 'Turn on Voice control first', state.voice.wakeWord, () => act('wakeword'), 'wakeword') : null) : null,
+        state.voice.mac ? toggle('Wake word', state.voice.on ? 'Say “Hey JARVIS” to start listening; mic stays active' : 'Turn on Voice control first', state.voice.wakeWord, () => act('wakeword'), 'wakeword') : null) : null,
       v ? group('Talk shortcut', state.wayland ? 'How you start listening; Wayland needs its keys set in your desktop.' : 'Hold the modifier keys, or add a single key to toggle listening.', null,
         el('div', { className: 'setting' },
           el('span', {}, 'Hold to talk', el('small', { textContent: v.holdHint })),
@@ -1260,19 +1277,19 @@
           link('Copy', () => send({ type: 'copy_bind', which: k }), { k: `bind-${k}`, aria: `Copy the command for ${label.toLowerCase()}` })))) : null,
     ];
   }
-  // Who made Roamies: Ken, live (he's drawn like the looks but isn't one), and where to find him.
+  // Who made JARVIS V2: Ken, live (he's drawn like the looks but isn't one), and where to find him.
   const KEN = [
     ['Skool', 'Learn with Ken, or support him', 'https://www.skool.com/kenkai', "Open Ken Kai's Skool community"],
     ['YouTube', '@kenkaidoesai', 'https://www.youtube.com/@kenkaidoesai', "Open Ken Kai's YouTube channel"],
     ['TikTok', '@ggkenkai', 'https://www.tiktok.com/@ggkenkai', "Open Ken Kai's TikTok"],
-    ['Source code', 'Open source under AGPL-3.0', 'https://github.com/KenKaiii/Roamies', 'Open the Roamies source code on GitHub'],
+    ['Source code', 'Open source under AGPL-3.0', 'https://github.com/KenKaiii/Roamies', 'Open the JARVIS V2 source code on GitHub'],
   ];
   let ken = null;
   function maker() {
     if (!ken) {
       const cv = el('canvas', { 'aria-hidden': 'true' });
       const r = liveRoamie(cv, 100, 74, { look: 'hybrid', y: 0.55, pal: state.customColor ? paletteFromColor(state.customColor) : LED });
-      const card = el('div', { className: 'maker' }, cv, el('span', {}, 'Ken Kai', el('small', { textContent: 'Creator of Roamies' })));
+      const card = el('div', { className: 'maker' }, cv, el('span', {}, 'Ken Kai', el('small', { textContent: 'Creator of JARVIS V2' })));
       let waved = 0;
       card.addEventListener('pointerenter', () => { if (r && Date.now() - waved > 3500) { waved = Date.now(); r.act('wave'); } });
       r?.appear('crt');
@@ -1640,9 +1657,30 @@
   // before this script has run).
   window.__panelOpen();
 
+  // Sync the panel's surface colors to the shared theme palette (same tokens live-call.js uses:
+  // --acc, --mid, --text, --dim, --line-hot, --glass, --edge). Applied once at boot and live on theme change.
+  const syncPanelTheme = () => {
+    const pal = window.Roamie?.theme?.palette;
+    if (!pal || !body) return;
+    body.style.setProperty('--acc', pal.ACC);
+    body.style.setProperty('--accent', pal.ACC);
+    body.style.setProperty('--mid', pal.MID);
+    body.style.setProperty('--line-hi', pal.MID);
+    body.style.setProperty('--text', pal.TEXT);
+    body.style.setProperty('--ink', pal.TEXT);
+    body.style.setProperty('--dim', pal.DIM);
+    body.style.setProperty('--ink-3', pal.DIM);
+    body.style.setProperty('--line-hot', pal.HOT || pal.ACC);
+    body.style.setProperty('--glass', pal.GLASS);
+    body.style.setProperty('--deep', pal.DEEP);
+    body.style.setProperty('--edge', pal.EDGE);
+  };
+  syncPanelTheme();
+  window.Roamie?.theme?.on?.(syncPanelTheme);
+
   // ---------------------------------------------------------------- browser preview
   function preview() {
-    document.title = 'Roamies panel (preview with sample data)';
+    document.title = 'JARVIS V2 panel (preview with sample data)';
     const at = Date.now();
     const s = {
       version: '0.1.2', os: /Win/.test(navigator.platform) ? 'win' : /Linux/.test(navigator.platform) ? 'linux' : 'mac',
@@ -1668,8 +1706,8 @@
         { at: at - 9.4 * 60e3, kind: 'ask', text: 'what does this error mean' },
       ],
       usage: { requests: 14, tokens: 31240 },
-      facts: [{ id: 'f1', text: 'Prefers short answers in the morning' }, { id: 'f2', text: 'Working on the Roamies 1.0 launch, due end of month' }, { id: 'f3', text: 'Has a cat called Miso' }],
-      memories: [{ id: 'm1', category: 'preferences', title: 'Style', content: 'Prefers short answers', updatedAt: at, createdAt: at }, { id: 'm2', category: 'projects', title: 'Roamies', content: 'Working on 1.0 launch', updatedAt: at, createdAt: at }],
+      facts: [{ id: 'f1', text: 'Prefers short answers in the morning' }, { id: 'f2', text: 'Working on the JARVIS V2 launch, due end of month' }, { id: 'f3', text: 'Has a cat called Miso' }],
+      memories: [{ id: 'm1', category: 'preferences', title: 'Style', content: 'Prefers short answers', updatedAt: at, createdAt: at }, { id: 'm2', category: 'projects', title: 'JARVIS V2', content: 'Working on JARVIS V2 launch', updatedAt: at, createdAt: at }],
       commitments: [{ id: 'c1', text: 'Send the launch email', when: 'Fri 7 Nov, 10:00', overdue: false }, { id: 'c2', text: 'Book the dentist', when: 'Mon 3 Nov, 09:00', overdue: true }],
       name: 'Hybrid', look: 'hybrid', looks: [['hybrid', 'Hybrid']],
       size: 'default', sizes: [['default', 'Default'], ['small', 'Small'], ['cursor', 'Cursor']],
@@ -1771,6 +1809,7 @@
       // The sidecar closes the dialog as it takes the answer: the sheet ends on that word.
       if (args.msg?.type === 'agentcore_approval') setTimeout(() => window.__panel({ kind: 'approval_closed', id: args.msg.id, why: args.msg.decision === 'approve' ? 'approved' : 'rejected' }), 160);
       const id = args.msg?.id ?? '';
+      if (id.startsWith('livescreen:')) { s.liveScreen = { ...(s.liveScreen ?? {}), mode: id.slice(11) === 'single' ? 'single' : 'all' }; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (id.startsWith('size:')) { s.size = id.slice(5); setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (id.startsWith('tts:')) { s.tts = id.slice(4); s.studio = s.tts === 'voicestudio' ? STUDIO[q.get('studio')] ?? STUDIO.on : null; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (id.startsWith('studiovoice:') && s.studio) { s.studio.voice = id.slice(12) === 'default' ? null : id.slice(12); setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }

@@ -11,6 +11,8 @@
   if (Roamie.ink) { Roamie.ink.send = send; Roamie.ink.invoke = (cmd, args) => invoke(cmd, args).catch(() => {}); }
   // The agents' corner (agent-home.js): Stop, Allow, file tiles and Open folder go to the sidecar.
   if (Roamie.agentHome) Roamie.agentHome.send = send;
+  // Live Screen Call HUD (live-call.js): Mute, Pause Screen, End Call go to the sidecar.
+  if (Roamie.liveCall) Roamie.liveCall.send = send;
   window.__roamieClick = (x, y) => Roamie.ink?.click(x, y);
 
   window.__roamieSafe = (s) => Roamie.setSafe?.(s);
@@ -29,9 +31,15 @@
   // it, and the look reads it. Nothing here can make the app ready, start a turn or change a tool.
   {
     const reduce = Roamie.orbState?.reduce;
-    let cur = null;
+    let cur = null, liveLvl = 0;
     const fire = (ev) => { if (reduce) cur = reduce(cur, ev, performance.now()); };
-    Roamie.orb = { name: () => cur?.name ?? 'idle', since: () => cur?.since ?? 0, event: fire };
+    Roamie.orb = {
+      name: () => cur?.name ?? 'idle',
+      since: () => cur?.since ?? 0,
+      level: () => liveLvl,
+      setLevel: (v) => { liveLvl = Math.max(0, Math.min(1, Number(v) || 0)); },
+      event: fire,
+    };
   }
   // handsBusy: JARVIS V2 is acting in another app (it may take the real cursor), so clicks always go through.
   let hot = null, cursor = null, handsBusy = false;
@@ -43,7 +51,7 @@
     cursor = [x, y];
     Roamie.ink?.ptr(x, y);
     Roamie.askBar?.ptr(x, y);
-    const h = Roamie.ptr(x, y, t);
+    const h = Roamie.ptr(x, y, t) || !!Roamie.liveCallHit?.(x, y);
     setHot(h && !handsBusy && !Roamie.game);
   };
   // macOS: a fullscreen game is in front (fullscreen.rs). It holds the cursor, so every click is its own and the
@@ -53,9 +61,10 @@
   // Linux: click-through by region. On Wayland the cursor can't be followed over other apps, so instead of flipping
   // the whole window as the cursor comes and goes, the page says which rectangles take clicks (the Roamie, its
   // bubbles, cards and buttons) and the shell makes them the window's input shape. X11 sessions work the same way.
+  let refreshHitRects = () => {};
   if (LINUX) {
     let sent = '', sentAt = 0;
-    setInterval(() => {
+    const pushHitRects = (force = false) => {
       if (!window.Roamie?.hitTest) return;
       const rects = [];
       const grown = (r) => rects.push(Math.floor(r[0]) - 8, Math.floor(r[1]) - 8, Math.ceil(r[2]) + 16, Math.ceil(r[3]) + 16);
@@ -64,17 +73,22 @@
       if (card) grown(card);
       const bar = Roamie.askBarRect?.();
       if (bar) grown(bar);
+      const live = Roamie.liveCallRect?.();
+      if (live) grown(live);
       for (const r of Roamie.homeRects?.() ?? []) grown(r);
       // Sampled a little past the canvas: hit areas can reach beyond what's drawn.
       const box = Roamie.hitBox();
       if (box) rects.push(...Roamie.hitRects(Roamie.hitTest, [box[0] - 48, box[1] - 48, box[2] + 96, box[3] + 96]));
       const key = rects.join(','), now = performance.now();
       // Sent when it changes, and again every couple of seconds in case the window's shape was reset under it.
-      if (key === sent && now - sentAt < 2000) return;
+      if (!force && key === sent && now - sentAt < 2000) return;
       sent = key; sentAt = now;
       invoke('set_hit_rects', { rects }).catch(() => { sent = ''; });
-    }, 120);
+    };
+    refreshHitRects = () => pushHitRects(true);
+    setInterval(() => pushHitRects(false), 120);
   }
+  if (Roamie.liveCall) Roamie.liveCall.onLayoutChange = refreshHitRects;
 
   let agent = null;
   const getAgent = () => (agent ??= Roamie.tiles?.find((t) => t.creature?.agent)?.creature.agent ?? null);
@@ -86,7 +100,7 @@
   Object.assign(field.style, { position: 'fixed', left: '0', top: '0', width: '1px', height: '1px', opacity: '0', pointerEvents: 'none' });
   // Its name is its look's (the sidecar's LOOKS).
   const NAMES = { hybrid: 'Hybrid' };
-  field.setAttribute('aria-label', 'Message for Roamie');
+  field.setAttribute('aria-label', 'Message for JARVIS');
   field.autocomplete = 'off'; field.spellcheck = false;
   document.addEventListener('DOMContentLoaded', () => document.body.appendChild(field));
   if (document.body) document.body.appendChild(field);
@@ -465,6 +479,21 @@
       field.setAttribute('aria-label', `Message for ${NAMES[m.look] ?? NAMES.hybrid}`);
       return;
     }
+    if (m.kind === 'live_call') {
+      Roamie.liveCall?.onMessage(m);
+      if (m.type === 'state') {
+        if (m.state === 'idle') { Roamie.orb?.setLevel?.(0); Roamie.orb?.event({ type: 'live_end' }); }
+        else if (m.state === 'starting' || m.state === 'reconnecting') Roamie.orb?.event({ type: 'live_thinking' });
+        else if (m.state === 'active') {
+          Roamie.orb?.event({ type: m.speaking ? 'live_speaking' : m.modelThinking ? 'live_thinking' : 'live_listening' });
+        }
+      } else if (m.type === 'level') {
+        Roamie.orb?.setLevel?.(m.level);
+      } else if (m.type === 'error') {
+        Roamie.orb?.event({ type: 'failure', reason: m.message });
+      }
+      return;
+    }
     if (!getAgent()) return;
     if (m.kind === 'agents') {
       // A launch flies out of the visible Roamie (or from the cursor); the hatch, when there is one, wins.
@@ -509,13 +538,14 @@
   // way out once the Roamie has gone). Cards left on screen have their own close button and don't hold Esc. The
   // reminders card does while it shows (it goes by itself in a few seconds).
   // A voice turn counts too: on macOS the sidekick steps away while the mic is on and until the answer shows.
-  const up = () => !!(getAgent()?.visible || ask || Roamie.panel?.isOpen || Roamie.ink?.playing || Roamie.ink?.loose || Roamie.ink?.reminding || hearing || waveTurn || Roamie.voiceOut?.playing());
+  const up = () => !!(getAgent()?.visible || ask || Roamie.panel?.isOpen || Roamie.ink?.playing || Roamie.ink?.loose || Roamie.ink?.reminding || hearing || waveTurn || Roamie.voiceOut?.playing() || Roamie.liveCall?.isActive);
   function onEsc() {
     dropAutoListen();
     const a = getAgent();
     if (!a || !up()) return;
     if (ask) { finishAsk(null); return; }
     if (hearing) { hearing = false; send({ type: 'listen_cancel' }); return; }
+    if (Roamie.liveCall?.isActive) { Roamie.liveCall.onEsc(); return; }
     if (responding || Roamie.voiceOut?.playing()) { send({ type: 'menu', id: 'stop', via: 'esc' }); Roamie.voiceOut?.stop(); return; }
     // A drawing on screen: Esc takes it all away (and the sidecar forgets its parts).
     if (Roamie.ink?.busy) { Roamie.ink.clear({ all: true }); send({ type: 'ink_cleared' }); return; }

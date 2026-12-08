@@ -40,7 +40,7 @@
     const state = R.orbState?.strongest?.(frame, seen) ?? frame;
     e.resize(size, size, Math.min(1.5, env.dpr || 1));
     const drew = e.render({
-      t: st.t ?? 0, level: st.level ?? 0, state, theme, now,
+      t: st.t ?? 0, level: Math.max(st.level ?? 0, R.orb?.level?.() ?? 0), state, theme, now,
       fps: env.reduced ? 24 : 60,
     });
     if (!drew) return false;

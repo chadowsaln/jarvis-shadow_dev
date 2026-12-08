@@ -92,6 +92,10 @@ pub(crate) fn spawn_sidecar(app: &AppHandle) {
         if let Some(input) = helper_binary("roamies-input") {
             cmd.env("ROAMIES_INPUT", input);
         }
+        // Live screen streaming (ScreenCast + PipeWire) through its own helper, spawned by the sidecar.
+        if let Some(screen) = helper_binary("roamies-screen") {
+            cmd.env("ROAMIES_SCREEN", screen);
+        }
         for (k, v) in [("DBUS_SESSION_BUS_ADDRESS", std::env::var("DBUS_SESSION_BUS_ADDRESS").ok()),
                        ("XDG_RUNTIME_DIR", std::env::var("XDG_RUNTIME_DIR").ok()),
                        ("YDOTOOL_SOCKET", std::env::var("YDOTOOL_SOCKET").ok()),

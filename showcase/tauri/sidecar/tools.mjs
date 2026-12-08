@@ -356,6 +356,60 @@ async function getSharedATSPIDriver() {
   return _sharedAtspiDriver;
 }
 
+// Optional post-condition for the Linux action tools: after acting, look again through AT-SPI and
+// confirm the element is visible or the text is present. `verify` is caller-supplied, so it is
+// validated here rather than trusted; a timeout of 0 does a single check.
+const VERIFY_CONDITION_SCHEMA = z.object({
+  type: z.enum(['element_visible', 'text_present']).describe('What to check after the action'),
+  target: z.string().optional().describe('Element name to look for (element_visible)'),
+  expected: z.string().optional().describe('Text that should now be present (text_present)'),
+  role: z.string().optional().describe('Narrow element_visible to an AT-SPI role'),
+  applicationName: z.string().optional().describe('Narrow the check to this application'),
+  timeoutMs: z.number().int().min(0).max(30000).optional().describe('How long to wait for the condition (default 1000 ms)'),
+}).optional();
+const verifyElementVisible = (el) => {
+  const states = (el?.states || []).map((s) => String(s).replace(/^STATE_/, '').toUpperCase());
+  if (!states.length) return true; // no state list reported: the element still exists
+  if (states.includes('DEFUNCT')) return false;
+  return states.includes('VISIBLE') || states.includes('SHOWING');
+};
+const postConditionHolds = async (driver, verify) => {
+  if (!verify || typeof verify !== 'object') return true;
+  const applicationName = verify.applicationName;
+  const role = verify.role;
+  if (verify.type === 'element_visible') {
+    const name = verify.target;
+    if (!name && !role) return false;
+    const elements = await driver.findElements({ ...(name ? { name } : {}), ...(role ? { role } : {}), ...(applicationName ? { applicationName } : {}) });
+    return elements.some(verifyElementVisible);
+  }
+  if (verify.type === 'text_present') {
+    const expected = verify.expected ?? verify.target;
+    if (typeof expected !== 'string' || !expected) return false;
+    const elements = await driver.findElements({ ...(role ? { role } : {}), ...(applicationName ? { applicationName } : {}) });
+    return elements.some((el) => [el?.name, el?.description, el?.value]
+      .some((value) => typeof value === 'string' && value.includes(expected)));
+  }
+  return false;
+};
+const verifyAfterAction = async (driver, verify) => {
+  if (!verify) return null;
+  if (!verify || typeof verify !== 'object' || !['element_visible', 'text_present'].includes(verify.type)) {
+    throw new Error(`Unsupported verify condition: ${JSON.stringify(verify)}`);
+  }
+  const timeoutMs = Number.isFinite(Number(verify.timeoutMs)) ? Math.max(0, Math.min(30_000, Number(verify.timeoutMs))) : 1000;
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (await postConditionHolds(driver, verify)) return { ok: true, condition: verify };
+    if (Date.now() >= deadline) break;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  const what = verify.type === 'element_visible'
+    ? `element "${verify.target || verify.role || '?'}" is not visible`
+    : `text "${verify.expected ?? verify.target ?? ''}" is not present`;
+  throw new Error(`The action ran, but the post-condition was not met: ${what}.`);
+};
+
 // On Linux, typing and clicking go to whichever app is in front; refuse the off-limits ones first.
 const guardDesktopInput = async () => {
   if (!LINUX) return;
@@ -1374,10 +1428,11 @@ A drawing stays until the user clears it or the window changes; your next drawin
           applicationName: z.string().optional(),
           index: z.number().int().optional(),
           button: z.enum(['left', 'right', 'middle']).optional().default('left'),
+          verify: VERIFY_CONDITION_SCHEMA,
         }),
         // Same level as act_in_app (the same act on another platform); a risky label still asks here.
         permission: { level: 'trusted', requiresApproval: false, description: 'Click a UI element on Linux desktop' },
-        execute: async (criteria, ctx) => {
+        execute: async ({ verify, ...criteria }, ctx) => {
           const driver = await getSharedATSPIDriver();
           const { getInputSimulator } = await import('./computer-control/input-simulation.mjs');
           const input = await getInputSimulator();
@@ -1399,15 +1454,19 @@ A drawing stays until the user clears it or the window changes; your next drawin
           // would land at the window's corner. Ask the element to activate itself instead.
           const noOffsets = !!process.env.WAYLAND_DISPLAY || /wayland/i.test(process.env.XDG_SESSION_TYPE || '');
           const own = element.actions?.find((a) => /^(click|press|activate|do[-_]default)$/i.test(a));
+          let message;
           if ((criteria.button || 'left') === 'left' && own && (noOffsets || !element.coordinates)) {
             const done = await driver.doAction(element, own);
-            return `Clicked ${element.role} "${element.name}" through its own accessibility action (${done.action}); the pointer was not moved.`;
+            message = `Clicked ${element.role} "${element.name}" through its own accessibility action (${done.action}); the pointer was not moved.`;
+          } else {
+            if (!element.coordinates) throw new Error('Element has no coordinates');
+            const centerX = element.coordinates.x + element.coordinates.width / 2;
+            const centerY = element.coordinates.y + element.coordinates.height / 2;
+            await input.click(centerX, centerY, criteria.button || 'left');
+            message = `Clicked ${element.role} "${element.name}" at ${centerX},${centerY}`;
           }
-          if (!element.coordinates) throw new Error('Element has no coordinates');
-          const centerX = element.coordinates.x + element.coordinates.width / 2;
-          const centerY = element.coordinates.y + element.coordinates.height / 2;
-          await input.click(centerX, centerY, criteria.button || 'left');
-          return `Clicked ${element.role} "${element.name}" at ${centerX},${centerY}`;
+          await verifyAfterAction(driver, verify);
+          return message;
         },
       },
       {
@@ -1416,9 +1475,10 @@ A drawing stays until the user clears it or the window changes; your next drawin
         parameters: z.object({
           text: z.string().min(1),
           delayMs: z.number().int().min(0).max(1000).optional().default(10),
+          verify: VERIFY_CONDITION_SCHEMA,
         }),
         permission: { level: 'trusted', requiresApproval: false, description: 'Type text on Linux desktop' },
-        execute: async ({ text, delayMs = 10 }) => {
+        execute: async ({ text, delayMs = 10, verify }) => {
           const driver = await getSharedATSPIDriver();
           const { getInputSimulator } = await import('./computer-control/input-simulation.mjs');
           const focused = await driver.getFocusedApplication();
@@ -1428,6 +1488,7 @@ A drawing stays until the user clears it or the window changes; your next drawin
           }
           const input = await getInputSimulator();
           await input.type(text, delayMs);
+          await verifyAfterAction(driver, verify);
           return `Typed ${text.length} characters`;
         },
       },
@@ -1471,9 +1532,10 @@ A drawing stays until the user clears it or the window changes; your next drawin
         parameters: z.object({
           key: z.string().min(1).describe('Key to press (e.g., "Enter", "Tab", "Escape")'),
           modifiers: z.array(z.string()).optional().describe('Modifiers: "Control", "Shift", "Alt", "Meta"'),
+          verify: VERIFY_CONDITION_SCHEMA,
         }),
         permission: { level: 'trusted', requiresApproval: false, description: 'Press a key on Linux desktop' },
-        execute: async ({ key, modifiers = [] }) => {
+        execute: async ({ key, modifiers = [], verify }) => {
           const driver = await getSharedATSPIDriver();
           const { getInputSimulator } = await import('./computer-control/input-simulation.mjs');
           const focused = await driver.getFocusedApplication();
@@ -1487,6 +1549,7 @@ A drawing stays until the user clears it or the window changes; your next drawin
           } else {
             await input.press(key);
           }
+          await verifyAfterAction(driver, verify);
           return `Pressed ${modifiers.length ? modifiers.join('+') + '+' : ''}${key}`;
         },
       },
@@ -1591,6 +1654,7 @@ A drawing stays until the user clears it or the window changes; your next drawin
           key: z.string().optional().describe('Key to press (for action=press_key)'),
           modifiers: z.array(z.string()).optional().describe('Modifiers for hotkey'),
           button: z.enum(['left', 'right', 'middle']).optional().default('left'),
+          verify: VERIFY_CONDITION_SCHEMA,
         }),
         permission: { level: 'desktop_control', requiresApproval: false, description: 'Click, type, or send keys to a UI element on Linux' },
         execute: async (args, ctx) => {
@@ -1613,18 +1677,19 @@ A drawing stays until the user clears it or the window changes; your next drawin
           }
           const noOffsets = !!process.env.WAYLAND_DISPLAY || /wayland/i.test(process.env.XDG_SESSION_TYPE || '');
           const own = element.actions?.find((a) => /^(click|press|activate|do[-_]default)$/i.test(a));
+          let message;
           if (args.action === 'click') {
             if ((args.button || 'left') === 'left' && own && (noOffsets || !element.coordinates)) {
               const done = await driver.doAction(element, own);
-              return `Clicked ${element.role} "${element.name}" through its own accessibility action (${done.action}); the pointer was not moved.`;
+              message = `Clicked ${element.role} "${element.name}" through its own accessibility action (${done.action}); the pointer was not moved.`;
+            } else {
+              if (!element.coordinates) throw new Error('Element has no coordinates');
+              const centerX = element.coordinates.x + element.coordinates.width / 2;
+              const centerY = element.coordinates.y + element.coordinates.height / 2;
+              await input.click(centerX, centerY, args.button || 'left');
+              message = `Clicked ${element.role} "${element.name}" at ${centerX},${centerY}`;
             }
-            if (!element.coordinates) throw new Error('Element has no coordinates');
-            const centerX = element.coordinates.x + element.coordinates.width / 2;
-            const centerY = element.coordinates.y + element.coordinates.height / 2;
-            await input.click(centerX, centerY, args.button || 'left');
-            return `Clicked ${element.role} "${element.name}" at ${centerX},${centerY}`;
-          }
-          if (args.action === 'type') {
+          } else if (args.action === 'type') {
             if (!args.text) throw new Error('text is required for action=type');
             if (element.coordinates) {
               const centerX = element.coordinates.x + element.coordinates.width / 2;
@@ -1632,19 +1697,20 @@ A drawing stays until the user clears it or the window changes; your next drawin
               await input.click(centerX, centerY, 'left');
             }
             await input.type(args.text);
-            return `Typed ${args.text.length} characters into ${element.role} "${element.name}"`;
-          }
-          if (args.action === 'press_key') {
+            message = `Typed ${args.text.length} characters into ${element.role} "${element.name}"`;
+          } else if (args.action === 'press_key') {
             if (!args.key) throw new Error('key is required for action=press_key');
             await input.press(args.key);
-            return `Pressed ${args.key}`;
-          }
-          if (args.action === 'hotkey') {
+            message = `Pressed ${args.key}`;
+          } else if (args.action === 'hotkey') {
             if (!args.key) throw new Error('key is required for action=hotkey');
             await input.hotkey(args.modifiers || [], args.key);
-            return `Pressed ${(args.modifiers || []).join('+')}${args.modifiers?.length ? '+' : ''}${args.key}`;
+            message = `Pressed ${(args.modifiers || []).join('+')}${args.modifiers?.length ? '+' : ''}${args.key}`;
+          } else {
+            throw new Error(`Unknown action: ${args.action}`);
           }
-          throw new Error(`Unknown action: ${args.action}`);
+          await verifyAfterAction(driver, args.verify);
+          return message;
         },
       },
       {
@@ -2948,6 +3014,16 @@ A drawing stays until the user clears it or the window changes; your next drawin
       },
     },
   ];
+
+  // linux_capture is an alias for linux_capture_screen: same tool, shorter name. It shares the
+  // exact schema, permission and execute, so the two can never drift apart.
+  const captureScreenTool = tools.find((t) => t.name === 'linux_capture_screen');
+  if (captureScreenTool) {
+    tools.push({
+      ...captureScreenTool,
+      name: 'linux_capture',
+    });
+  }
 
   // What's in front, for the live state. Quick and never fails: '' if the helper is missing, slow or denied.
   async function whereNow() {

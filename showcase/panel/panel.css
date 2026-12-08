@@ -5,6 +5,15 @@
   --gut: 16px;      /* the one inline gutter: header, pages and note */
   --step: 10px;     /* gap inside a group */
   --group: 22px;    /* gap between groups */
+  /* Shared JARVIS V2 glass & palette tokens (synced live from window.Roamie.theme.palette by panel.js). */
+  --acc: var(--accent, #78ffe2);
+  --mid: var(--line-hi, rgba(80, 210, 190, 0.45));
+  --text: var(--ink, #e8fffa);
+  --dim: var(--ink-3, #8ab8b0);
+  --glass: rgba(5, 18, 20, 0.96);
+  --deep: #07191c;
+  --edge: rgba(80, 210, 190, 0.35);
+  --line-hot: var(--acc);
   /* Type scale, four steps: the title, section heads, everything you read (descriptions, rows, empty
      states), and the small print (dates, hints, timestamps, labels, buttons). */
   --t-head: 13px; --t-body: 12px; --t-small: 11px;
@@ -18,14 +27,14 @@ html, body { height: 100%; background: transparent; font-family: "Tajawal", syst
   position: relative; /* the approval sheet sits over it */
   height: 100%; display: flex; flex-direction: column; overflow: hidden;
   background:
-    radial-gradient(circle at 50% 50%, rgba(80, 210, 190, 0.08) 0.9px, transparent 1.3px) 0 0 / 8px 8px,
-    rgba(5, 18, 20, 0.96);
+    radial-gradient(circle at 50% 50%, rgba(120, 255, 226, 0.06) 0.9px, transparent 1.3px) 0 0 / 8px 8px,
+    var(--glass);
   backdrop-filter: blur(20px);
   -webkit-backdrop-filter: blur(20px);
-  color: var(--ink);
-  border: 1px solid rgba(80, 210, 190, 0.35);
+  color: var(--text);
+  border: 1px solid var(--edge);
   border-radius: 14px;
-  box-shadow: 0 10px 40px rgba(0, 0, 0, 0.55), 0 0 24px rgba(0, 240, 255, 0.15), inset 0 0 1px rgba(120, 255, 226, 0.3);
+  box-shadow: 0 10px 40px rgba(0, 0, 0, 0.55), 0 0 24px rgba(120, 255, 226, 0.15), inset 0 0 1px var(--edge);
   transform-origin: 50% 0;
 }
 /* Above the icon (a taskbar at the bottom): it opens from its bottom edge. */
@@ -452,3 +461,18 @@ html[dir='rtl'], body[dir='rtl'] { direction: rtl; }
    reordered into "open · 1 overdue 2". */
 [dir='rtl'] .n, [dir='rtl'] .meta, [dir='rtl'] .usage, [dir='rtl'] .pnum, [dir='rtl'] .wn-date, [dir='rtl'] .tag,
 [dir='rtl'] .state-m, [dir='rtl'] .ver { unicode-bidi: plaintext; }
+
+/* Consistent >=24px minimum hit targets and forced-colors legibility across panel controls (S1-3). */
+.ibtn, .navi, .tab, .arm, .looktile, .swatch-btn, button.ghost, button.link {
+  min-width: 24px;
+  min-height: 24px;
+}
+@media (forced-colors: active) {
+  .frame, .navi[aria-current="page"], .tab[aria-selected="true"], .looktile[aria-checked="true"], .swatch-btn.active {
+    border: 2px solid CanvasText;
+  }
+  .navi:focus-visible, .tab:focus-visible, .ibtn:focus-visible, button:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+}

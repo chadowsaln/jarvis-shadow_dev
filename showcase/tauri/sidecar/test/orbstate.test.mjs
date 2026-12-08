@@ -24,8 +24,8 @@ const run = (...events) => {
 const nameOf = (...events) => run(...events).name;
 
 // ---- the states exist, and idle is what nothing does ----
-assert.equal(S.STATES.length, 9);
-for (const n of ['idle', 'listening', 'thinking', 'tool_execution', 'speaking', 'success', 'error', 'offline', 'sleeping']) assert.ok(S.isState(n), n);
+assert.equal(S.STATES.length, 12);
+for (const n of ['idle', 'listening', 'thinking', 'tool_execution', 'speaking', 'success', 'error', 'offline', 'sleeping', 'live_listening', 'live_speaking', 'live_thinking']) assert.ok(S.isState(n), n);
 assert.equal(S.reduce(null, { type: 'nothing' }, 0).name, 'idle', 'no state and no event is idle');
 assert.equal(nameOf({ type: 'unknown' }), 'idle', 'an unknown event changes nothing');
 assert.equal(nameOf({}), 'idle', 'an event with no type changes nothing');
@@ -116,5 +116,15 @@ assert.equal(S.fromFrame({ speaking: true }), 'speaking');
 assert.equal(S.fromFrame({ mode: 'listen' }), 'listening');
 assert.equal(S.strongest('thinking', 'tool_execution'), 'tool_execution');
 assert.equal(S.strongest('idle', 'success'), 'success');
+
+// ---- live call states ----
+assert.equal(nameOf({ type: 'live_listening' }), 'live_listening');
+assert.equal(nameOf({ type: 'live_listening' }, { type: 'live_speaking' }), 'live_speaking');
+assert.equal(nameOf({ type: 'live_speaking' }, { type: 'live_thinking' }), 'live_thinking');
+assert.equal(nameOf({ type: 'live_thinking' }, { type: 'live_end' }), 'idle');
+assert.equal(nameOf({ type: 'provider', status: 'unavailable', offline: true }, { type: 'live_listening' }), 'offline');
+assert.equal(S.strongest('idle', 'live_listening'), 'live_listening');
+assert.equal(S.strongest('live_listening', 'live_speaking'), 'live_speaking');
+assert.equal(S.strongest('live_speaking', 'live_thinking'), 'live_thinking');
 
 console.log('orb state tests: all passed');

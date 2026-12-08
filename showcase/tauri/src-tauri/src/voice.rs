@@ -119,6 +119,19 @@ pub(crate) fn to_voice(app: &AppHandle, msg: &Value) {
     }
 }
 
+/// Start continuous 16 kHz PCM mic streaming for Live Screen Call, spawning roamies-voice if needed.
+pub(crate) fn live_mic_start(app: &AppHandle, chunk_ms: u32) {
+    if app.state::<Voice>().0.lock().unwrap().is_none() {
+        start_voice(app);
+    }
+    to_voice(app, &json!({ "cmd": "stream_start", "chunkMs": chunk_ms }));
+}
+
+/// Stop continuous Live Screen Call mic streaming (leaves roamies-voice ready for normal voice).
+pub(crate) fn live_mic_stop(app: &AppHandle) {
+    to_voice(app, &json!({ "cmd": "stream_stop" }));
+}
+
 /// Tell the voice helper to drop a talk-chord press that turned out to be the show/hide shortcut.
 fn cancel_voice(app: &AppHandle) {
     to_voice(app, &json!({ "cmd": "cancel" }));
@@ -276,6 +289,24 @@ pub(crate) fn set_esc(app: &AppHandle, label: &str, on: bool) {
 }
 
 fn handle_voice(app: &AppHandle, msg: Value) {
+    match msg.get("type").and_then(Value::as_str) {
+        Some("stream_chunk") => {
+            // Live Screen Call mic PCM goes straight to the sidecar; never forward raw base64 PCM to overlay webviews.
+            to_sidecar(app, &json!({ "type": "live_mic_chunk", "pcm": msg.get("pcm"), "level": msg.get("level") }));
+            return;
+        }
+        Some("stream_state") | Some("stream_error") => {
+            let is_err = msg.get("type").and_then(Value::as_str) == Some("stream_error");
+            let mut status = msg.clone();
+            status["type"] = json!("live_mic_status");
+            if status.get("ok").is_none() {
+                status["ok"] = json!(!is_err);
+            }
+            to_sidecar(app, &status);
+            return;
+        }
+        _ => {}
+    }
     let mut ui = msg.clone();
     ui["kind"] = json!("voice");
     if msg.get("type").and_then(Value::as_str) == Some("buddy") {

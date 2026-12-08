@@ -8,11 +8,14 @@
 // Classic script (window.Roamie.orbState), also readable from Node for the tests.
 (() => {
   const R = (window.Roamie = window.Roamie || {});
-  const STATES = ['idle', 'listening', 'thinking', 'tool_execution', 'speaking', 'success', 'error', 'offline', 'sleeping'];
+  const STATES = ['idle', 'listening', 'thinking', 'tool_execution', 'speaking', 'success', 'error', 'offline', 'sleeping', 'live_listening', 'live_speaking', 'live_thinking'];
   // Higher wins when several things are true at once (a turn that is speaking while a tool runs stays
   // tool_execution: the work is what matters, the voice is how it reports). Sleeping outranks idle: an entity that
   // has dozed off stays dim until something actually happens, rather than flickering back the moment nothing is.
-  const RANK = { offline: 9, error: 8, tool_execution: 7, thinking: 6, speaking: 5, listening: 4, success: 3, sleeping: 2, idle: 1 };
+  const RANK = {
+    offline: 9, error: 8, tool_execution: 7, live_thinking: 6.5, thinking: 6,
+    live_speaking: 5.5, speaking: 5, live_listening: 4.5, listening: 4, success: 3, sleeping: 2, idle: 1,
+  };
   // How long a momentary state holds before the entity settles back (ms).
   const HOLD = { success: 1600, error: 5000 };
   const EMPTY = { name: 'idle', since: 0, until: 0, reason: null, seq: 0 };
@@ -76,6 +79,16 @@
         if (event.status === 'ready' && base.name === 'offline') return set('idle');
         return base;
       }
+      case 'live_listening':
+        return base.name === 'offline' ? base : set('live_listening');
+      case 'live_speaking':
+        return base.name === 'offline' || base.name === 'error' ? base : set('live_speaking');
+      case 'live_thinking':
+        return base.name === 'offline' ? base : set('live_thinking');
+      case 'live_end':
+        return base.name === 'live_listening' || base.name === 'live_speaking' || base.name === 'live_thinking'
+          ? set('idle')
+          : base;
       case 'clear':
         return base.name === 'offline' ? base : set('idle');
       default:

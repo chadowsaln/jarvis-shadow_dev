@@ -2,10 +2,12 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { redactArgs, redactLiveEvent } from '../safety.mjs';
 
 export class AuditLogger {
   constructor(opts = {}) {
-    this.logDir = opts.logDir || path.join(os.homedir(), '.local', 'share', 'jarvis-v2', 'audit');
+    const envDir = process.env.ROAMIES_DATA_DIR || process.env.JARVIS_DATA_DIR;
+    this.logDir = opts.logDir || (envDir ? path.join(envDir, 'audit') : path.join(os.homedir(), '.local', 'share', 'jarvis-v2', 'audit'));
     this.sessionId = opts.sessionId || `session_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     this.logFile = path.join(this.logDir, `${this.sessionId}.jsonl`);
     this.buffer = [];
@@ -22,10 +24,12 @@ export class AuditLogger {
   }
 
   log(entry) {
+    const redactedEntry = redactLiveEvent(entry || {});
+    if (redactedEntry && redactedEntry.args) redactedEntry.args = redactArgs(redactedEntry.tool || '', redactedEntry.args);
     const auditEntry = {
       timestamp: Date.now(),
       sessionId: this.sessionId,
-      ...entry,
+      ...redactedEntry,
     };
     this.buffer.push(auditEntry);
     // Flush immediately for critical phases
@@ -56,6 +60,10 @@ export class AuditLogger {
   async close() {
     if (this.timer) clearInterval(this.timer);
     await this.flush();
+  }
+
+  async exportAudit(format = 'json') {
+    return AuditLogger.export(this.sessionId, format, this.logDir);
   }
 
   // Static method to read audit logs

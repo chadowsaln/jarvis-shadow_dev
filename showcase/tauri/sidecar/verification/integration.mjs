@@ -1,26 +1,80 @@
 // Verification Integration (V2.3): RunTool wrapper with Execute→Observe→Verify→Recover loop.
-import { getVerificationService, VERIFICATION_CONDITIONS, RECOVERY_STRATEGIES } from '../verification/index.mjs';
+import { VerificationService, VERIFICATION_CONDITIONS, RECOVERY_STRATEGIES } from '../verification/index.mjs';
 import { getAuditLogger } from '../verification/audit-logger.mjs';
 
+/** Turn a step/tool `verify` value into a condition list. Accepts a condition, an array, or { conditions }. */
+function toConditionList(value) {
+  if (!value) return null;
+  if (Array.isArray(value)) return value.filter(Boolean);
+  if (typeof value === 'object') {
+    if (Array.isArray(value.conditions)) return value.conditions.filter(Boolean);
+    if (typeof value.type === 'string') return [value];
+  }
+  return null;
+}
+
+/**
+ * Build the runner the verification service calls to actually execute a tool. It replays the
+ * original executor call (step/plan/tool/signal/intent/route/approvalRequest and any extra
+ * fields the caller supplied, such as idempotency keys), swapping in each attempt's args.
+ */
+function createRunner(baseRunTool) {
+  return async function verificationRunner(toolName, toolArgs, context = {}) {
+    const execution = context.execution && typeof context.execution === 'object' ? context.execution : {};
+    const tool = context.tool && (!toolName || context.tool.name === toolName) ? context.tool : execution.tool;
+    const call = {
+      ...execution,
+      ...(context.step ? { step: context.step } : {}),
+      ...(context.plan ? { plan: context.plan } : {}),
+      ...(tool ? { tool } : {}),
+      ...(context.route ? { route: context.route } : {}),
+      ...(context.approvalRequest ? { approvalRequest: context.approvalRequest } : {}),
+      ...(context.signal ? { signal: context.signal } : {}),
+      args: toolArgs ?? context.args ?? execution.args,
+    };
+    // An alternate tool has no resolved object here; name it so the base runner can resolve it.
+    if (typeof toolName === 'string' && toolName) call.toolName = toolName;
+    return baseRunTool(call);
+  };
+}
+
 export function createVerifiedRunTool(baseRunTool, options = {}) {
-  const verification = getVerificationService(options.verification);
-  const auditLogger = options.auditLogger || getAuditLogger();
+  if (typeof baseRunTool !== 'function') throw new Error('createVerifiedRunTool requires a runTool function');
   const enabled = options.enabled ?? true;
+  const auditLogger = options.auditLogger === false
+    ? null
+    : (options.auditLogger || getAuditLogger());
+  const verification = options.verification?.service
+    || new VerificationService({
+      ...(options.verification || {}),
+      runTool: createRunner(baseRunTool),
+    });
 
   if (enabled && auditLogger && typeof auditLogger.initialize === 'function') {
     auditLogger.initialize().catch(() => {});
   }
 
-  return async function verifiedRunTool({ step, plan, tool, args, signal, intent, route, approvalRequest }) {
-    if (!enabled) {
-      return baseRunTool({ step, plan, tool, args, signal, intent, route, approvalRequest });
+  const log = (entry) => {
+    try { auditLogger?.log(entry); } catch { /* logging never breaks the action */ }
+  };
+
+  return async function verifiedRunTool(call = {}) {
+    if (!enabled) return baseRunTool(call);
+
+    const { step, plan, tool, args, signal, intent, route, approvalRequest } = call;
+    const toolName = tool?.name || step?.tool;
+    const conditions = getVerificationConditions(toolName, step, options, tool);
+    const recovery = getRecoveryStrategy(toolName, step, options, tool);
+
+    if (conditions.length === 0 && !step?.verify && !tool?.verify) {
+      // Nothing to verify: keep the executor's exact behaviour and return shape.
+      return baseRunTool(call);
     }
 
-    const toolName = tool?.name || step?.tool;
     const startTime = Date.now();
 
     // Phase 1: Execute
-    auditLogger.log({
+    log({
       phase: 'execute',
       planId: plan?.id,
       stepId: step?.id,
@@ -33,22 +87,33 @@ export function createVerifiedRunTool(baseRunTool, options = {}) {
     let executionError;
 
     try {
-      executionResult = await baseRunTool({ step, plan, tool, args, signal, intent, route, approvalRequest });
+      executionResult = await baseRunTool(call);
     } catch (error) {
       executionError = error;
     }
 
     const durationMs = Date.now() - startTime;
 
-    // Phase 2: Verify (if conditions are defined for this tool)
-    const conditions = getVerificationConditions(toolName, step, options);
+    // Phase 2: Verify (if conditions are defined for this tool/step)
     let verificationResults = [];
+    const executionContext = {
+      toolName,
+      args,
+      result: executionResult,
+      step,
+      plan,
+      tool,
+      route,
+      signal,
+      intent,
+      approvalRequest,
+      execution: call,
+    };
 
     if (conditions.length > 0 && !executionError) {
-      const context = { toolName, args, result: executionResult, step, plan, route };
-      verificationResults = await verification.verify(conditions, context);
+      verificationResults = await verification.verify(conditions, executionContext);
 
-      auditLogger.log({
+      log({
         phase: 'verify',
         planId: plan?.id,
         stepId: step?.id,
@@ -58,15 +123,12 @@ export function createVerifiedRunTool(baseRunTool, options = {}) {
         durationMs,
       });
 
-      const allPassed = verificationResults.every(v => v.success);
-      if (allPassed) {
+      if (verificationResults.every(v => v.success)) {
         return executionResult;
       }
     }
 
     // Phase 3: Recover (if verification failed or execution errored)
-    const recovery = getRecoveryStrategy(toolName, step, options);
-
     if (executionError || verificationResults.some(v => !v.success)) {
       const auditEntry = {
         toolName,
@@ -81,9 +143,9 @@ export function createVerifiedRunTool(baseRunTool, options = {}) {
         status: executionError ? 'error' : 'verification_failed',
       };
 
-      const recoveryResult = await verification.recover(auditEntry, recovery);
+      const recoveryResult = await verification.recover(auditEntry, recovery, executionContext);
 
-      auditLogger.log({
+      log({
         phase: 'recover',
         planId: plan?.id,
         stepId: step?.id,
@@ -103,7 +165,7 @@ export function createVerifiedRunTool(baseRunTool, options = {}) {
       }
 
       if (recoveryResult.status === 'aborted') {
-        throw new Error('Execution aborted per recovery strategy');
+        throw new Error(recoveryResult.error || 'Execution aborted per recovery strategy');
       }
 
       // If recovery failed and we have an execution error, throw it
@@ -118,13 +180,18 @@ export function createVerifiedRunTool(baseRunTool, options = {}) {
   };
 }
 
-function getVerificationConditions(toolName, step, options) {
-  // Check for tool-specific verification conditions
-  const toolConditions = options.verificationConditions?.[toolName];
-  if (toolConditions) return toolConditions;
+function getVerificationConditions(toolName, step, options, tool) {
+  // Explicit tool-specific conditions win.
+  const toolConditions = toConditionList(options.verificationConditions?.[toolName]);
+  if (toolConditions) return expandConditions(toolConditions, step, toolName);
 
-  // Check for step-specific verification conditions
-  if (step?.verification) return step.verification;
+  // Step-opt-in: `verify` (the executor's flag) or the older `verification`.
+  const stepConditions = toConditionList(step?.verify) || toConditionList(step?.verification);
+  if (stepConditions) return expandConditions(stepConditions, step, toolName);
+
+  // Tool-opt-in: a tool may declare its own post-condition.
+  const declared = toConditionList(tool?.verify) || toConditionList(tool?.verification);
+  if (declared) return expandConditions(declared, step, toolName);
 
   // Default conditions based on tool type
   const defaultConditions = options.defaultConditions || {
@@ -141,7 +208,7 @@ function getVerificationConditions(toolName, step, options) {
     ],
   };
 
-  const conditions = defaultConditions[toolName] || [];
+  const conditions = toConditionList(defaultConditions[toolName]) || [];
   return expandConditions(conditions, step, toolName);
 }
 
@@ -160,11 +227,12 @@ function expandConditions(conditions, step, toolName) {
   });
 }
 
-function getRecoveryStrategy(toolName, step, options) {
+function getRecoveryStrategy(toolName, step, options, tool) {
   const toolRecovery = options.recoveryStrategies?.[toolName];
   if (toolRecovery) return toolRecovery;
 
   if (step?.recovery) return step.recovery;
+  if (tool?.recovery) return tool.recovery;
 
   // Default recovery strategies
   const defaults = options.defaultRecovery || {

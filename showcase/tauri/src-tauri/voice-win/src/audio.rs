@@ -47,12 +47,73 @@ impl Resampler {
     }
 }
 
-/// Where captured audio goes: the take buffer (16 kHz mono) and level events.
+pub const MIN_STREAM_CHUNK_MS: u32 = 20;
+pub const MAX_STREAM_CHUNK_MS: u32 = 100;
+pub const DEFAULT_STREAM_CHUNK_MS: u32 = 40;
+
+pub fn clamp_chunk_ms(ms: u32) -> u32 {
+    ms.clamp(MIN_STREAM_CHUNK_MS, MAX_STREAM_CHUNK_MS)
+}
+
+fn rms_level(samples: &[f32]) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt();
+    // Same scale as the Mac helper: about -55 dB is silence, -15 dB is loud speech.
+    ((20.0 * rms.max(1e-7).log10() as f64 + 55.0) / 40.0).clamp(0.0, 1.0)
+}
+
+/// Slices resampled 16 kHz mono f32 samples into fixed-duration s16le PCM chunks for Live Screen Call.
+/// Pure and cross-platform: never touches disk or audio devices.
+#[derive(Clone)]
+pub struct PcmChunker {
+    chunk_ms: u32,
+    target_samples: usize,
+    pending: Vec<f32>,
+}
+
+impl PcmChunker {
+    pub fn new(chunk_ms: u32) -> Self {
+        let chunk_ms = clamp_chunk_ms(chunk_ms);
+        let target_samples = (RATE as usize * chunk_ms as usize) / 1000;
+        PcmChunker { chunk_ms, target_samples, pending: Vec::with_capacity(target_samples * 2) }
+    }
+
+    pub fn chunk_ms(&self) -> u32 {
+        self.chunk_ms
+    }
+
+    pub fn target_samples(&self) -> usize {
+        self.target_samples
+    }
+
+    /// Accumulates 16 kHz mono samples in [-1.0, 1.0] and returns any complete (s16le bytes, RMS level) chunks.
+    pub fn push(&mut self, samples_16k: &[f32]) -> Vec<(Vec<u8>, f64)> {
+        self.pending.extend_from_slice(samples_16k);
+        let mut chunks = Vec::new();
+        while self.pending.len() >= self.target_samples {
+            let slice = &self.pending[..self.target_samples];
+            let level = rms_level(slice);
+            let mut bytes = Vec::with_capacity(self.target_samples * 2);
+            for &s in slice {
+                let sample = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                bytes.extend_from_slice(&sample.to_le_bytes());
+            }
+            chunks.push((bytes, level));
+            self.pending.drain(..self.target_samples);
+        }
+        chunks
+    }
+}
+
+/// Where captured audio goes: either the take buffer (16 kHz mono) + level events, or live PCM stream chunks.
 #[derive(Clone)]
 pub struct Sink {
     buf: Arc<Mutex<Vec<f32>>>,
     tx: Sender<Ev>,
     resampler: Option<Resampler>,
+    chunker: Option<PcmChunker>,
     channels: usize,
     mono: Vec<f32>,
     out: Vec<f32>,
@@ -60,7 +121,23 @@ pub struct Sink {
 
 impl Sink {
     pub fn new(buf: Arc<Mutex<Vec<f32>>>, tx: Sender<Ev>) -> Self {
-        Sink { buf, tx, resampler: None, channels: 1, mono: Vec::new(), out: Vec::new() }
+        Sink { buf, tx, resampler: None, chunker: None, channels: 1, mono: Vec::new(), out: Vec::new() }
+    }
+
+    pub fn streaming(tx: Sender<Ev>, chunk_ms: u32) -> Self {
+        Sink {
+            buf: Arc::new(Mutex::new(Vec::new())),
+            tx,
+            resampler: None,
+            chunker: Some(PcmChunker::new(chunk_ms)),
+            channels: 1,
+            mono: Vec::new(),
+            out: Vec::new(),
+        }
+    }
+
+    pub fn is_streaming(&self) -> bool {
+        self.chunker.is_some()
     }
 
     fn start(&mut self, rate: u32, channels: usize) {
@@ -76,13 +153,17 @@ impl Sink {
         if self.mono.is_empty() {
             return;
         }
-        let rms = (self.mono.iter().map(|s| s * s).sum::<f32>() / self.mono.len() as f32).sqrt();
-        // Same scale as the Mac helper: about -55 dB is silence, -15 dB is loud speech.
-        let level = ((20.0 * rms.max(1e-7).log10() as f64 + 55.0) / 40.0).clamp(0.0, 1.0);
         self.out.clear();
         if let Some(r) = self.resampler.as_mut() {
             r.push(&self.mono, &mut self.out);
         }
+        if let Some(chunker) = self.chunker.as_mut() {
+            for (pcm_s16le, level) in chunker.push(&self.out) {
+                let _ = self.tx.send(Ev::StreamChunk { pcm_s16le, level });
+            }
+            return;
+        }
+        let level = rms_level(&self.mono);
         self.buf.lock().unwrap().extend_from_slice(&self.out);
         let _ = self.tx.send(Ev::Level(level));
     }
@@ -256,8 +337,9 @@ pub mod pulse {
             "default PipeWire source".to_owned()
         };
         let said = label.clone();
+        let read_bytes = if sink.is_streaming() { 1280 } else { 3200 }; // 40 ms live, 100 ms dictation
         std::thread::spawn(move || {
-            let mut bytes = vec![0u8; 3200]; // 100 ms of 16-bit mono
+            let mut bytes = vec![0u8; read_bytes];
             let mut odd: Option<u8> = None;
             loop {
                 let n = match out.read(&mut bytes) {
@@ -709,5 +791,46 @@ mod tests {
         let other = mic_problem(&Error::with_message(ErrorKind::BackendError, "boom"), true).expect("a failure");
         assert_eq!((other.reason, other.detail.as_str()), ("failed", "boom"));
         assert_eq!(open_failed(ErrorKind::Xrun.into()).reason, "failed", "nothing that stops opening is ignored");
+    }
+
+    #[test]
+    fn pcm_chunker_frames_16k_s16le_carries_remainder_and_clamps() {
+        let mut c = PcmChunker::new(40);
+        assert_eq!(c.chunk_ms(), 40);
+        assert_eq!(c.target_samples(), 640);
+
+        // Push 500 samples: not yet a full 40 ms chunk.
+        assert!(c.push(&vec![0.0f32; 500]).is_empty());
+
+        // Push 200 more (total 700): yields 1 chunk (1,280 bytes), carries 60 samples.
+        let out1 = c.push(&vec![0.0f32; 200]);
+        assert_eq!(out1.len(), 1);
+        assert_eq!(out1[0].0.len(), 1280);
+        assert_eq!(out1[0].1, 0.0, "silence meters at 0.0");
+
+        // Push 580 loud/out-of-range samples (60 + 580 = 640): clamps without overflow and meters loud.
+        let mut loud = vec![1.5f32; 290];
+        loud.extend(std::iter::repeat(-1.5f32).take(290));
+        let out2 = c.push(&loud);
+        assert_eq!(out2.len(), 1);
+        assert_eq!(out2[0].0.len(), 1280);
+        assert!(out2[0].1 > 0.9, "loud signal meters near 1.0 ({})", out2[0].1);
+        // First 60 samples were 0.0, sample 60 is +1.5 -> +32767, last sample is -1.5 -> -32767.
+        let s0 = i16::from_le_bytes([out2[0].0[0], out2[0].0[1]]);
+        let s60 = i16::from_le_bytes([out2[0].0[120], out2[0].0[121]]);
+        let last = i16::from_le_bytes([out2[0].0[1278], out2[0].0[1279]]);
+        assert_eq!(s0, 0);
+        assert_eq!(s60, 32767);
+        assert_eq!(last, -32767);
+    }
+
+    #[test]
+    fn pcm_chunker_clamps_chunk_ms_bounds() {
+        let lo = PcmChunker::new(5);
+        assert_eq!(lo.chunk_ms(), MIN_STREAM_CHUNK_MS);
+        assert_eq!(lo.target_samples(), 320);
+        let hi = PcmChunker::new(500);
+        assert_eq!(hi.chunk_ms(), MAX_STREAM_CHUNK_MS);
+        assert_eq!(hi.target_samples(), 1600);
     }
 }

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { GeminiVoice, geminiAccount, plain, speechRequest, GEMINI_API, GEMINI_DEFAULT_VOICE, GEMINI_LOOK_VOICES, GEMINI_MODEL, GEMINI_TAGS, GEMINI_VOICES } from '../gemini.mjs';
+import { GeminiLiveVoice, GeminiVoice, geminiAccount, plain, speechRequest, GEMINI_API, GEMINI_DEFAULT_VOICE, GEMINI_LOOK_VOICES, GEMINI_MODEL, GEMINI_PACE, GEMINI_PITCH, GEMINI_TAGS, GEMINI_VOICES } from '../gemini.mjs';
 import { VOICE_CUES } from '../speech.mjs';
 
 const tick = (ms = 5) => new Promise((r) => setTimeout(r, ms));
@@ -68,10 +68,10 @@ assert.equal('annotations' in speechRequest('Hi.').input[0].content[0], false);
   assert.equal(calls[0].init.method, 'POST');
   assert.equal(calls[0].init.headers['x-goog-api-key'], 'AIza-test');
   assert.equal(calls[0].sent.input[0].content[0].text, 'One.');
-  assert.equal(calls[0].sent.input[0].content[0].annotations[0].style, 'warm, speaking quickly');
+  assert.equal(calls[0].sent.input[0].content[0].annotations[0].style, `warm, ${GEMINI_PACE}`);
   assert.equal(calls[0].sent.generation_config.speech_config[0].voice, 'Puck');
   assert.equal(calls[1].sent.input[0].content[0].text, 'Two.');
-  assert.equal(calls[1].sent.input[0].content[0].annotations[0].style, 'speaking quickly', 'no mood: the pace alone');
+  assert.equal(calls[1].sent.input[0].content[0].annotations[0].style, GEMINI_PACE, 'no mood: the JARVIS style alone');
   calls[1].body.push(audio([7, 8])); await tick();
   assert.deepEqual(got.audio, [], 'the second sentence waits for the first');
   calls[0].body.push('event: step.start\ndata: {"index":0,"step":{"type":"model_output"},"event_type":"step.start"}\n\n' + audio([1, 2])); await tick();
@@ -170,4 +170,31 @@ assert.deepEqual(await geminiAccount('k', { fetchImpl: async () => { throw new E
 assert.deepEqual(Object.keys(GEMINI_LOOK_VOICES), ['hybrid'], 'the same looks as sidekick.mjs LOOKS');
 for (const v of Object.values(GEMINI_LOOK_VOICES)) assert.ok(GEMINI_VOICES.some((x) => x.id === v), `${v} is a Gemini voice`);
 assert.equal(new Set(Object.values(GEMINI_LOOK_VOICES)).size, 1);
+assert.equal(GEMINI_PITCH, 1, 'native 24 kHz pitch for natural J.A.R.V.I.S. baritone');
+
+{ // Regression: GeminiLiveVoice must not falsely time out while idle after setupComplete waiting for the LLM's first sentence.
+  class FakeWS {
+    static last;
+    constructor(url) { this.url = url; this.sent = []; this.readyState = 1; FakeWS.last = this; }
+    send(s) { this.sent.push(JSON.parse(s)); }
+    close() { this.readyState = 3; }
+  }
+  const got = { audio: [], ended: 0, errors: [] };
+  const live = new GeminiLiveVoice({
+    key: 'AIza-test', voice: 'Charon', WebSocketImpl: FakeWS, openTimeout: 25, audioTimeout: 25,
+    onAudio: (a) => got.audio.push([...a]), onEnd: () => got.ended++, onError: (e) => got.errors.push(e),
+  }).open();
+  const ws = FakeWS.last;
+  ws.onopen();
+  await ws.onmessage({ data: JSON.stringify({ setupComplete: {} }) });
+  // Wait longer than audioTimeout before sending the first sentence (simulates a slow LLM turn).
+  await tick(60);
+  assert.equal(got.errors.length, 0, 'idle session after setupComplete must not time out');
+  live.say('All systems online.');
+  live.end();
+  await ws.onmessage({ data: JSON.stringify({ serverContent: { modelTurn: { parts: [{ inlineData: { data: b64([1, 2]) } }] }, turnComplete: true } }) });
+  assert.deepEqual(got.audio, [[1, 2]]);
+  assert.equal(got.ended, 1);
+  assert.equal(got.errors.length, 0);
+}
 console.log('gemini tests passed');

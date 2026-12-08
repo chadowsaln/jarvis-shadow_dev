@@ -232,8 +232,16 @@ void main() {
 }`;
 
   // How fast each part of the machine runs, by state: sleeping is a crawl, thinking races.
-  const PACE = { idle: 1, listening: 1.15, thinking: 1.9, tool_execution: 1.4, speaking: 1.18, success: 1, error: 0.55, offline: 0.45, sleeping: 0.16 };
-  const STATES = { idle: 0, listening: 1, thinking: 2, tool_execution: 3, speaking: 4, success: 5, error: 6, offline: 7, sleeping: 8 };
+  const PACE = {
+    idle: 1, listening: 1.15, thinking: 1.9, tool_execution: 1.4, speaking: 1.18,
+    success: 1, error: 0.55, offline: 0.45, sleeping: 0.16,
+    live_listening: 1.25, live_thinking: 1.9, live_speaking: 1.3,
+  };
+  const STATES = {
+    idle: 0, listening: 1, thinking: 2, tool_execution: 3, speaking: 4,
+    success: 5, error: 6, offline: 7, sleeping: 8,
+    live_listening: 1, live_thinking: 2, live_speaking: 4,
+  };
 
   // ---- the six styles ----
   // One shader pair and one geometry budget serve all of them; a style is a table of how much of each motif it shows,

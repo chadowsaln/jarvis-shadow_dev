@@ -222,6 +222,49 @@ pub(crate) fn keys_state(keys: bool) -> (u8, bool) {
     (mods_from_x11(mask), other)
 }
 
+/// Parse X11 WM_CLASS (`instance\0Class\0`) into the class name (falling back to instance).
+fn parse_wm_class(bytes: &[u8]) -> String {
+    let parts: Vec<&str> = bytes
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| std::str::from_utf8(s).ok())
+        .collect();
+    parts.last().or_else(|| parts.first()).copied().unwrap_or("").to_string()
+}
+
+/// Optional X11 fallback for Live Screen Call privacy guard: reads _NET_ACTIVE_WINDOW's WM_CLASS and title.
+/// On Wayland the sidecar queries AT-SPI directly first and only falls back here when needed.
+pub(crate) fn active_window() -> Option<(String, String)> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
+    let (conn, screen) = x11rb::connect(None).ok()?;
+    let root = conn.setup().roots.get(screen)?.root;
+    let active_atom = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW").ok()?.reply().ok()?.atom;
+    let prop = conn.get_property(false, root, active_atom, AtomEnum::WINDOW, 0, 1).ok()?.reply().ok()?;
+    let win = prop.value32()?.next().filter(|&w| w != 0)?;
+    let class_prop = conn.get_property(false, win, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256).ok()?.reply().ok();
+    let app = class_prop.map(|p| parse_wm_class(&p.value)).unwrap_or_default();
+    let utf8_atom = conn.intern_atom(false, b"UTF8_STRING").ok().and_then(|c| c.reply().ok()).map(|r| r.atom);
+    let net_name_atom = conn.intern_atom(false, b"_NET_WM_NAME").ok().and_then(|c| c.reply().ok()).map(|r| r.atom);
+    let title = net_name_atom
+        .and_then(|a| utf8_atom.and_then(|u| conn.get_property(false, win, a, u, 0, 512).ok()?.reply().ok()))
+        .and_then(|p| String::from_utf8(p.value).ok())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            conn.get_property(false, win, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 512)
+                .ok()?
+                .reply()
+                .ok()
+                .map(|p| String::from_utf8_lossy(&p.value).into_owned())
+        })
+        .unwrap_or_default();
+    if app.is_empty() && title.is_empty() {
+        None
+    } else {
+        Some((app, title))
+    }
+}
+
 // ---------- screenshots ----------
 
 /// Claude's own cap on a picture's long side: a bigger one is shrunk again on its way and its coordinates drift.
@@ -791,6 +834,13 @@ mod tests {
     fn the_portal_answers_on_a_path_made_from_the_bus_name_and_token() {
         assert_eq!(portal_request_path(":1.42", "roamies_7_0"), "/org/freedesktop/portal/desktop/request/1_42/roamies_7_0");
         assert_eq!(portal_request_path(":1.1024", "t"), "/org/freedesktop/portal/desktop/request/1_1024/t");
+    }
+
+    #[test]
+    fn wm_class_picks_the_application_class_name() {
+        assert_eq!(parse_wm_class(b"bitwarden\0Bitwarden\0"), "Bitwarden");
+        assert_eq!(parse_wm_class(b"code\0"), "code");
+        assert_eq!(parse_wm_class(b""), "");
     }
 
     #[test]

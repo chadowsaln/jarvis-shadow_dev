@@ -732,3 +732,82 @@ export function checkDrawAction({ kind, url, text, action } = {}, { allowActions
     default: return verdict(BLOCK, `${kind} isn't something a drawing can do.`);
   }
 }
+export const LIVE_SCREEN_PRIVATE_APPS = [
+  '1password', 'bitwarden', 'keepassxc', 'keepass', 'seahorse', 'kleopatra', 'kwalletmanager',
+  'authenticator', 'gnome-authenticator', 'ente-auth', 'yubioath', 'proton-pass', 'dashlane',
+  'lastpass', 'enpass',
+];
+
+export const LIVE_SCREEN_PRIVATE_TITLES = [
+  /\b(inprivate|incognito|private browsing|private window)\b/i,
+  /(\.env(\.[\w-]+)?\b|id_(rsa|ed25519)|\.pem\b|secrets?\.(ya?ml|json|toml)|credentials\b|auth\.json\b)/i,
+  /\b(unlock keyring|authentication required|enter password|master password|two-factor|2fa|recovery codes?)\b/i,
+];
+
+
+
+export function checkVerificationCommand(command, args = []) {
+  // Verification commands are diagnostic commands; block shell metacharacters/unlisted commands.
+  return checkDiagnosticCommand(command, args);
+}
+
+export function checkLiveScreenApp(app, title = '', { extraBlockedApps = [], strictPrivacyMode = false } = {}) {
+  const a = String(app ?? '').trim().toLowerCase();
+  const t = String(title ?? '');
+  const blocked = [...LIVE_SCREEN_PRIVATE_APPS, ...extraBlockedApps].map((x) => String(x).toLowerCase());
+  if (a && blocked.includes(a)) return { level: BLOCK, reason: `private app: ${a}` };
+  for (const re of LIVE_SCREEN_PRIVATE_TITLES) {
+    if (re.test(t)) return { level: BLOCK, reason: `private title: ${t}` };
+  }
+  if (!a && !t) {
+    if (strictPrivacyMode) return { level: BLOCK, reason: 'unknown window (strict)' };
+    return { level: SAFE, reason: 'unknown_window' };
+  }
+  return { level: SAFE, reason: 'ok' };
+}
+
+const LIVE_SENSITIVE_KEYS = new Set(['data', 'pcm', 'inlinedata', 'apikey', 'api_key', 'token', 'authorization']);
+const SENSITIVE_KEY_RE = /(^|_)(api_?key|token|authorization)$/i;
+
+function stripSensitiveFromString(s) {
+  let out = s;
+  out = out.replace(/\?(key|token|authorization|api_?key)=[^&\s#]*&/gi, '?');
+  out = out.replace(/[?&](key|token|authorization|api_?key)=[^&\s#]*/gi, '');
+  return out;
+}
+
+function redactValue(v) {
+  if (v === null || v === undefined) return v;
+  if (typeof v === 'string') {
+    // redact private window titles
+    for (const re of LIVE_SCREEN_PRIVATE_TITLES) {
+      if (re.test(v)) return '[redacted private title]';
+    }
+    if (/[?&](key|token|authorization|api_?key)=/i.test(v)) return stripSensitiveFromString(v);
+    return v;
+  }
+  if (Array.isArray(v)) return v.map(redactValue);
+  if (typeof v === 'object') {
+    const out = {};
+    for (const k of Object.keys(v)) {
+      const kl = k.toLowerCase();
+      if (LIVE_SENSITIVE_KEYS.has(kl) || SENSITIVE_KEY_RE.test(k)) {
+        if (typeof v[k] === 'string' && (kl === 'data' || kl === 'pcm' || kl === 'inlinedata')) {
+          out[k] = `[${Buffer.from(v[k], 'base64').length} bytes]`;
+        } else if (typeof v[k] === 'string') {
+          out[k] = '[redacted]';
+        } else {
+          out[k] = redactValue(v[k]);
+        }
+      } else {
+        out[k] = redactValue(v[k]);
+      }
+    }
+    return out;
+  }
+  return v;
+}
+
+export function redactLiveEvent(ev) {
+  return redactValue(ev ?? {});
+}

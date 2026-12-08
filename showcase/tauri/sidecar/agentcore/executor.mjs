@@ -4,8 +4,23 @@
 
 import { isPlanTerminal, updateStep, STEP_STATUS, PLAN_STATUS, refreshPlan } from './planner.mjs';
 import { createApprovalStore, interpretApprovalResponse, fingerprintAction } from './permissions.mjs';
+import { createVerifiedRunTool } from '../verification/integration.mjs';
 
 function now() { return Date.now(); }
+
+// The caller's signal (a Live Call tool cancellation, a stop) must reach the tool itself. Each step
+// gets its own controller so cancel() stays per-executor, and this links the two: aborting the
+// caller's signal aborts the step's controller, which is the signal handed to runTool.
+function linkAbort(parent, child) {
+  if (!parent) return () => {};
+  if (parent.aborted) {
+    try { child.abort(parent.reason); } catch {}
+    return () => {};
+  }
+  const onAbort = () => { try { child.abort(parent.reason); } catch {} };
+  parent.addEventListener?.('abort', onAbort, { once: true });
+  return () => parent.removeEventListener?.('abort', onAbort);
+}
 
 export function createExecutor({
   runTool, // async ({ step, plan, tool, args, signal, intent, route }) => result
@@ -24,6 +39,11 @@ export function createExecutor({
   let revoked = false;
   const inFlight = new Set(); // guard against concurrent duplicate execution of one step
   const store = approvals || createApprovalStore({ now: nowFn, ...(approvalTtlMs != null ? { defaultTtlMs: approvalTtlMs } : {}) });
+  // V2.3 verification is opt-in per step/tool and can be disabled with JARVIS_VERIFICATION=0.
+  // The wrapper is only built when a step or tool actually asks for it, so executors that never
+  // verify keep exactly their old behaviour (and never touch the audit log).
+  const verificationEnabled = process.env.JARVIS_VERIFICATION !== '0';
+  let verifiedRunTool = null;
 
   const log = (entry) => {
     const e = { at: nowFn(), ...entry };
@@ -78,6 +98,11 @@ export function createExecutor({
 
   async function executeStepInner(plan, step, ctx = {}) {
     if (cancelled) return { status: 'cancelled', reason: 'cancelled' };
+    if (ctx?.signal?.aborted) {
+      updateStep(plan, step.id, { status: STEP_STATUS.cancelled, error: 'cancelled' });
+      log({ type: 'step_cancelled', planId: plan?.id ?? null, stepId: step?.id ?? null, reason: 'cancelled' });
+      return { status: 'cancelled', reason: 'cancelled' };
+    }
     if (revoked) {
       updateStep(plan, step.id, { status: STEP_STATUS.failed, error: 'permission revoked before execution', attempts: (step.attempts || 0) + 1 });
       log({ type: 'step_denied', planId: plan.id, stepId: step.id, reason: 'permission revoked before execution' });
@@ -233,8 +258,29 @@ export function createExecutor({
 
     const ac = new AbortController();
     currentAbort = ac;
+    const unlinkAbort = linkAbort(ctx?.signal, ac);
+    const call = {
+      step,
+      plan,
+      tool: preExec.tool || routed.tool,
+      args: finalArgs,
+      signal: ac.signal,
+      intent: ctx.intent,
+      route: preExec,
+      approvalRequest,
+      ...(step?.idempotencyKey ? { idempotencyKey: step.idempotencyKey } : {}),
+      ...(ctx?.idempotencyKey ? { idempotencyKey: ctx.idempotencyKey } : {}),
+    };
     try {
-      const result = await runTool({ step, plan, tool: preExec.tool || routed.tool, args: finalArgs, signal: ac.signal, intent: ctx.intent, route: preExec, approvalRequest });
+      // Execute→Observe→Verify→Recover only when this step (or its tool) opted in. The verified
+      // wrapper returns the tool's own result, so the executor's completed-step shape is unchanged.
+      let result;
+      if (verificationEnabled && (step?.verify || call.tool?.verify)) {
+        if (!verifiedRunTool) verifiedRunTool = createVerifiedRunTool(runTool, { enabled: true });
+        result = await verifiedRunTool(call);
+      } else {
+        result = await runTool(call);
+      }
       if (cancelled || ac.signal.aborted) {
         updateStep(plan, step.id, { status: STEP_STATUS.cancelled, error: 'cancelled' });
         log({ type: 'step_cancelled', planId: plan.id, stepId: step.id });
@@ -250,6 +296,7 @@ export function createExecutor({
       log({ type: st === STEP_STATUS.cancelled ? 'step_cancelled' : 'step_failed', planId: plan.id, stepId: step.id, error: msg });
       return { status: st === STEP_STATUS.cancelled ? 'cancelled' : 'failed', reason: msg };
     } finally {
+      unlinkAbort();
       if (currentAbort === ac) currentAbort = null;
     }
   }

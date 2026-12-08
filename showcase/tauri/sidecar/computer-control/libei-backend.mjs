@@ -47,10 +47,55 @@ export function findInputHelper(env = process.env) {
   }) || null;
 }
 
+const SHIFT = 42; // KEY_LEFTSHIFT
+const ASCII_KEYS = {
+  '1': [2], '!': [SHIFT, 2], '2': [3], '@': [SHIFT, 3], '3': [4], '#': [SHIFT, 4],
+  '4': [5], '$': [SHIFT, 5], '5': [6], '%': [SHIFT, 6], '6': [7], '^': [SHIFT, 7],
+  '7': [8], '&': [SHIFT, 8], '8': [9], '*': [SHIFT, 9], '9': [10], '(': [SHIFT, 10],
+  '0': [11], ')': [SHIFT, 11], '-': [12], '_': [SHIFT, 12], '=': [13], '+': [SHIFT, 13],
+  '\t': [15], '\n': [28], ' ': [57],
+  'q': [16], 'w': [17], 'e': [18], 'r': [19], 't': [20], 'y': [21], 'u': [22], 'i': [23], 'o': [24], 'p': [25],
+  '[': [26], '{': [SHIFT, 26], ']': [27], '}': [SHIFT, 27],
+  'a': [30], 's': [31], 'd': [32], 'f': [33], 'g': [34], 'h': [35], 'j': [36], 'k': [37], 'l': [38],
+  ';': [39], ':': [SHIFT, 39], "'": [40], '"': [SHIFT, 40], '`': [41], '~': [SHIFT, 41], '\\': [43], '|': [SHIFT, 43],
+  'z': [44], 'x': [45], 'c': [46], 'v': [47], 'b': [48], 'n': [49], 'm': [50],
+  ',': [51], '<': [SHIFT, 51], '.': [52], '>': [SHIFT, 52], '/': [53], '?': [SHIFT, 53],
+};
+
+/** Map a printable ASCII char (plus space/tab/newline) to evdev key codes, or null if non-ASCII. */
+export function asciiToEvdev(ch) {
+  if (ASCII_KEYS[ch]) return ASCII_KEYS[ch];
+  const lower = ch.toLowerCase();
+  if (ch !== lower && ASCII_KEYS[lower]) return [SHIFT, ...ASCII_KEYS[lower]];
+  return null;
+}
+
+function writeClipboardLinux(text) {
+  const attempts = process.env.WAYLAND_DISPLAY
+    ? [['wl-copy', []], ['xclip', ['-selection', 'clipboard']], ['xsel', ['--clipboard', '--input']]]
+    : [['xclip', ['-selection', 'clipboard']], ['xsel', ['--clipboard', '--input']], ['wl-copy', []]];
+  return (async () => {
+    for (const [cmd, args] of attempts) {
+      const ok = await new Promise((resolve) => {
+        try {
+          const p = spawn(cmd, args, { stdio: ['pipe', 'ignore', 'ignore'] });
+          p.on('error', () => resolve(false));
+          p.on('close', (code) => resolve(code === 0));
+          p.stdin.on('error', () => {});
+          p.stdin.end(String(text));
+        } catch { resolve(false); }
+      });
+      if (ok) return true;
+    }
+    return false;
+  })();
+}
+
 export class LibeiBackend {
   constructor(opts = {}) {
     this.helper = opts.helper ?? findInputHelper();
     this.text = null;
+    this.keyboard = null;
     this.backend = null;
     this._child = null;
     this._ready = null;
@@ -61,6 +106,7 @@ export class LibeiBackend {
     this._probeAt = 0;
     this._dead = null;
     this._fallback = null;
+    this._writeClipboard = opts.writeClipboard ?? writeClipboardLinux;
   }
 
   getBackend() { return this.backend || 'libei'; }
@@ -144,6 +190,7 @@ export class LibeiBackend {
           if (message.event === 'ready') {
             this.backend = message.backend || 'libei';
             this.text = !!message.text;
+            this.keyboard = message.keyboard !== false;
             finish(null, message);
           } else if (message.event === 'error') {
             const reason = message.reason || 'the desktop refused remote control.';
@@ -201,12 +248,14 @@ export class LibeiBackend {
   async relative(dx, dy) { await this._call('move_relative', { dx, dy }); return { ok: true }; }
 
   async click(x, y, opts = {}) {
-    await this._call('click', { x: Number.isFinite(x) ? x : null, y: Number.isFinite(y) ? y : null, button: opts.button || 'left' });
+    const button = typeof opts === 'string' ? opts : (opts?.button || 'left');
+    await this._call('click', { x: Number.isFinite(x) ? x : null, y: Number.isFinite(y) ? y : null, button });
     return { ok: true };
   }
 
   async doubleClick(x, y, opts = {}) {
-    await this._call('click', { x: Number.isFinite(x) ? x : null, y: Number.isFinite(y) ? y : null, button: opts.button || 'left', count: 2 });
+    const button = typeof opts === 'string' ? opts : (opts?.button || 'left');
+    await this._call('click', { x: Number.isFinite(x) ? x : null, y: Number.isFinite(y) ? y : null, button, count: 2 });
     return { ok: true };
   }
 
@@ -226,19 +275,37 @@ export class LibeiBackend {
   }
 
   /**
-   * Text needs the desktop's `ei_text` (GNOME 46+, KDE 6.1+). Where it is missing, typing falls
-   * back to ydotool, and if that is not installed the error says exactly which of the two is
-   * needed instead of silently typing nothing.
+   * Text prefers the desktop's `ei_text` (GNOME 46+, KDE 6.1+ when exposed). Where `ei_text` is
+   * absent, typing falls back in order to:
+   *   1. `ydotool` if installed and running,
+   *   2. direct `ei_keyboard` evdev keystrokes for ASCII text (works on KDE/portal-notify with no extra daemon),
+   *   3. clipboard paste (`wl-copy`/`xclip`/`xsel` + `Control+v`) for non-ASCII / Unicode text (e.g. Arabic).
    */
   async type(text, opts = {}) {
     await this._start();
-    if (!this.text) {
-      const ydotool = await this._ydotool();
-      if (ydotool) return ydotool.type(text, opts);
-      throw new Error('Typing needs either a newer desktop (text input through libei) or ydotool: install ydotool and start ydotoold, or use linux_set_text on a text field.');
+    const str = String(text);
+    if (this.text) {
+      await this._call('type', { text: str }, 60_000);
+      return { ok: true };
     }
-    await this._call('type', { text: String(text) }, 60_000);
-    return { ok: true };
+    const ydotool = await this._ydotool();
+    if (ydotool) return ydotool.type(str, opts);
+    if (this.keyboard) {
+      const seq = [...str.replace(/\r\n?/g, '\n')].map((ch) => asciiToEvdev(ch));
+      if (seq.every(Boolean)) {
+        const delayMs = typeof opts === 'number' ? opts : Number(opts?.delayMs ?? 0);
+        for (const codes of seq) {
+          await this._call('key', { codes });
+          if (delayMs > 0) await new Promise((r) => setTimeout(r, Math.min(delayMs, 50)));
+        }
+        return { ok: true };
+      }
+      if (await this._writeClipboard(str)) {
+        await this.hotkey(['Control'], 'v');
+        return { ok: true };
+      }
+    }
+    throw new Error('Typing needs either a newer desktop (text input through libei), ydotool, or wl-copy/xclip for non-ASCII text.');
   }
 
   async press(key) {

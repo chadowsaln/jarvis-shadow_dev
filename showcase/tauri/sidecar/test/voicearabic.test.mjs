@@ -1,7 +1,7 @@
 // Arabic through the three voices that can speak: what each request carries, what is refused, and that one reply at a
 // time is still all that plays. Fakes stand in for the network; nothing here needs a key or a sound card.
 import assert from 'node:assert/strict';
-import { GeminiVoice } from '../gemini.mjs';
+import { GeminiVoice, GEMINI_PACE } from '../gemini.mjs';
 import { FishVoice } from '../fish.mjs';
 import { StudioVoice } from '../voicestudio.mjs';
 import { createSpeaker } from '../speaker.mjs';
@@ -33,7 +33,7 @@ const audioEvent = (bytes) => `event: step.delta\ndata: ${JSON.stringify({ index
   assert.equal('annotations' in calls[0].input[0].content[0], false, 'no English style or pace on Arabic');
   assert.equal(calls[0].generation_config.speech_config[0].voice, 'Sulafat', "the user's Arabic voice");
   assert.equal(calls[1].input[0].content[0].text, 'Hello there.');
-  assert.equal(calls[1].input[0].content[0].annotations[0].style, 'speaking quickly', 'English keeps Gemini\'s pace fix');
+  assert.equal(calls[1].input[0].content[0].annotations[0].style, GEMINI_PACE, 'English keeps Gemini\'s JARVIS delivery style');
   assert.equal(calls[1].generation_config.speech_config[0].voice, 'Puck');
 }
 

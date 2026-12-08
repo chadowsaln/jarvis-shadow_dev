@@ -54,9 +54,19 @@ pub enum Ev {
     Cmd(Value),
     StdinClosed,
     Level(f64),
+    StreamChunk { pcm_s16le: Vec<u8>, level: f64 },
     AudioFailed(MicError),
     Text { take: u64, text: String, last: bool },
     EngineFailed(String),
+}
+
+pub fn parse_stream_chunk_ms(msg: &Value) -> u32 {
+    let raw = msg
+        .get("chunkMs")
+        .and_then(Value::as_u64)
+        .map(|n| n.min(u32::MAX as u64) as u32)
+        .unwrap_or(audio::DEFAULT_STREAM_CHUNK_MS);
+    audio::clamp_chunk_ms(raw)
 }
 
 // ---------- transcription (its own thread: loading and reading never stall the hotkey loop) ----------
@@ -183,6 +193,9 @@ struct Voice {
     // hearing that happens elsewhere: Gemini's transcription). Off by default: the default is on-device only.
     take_audio: bool,
     take_wav: Option<String>,
+    // Live Screen Call continuous 16 kHz PCM streaming mode (mutually exclusive with turn-based dictation).
+    streaming: bool,
+    stream_chunk_ms: u32,
     tx: Sender<Ev>,
     t0: Instant,
 }
@@ -218,6 +231,8 @@ impl Voice {
             ink: ink::Ink::default(),
             take_audio: false,
             take_wav: None,
+            streaming: false,
+            stream_chunk_ms: audio::DEFAULT_STREAM_CHUNK_MS,
             tx,
             t0: Instant::now(),
         }
@@ -247,6 +262,9 @@ impl Voice {
     }
 
     fn tick(&mut self) {
+        if self.streaming {
+            return;
+        }
         let now = self.now();
         self.tick_keys(now);
         self.ink.set_armed(matches!(self.phase, Phase::Armed | Phase::Holding), now);
@@ -417,7 +435,11 @@ impl Voice {
         }
         log(&format!("mic: {}", name.as_deref().unwrap_or("default")));
         self.mic = name;
-        if matches!(self.phase, Phase::Armed | Phase::Holding | Phase::HandsFree) && self.source.is_some() {
+        if self.streaming {
+            let chunk_ms = self.stream_chunk_ms;
+            self.stop_audio();
+            self.open_stream_audio(chunk_ms);
+        } else if matches!(self.phase, Phase::Armed | Phase::Holding | Phase::HandsFree) && self.source.is_some() {
             // The take keeps what it has; the rest comes from the new device.
             self.stop_audio();
             self.start_audio();
@@ -425,6 +447,63 @@ impl Voice {
             // Not listening: nothing to open, but the panel's status should say what will be used.
             emit(json!({ "type": "mic", "state": if self.mic.is_none() { "default" } else { "saved" }, "name": self.mic.clone().unwrap_or_default(), "wanted": self.mic.clone() }));
         }
+    }
+
+    fn open_stream_audio(&mut self, chunk_ms: u32) {
+        let sink = Sink::streaming(self.tx.clone(), chunk_ms);
+        let picked = self.mic.clone();
+        let started = match &self.test_audio {
+            Some(p) => audio::play_file(p, sink).map_err(|e| MicError::new("failed", e)),
+            None => audio::open_mic(sink, picked.as_deref()),
+        };
+        match started {
+            Ok((s, info)) => {
+                self.source = Some(s);
+                self.streaming = true;
+                self.stream_chunk_ms = chunk_ms;
+                emit(json!({
+                    "type": "stream_state",
+                    "active": true,
+                    "rate": RATE,
+                    "chunkMs": chunk_ms,
+                    "device": info.used,
+                }));
+            }
+            Err(e) => {
+                log(&format!("live stream audio: {} ({})", e.detail, e.reason));
+                self.streaming = false;
+                self.stop_audio();
+                emit(json!({ "type": "stream_error", "reason": e.reason, "message": e.detail }));
+                emit(json!({ "type": "stream_state", "active": false }));
+            }
+        }
+    }
+
+    fn stream_start(&mut self, chunk_ms: u32) {
+        let chunk_ms = audio::clamp_chunk_ms(chunk_ms);
+        if self.phase != Phase::Idle {
+            self.cancel();
+        }
+        if self.streaming {
+            self.stop_audio();
+            self.streaming = false;
+        }
+        if !keys::mic_allowed() && self.test_audio.is_none() {
+            emit(json!({ "type": "stream_error", "reason": "blocked", "message": "Microphone permission denied" }));
+            emit(json!({ "type": "stream_state", "active": false }));
+            return;
+        }
+        self.open_stream_audio(chunk_ms);
+    }
+
+    fn stream_stop(&mut self) {
+        if !self.streaming && self.source.is_none() {
+            emit(json!({ "type": "stream_state", "active": false }));
+            return;
+        }
+        self.stop_audio();
+        self.streaming = false;
+        emit(json!({ "type": "stream_state", "active": false }));
     }
 
     fn stop_audio(&mut self) {
@@ -574,6 +653,9 @@ impl Voice {
 
     /// Start listening hands-free without a key press (after an area snap). Ends on a pause or a tap.
     fn listen_now(&mut self) {
+        if self.streaming {
+            return;
+        }
         self.take_wav = None;
         if self.phase != Phase::Idle {
             return;
@@ -588,6 +670,9 @@ impl Voice {
     /// The talk shortcut where the keys can't be watched (`roamies --talk`): the first one starts listening
     /// hands-free, the next one sends what was said (so does a pause).
     fn toggle(&mut self) {
+        if self.streaming {
+            return;
+        }
         match self.phase {
             Phase::Idle => self.listen_now(),
             Phase::Armed | Phase::Holding | Phase::HandsFree => {
@@ -620,14 +705,35 @@ impl Voice {
                 }
                 Some("mic") => self.set_mic(msg.get("name").and_then(Value::as_str).map(str::to_owned)),
                 Some("audio") => self.set_take_audio(msg.get("on").and_then(Value::as_bool) == Some(true)),
+                Some("stream_start") => self.stream_start(parse_stream_chunk_ms(&msg)),
+                Some("stream_stop") => self.stream_stop(),
                 // Muting the speakers while listening is macOS-only for now.
                 _ => {}
             },
-            Ev::StdinClosed => return true,
+            Ev::StdinClosed => {
+                if self.streaming {
+                    self.stream_stop();
+                }
+                return true;
+            }
             Ev::Level(v) => self.on_level(v),
+            Ev::StreamChunk { pcm_s16le, level } => {
+                if self.streaming {
+                    emit(json!({
+                        "type": "stream_chunk",
+                        "pcm": base64(&pcm_s16le),
+                        "level": (level * 100.0).round() / 100.0,
+                    }));
+                }
+            }
             Ev::AudioFailed(e) => {
                 log(&format!("audio stream: {} ({})", e.detail, e.reason));
-                if matches!(self.phase, Phase::Armed | Phase::Holding | Phase::HandsFree) {
+                if self.streaming {
+                    self.stop_audio();
+                    self.streaming = false;
+                    emit(json!({ "type": "stream_error", "reason": e.reason, "message": e.detail }));
+                    emit(json!({ "type": "stream_state", "active": false }));
+                } else if matches!(self.phase, Phase::Armed | Phase::Holding | Phase::HandsFree) {
                     emit(mic_error(&e));
                     self.cancel();
                 }
@@ -980,6 +1086,47 @@ mod tests {
         v.handle(Ev::AudioFailed(MicError::new("lost", "unplugged")));
         assert_eq!(v.phase, Phase::Idle, "the take ends");
         assert!(v.source.is_none(), "the microphone is off");
+        let _ = std::fs::remove_file(wav);
+    }
+
+    #[test]
+    fn stream_command_parsing_clamps_and_defaults() {
+        assert_eq!(parse_stream_chunk_ms(&json!({ "cmd": "stream_start" })), 40);
+        assert_eq!(parse_stream_chunk_ms(&json!({ "cmd": "stream_start", "chunkMs": 60 })), 60);
+        assert_eq!(parse_stream_chunk_ms(&json!({ "cmd": "stream_start", "chunkMs": 5 })), 20);
+        assert_eq!(parse_stream_chunk_ms(&json!({ "cmd": "stream_start", "chunkMs": 500 })), 100);
+    }
+
+    #[test]
+    fn stream_mode_is_mutually_exclusive_with_dictation_and_releases_mic_on_stop() {
+        let (mut v, _jobs, wav) = voice();
+        // Starting stream while a dictation take is active cancels the take first.
+        v.toggle();
+        assert_eq!(v.phase, Phase::HandsFree);
+        v.handle(Ev::Cmd(json!({ "cmd": "stream_start", "chunkMs": 40 })));
+        assert_eq!(v.phase, Phase::Idle, "dictation was cancelled");
+        assert!(v.streaming, "live streaming is active");
+        assert!(v.source.is_some(), "mic source is open");
+        assert_eq!(v.stream_chunk_ms, 40);
+
+        // Dictation triggers are ignored while streaming.
+        v.toggle();
+        v.listen_now();
+        assert_eq!(v.phase, Phase::Idle, "dictation stays off while streaming");
+        assert!(v.streaming);
+
+        // Stopping releases the mic immediately.
+        v.handle(Ev::Cmd(json!({ "cmd": "stream_stop" })));
+        assert!(!v.streaming);
+        assert!(v.source.is_none(), "mic source dropped on stream_stop");
+
+        // AudioFailed while streaming exits streaming cleanly.
+        v.handle(Ev::Cmd(json!({ "cmd": "stream_start", "chunkMs": 20 })));
+        assert!(v.streaming);
+        v.handle(Ev::AudioFailed(MicError::new("lost", "unplugged")));
+        assert!(!v.streaming);
+        assert!(v.source.is_none());
+
         let _ = std::fs::remove_file(wav);
     }
 }

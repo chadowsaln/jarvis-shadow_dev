@@ -70,6 +70,34 @@ struct MicPick(Mutex<Option<String>>);
 struct TakeAudio(AtomicBool);
 /// macOS: the "drag me into the list" panel the hands helper shows under System Settings.
 struct PermGuide(Mutex<Option<Child>>);
+/// Live Screen Call tray menu item handle so its label flips immediately between Start and End.
+struct LiveMenuItem(Mutex<Option<MenuItem<Wry>>>);
+/// Whether a Live Screen Call is currently active (starting | active | reconnecting).
+static LIVE_CALL_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+fn live_call_is_active(state: &str) -> bool {
+    matches!(state, "starting" | "active" | "reconnecting")
+}
+
+fn live_call_menu_label(active: bool) -> &'static str {
+    if active { "End Live Screen Call 🔴" } else { "Start Live Screen Call" }
+}
+
+fn sync_live_call_state(app: &AppHandle, msg: &Value) {
+    if msg.get("kind").and_then(Value::as_str) != Some("live_call") {
+        return;
+    }
+    if msg.get("type").and_then(Value::as_str) != Some("state") {
+        return;
+    }
+    let active = msg.get("state").and_then(Value::as_str).is_some_and(live_call_is_active);
+    LIVE_CALL_ACTIVE.store(active, Ordering::Relaxed);
+    if let Ok(slot) = app.state::<LiveMenuItem>().0.lock() {
+        if let Some(item) = slot.as_ref() {
+            let _ = item.set_text(live_call_menu_label(active));
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DesktopPhase {
@@ -1474,7 +1502,13 @@ fn menu_items(app: &AppHandle, items: &[Value]) -> tauri::Result<Vec<Box<dyn IsM
             out.push(Box::new(CheckMenuItem::with_id(app, id, label, enabled, checked, None::<&str>)?));
         } else {
             let accel = it.get("accel").and_then(Value::as_str);
-            out.push(Box::new(MenuItem::with_id(app, id, label, enabled, accel)?));
+            let item = MenuItem::with_id(app, id.clone(), label, enabled, accel)?;
+            if id == "live_call" {
+                if let Ok(mut slot) = app.state::<LiveMenuItem>().0.lock() {
+                    *slot = Some(item.clone());
+                }
+            }
+            out.push(Box::new(item));
         }
     }
     Ok(out)
@@ -1484,6 +1518,9 @@ fn menu_items(app: &AppHandle, items: &[Value]) -> tauri::Result<Vec<Box<dyn IsM
 /// the tray is still showing what it had and the menu is not ready.
 fn set_menu(app: &AppHandle, items: &[Value]) -> bool {
     let Some(tray) = app.tray_by_id(TRAY_ID) else { return false };
+    if let Ok(mut slot) = app.state::<LiveMenuItem>().0.lock() {
+        *slot = None;
+    }
     let built = menu_items(app, items).and_then(|kids| {
         let refs: Vec<&dyn IsMenuItem<Wry>> = kids.iter().map(|b| b.as_ref()).collect();
         Menu::with_items(app, &refs)
@@ -1877,8 +1914,28 @@ fn handle_sidecar(app: &AppHandle, msg: Value) {
         }
         Some("ui") => {
             if let Some(m) = msg.get("msg") {
+                sync_live_call_state(app, m);
                 to_overlays(app, m);
             }
+        }
+        Some("live_mic_start") => {
+            let chunk_ms = msg.get("chunkMs").and_then(Value::as_u64).unwrap_or(40) as u32;
+            voice::live_mic_start(app, chunk_ms);
+        }
+        Some("live_mic_stop") => voice::live_mic_stop(app),
+        Some("live_active_window") => {
+            let id = msg.get("id").cloned().unwrap_or(Value::Null);
+            let app = app.clone();
+            thread::spawn(move || {
+                #[cfg(target_os = "linux")]
+                let res = match linux::active_window() {
+                    Some((app_name, title)) => json!({ "type": "live_active_window_res", "id": id, "ok": true, "app": app_name, "title": title }),
+                    None => json!({ "type": "live_active_window_res", "id": id, "ok": false, "app": "", "title": "" }),
+                };
+                #[cfg(not(target_os = "linux"))]
+                let res = json!({ "type": "live_active_window_res", "id": id, "ok": false, "app": "", "title": "" });
+                to_sidecar(&app, &res);
+            });
         }
         Some("panel") => {
             if let Some(m) = msg.get("msg") {
@@ -2002,7 +2059,12 @@ fn handle_sidecar(app: &AppHandle, msg: Value) {
                 let _ = build_overlays(app);
             }
         }
-        _ => {}
+        _ => {
+            if msg.get("kind").and_then(Value::as_str) == Some("live_call") {
+                sync_live_call_state(app, &msg);
+                to_overlays(app, &msg);
+            }
+        }
     }
 }
 
@@ -2010,7 +2072,7 @@ fn handle_sidecar(app: &AppHandle, msg: Value) {
 /// for binding to keys in the desktop's keyboard settings, the one kind of global shortcut Wayland lets every app
 /// have. None: a plain launch.
 fn cli_action(args: &[String]) -> Option<&'static str> {
-    const ACTIONS: [&str; 5] = ["summon", "list", "talk", "ask", "panel"];
+    const ACTIONS: [&str; 6] = ["summon", "list", "talk", "ask", "panel", "live"];
     args.iter().skip(1).find_map(|a| ACTIONS.into_iter().find(|f| a.strip_prefix("--") == Some(*f)))
 }
 
@@ -2050,11 +2112,19 @@ fn main() {
         .manage(MicPick(Mutex::new(None)))
         .manage(TakeAudio(AtomicBool::new(false)))
         .manage(PermGuide(Mutex::new(None)))
+        .manage(LiveMenuItem(Mutex::new(None)))
         .manage(Lifecycle::new())
         .invoke_handler(tauri::generate_handler![buddy, ink_wait, set_hot, set_hit_rects, sidecar_send, set_typing, perm_status, perm_request, perm_guide, screen_check, open_settings, onboarding_finish, guide_close, panel_hide, esc_watch, relaunch, focus_guide, guide_aside, drag_window])
         .on_menu_event(|app, e| match e.id.as_ref() {
             "quit" => app.exit(0),
             "restart" => spawn_sidecar(app),
+            "live_call" => {
+                if LIVE_CALL_ACTIVE.load(Ordering::Relaxed) {
+                    to_sidecar(app, &json!({ "type": "live_call_stop" }));
+                } else {
+                    to_sidecar(app, &json!({ "type": "live_call_start", "video": true, "audio": true }));
+                }
+            }
             id => to_sidecar(app, &json!({ "type": "menu", "id": id })),
         })
         .setup(|app| {
@@ -2133,6 +2203,20 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_call_state_drives_tray_label_and_cli_flag() {
+        assert!(live_call_is_active("starting"));
+        assert!(live_call_is_active("active"));
+        assert!(live_call_is_active("reconnecting"));
+        assert!(!live_call_is_active("idle"));
+        assert!(!live_call_is_active("stopping"));
+        assert!(!live_call_is_active("error"));
+        assert_eq!(live_call_menu_label(false), "Start Live Screen Call");
+        assert_eq!(live_call_menu_label(true), "End Live Screen Call 🔴");
+        let args: Vec<String> = ["/usr/bin/jarvis_v2", "--live"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(cli_action(&args), Some("live"));
+    }
 
     #[test]
     fn a_second_launch_says_what_it_wants_with_one_flag() {

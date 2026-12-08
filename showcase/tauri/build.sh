@@ -9,8 +9,15 @@ cp ../desktop.html dist/
 cp -R ../roamies ../onboarding ../panel dist/
 ../tauri/sidecar/bundle.sh
 # Ship a Node.js runtime with the app, for the target being built (--target <triple>, else this machine).
+# Linux uses the system Node.js (>=22): the bundled runtime was removed from tauri.linux.conf.json
+# (externalBin) to avoid /usr/bin/node conflicts, so fetching it here would only waste time and
+# disk space. macOS and Windows still ship their own.
 TARGET=""; prev=""; for a in "$@"; do [ "$prev" = "--target" ] && TARGET="$a"; prev="$a"; done
-../tauri/sidecar/fetch-node.sh ${TARGET:+"$TARGET"}
+TRIPLE="${TARGET:-$(rustc -vV | sed -n 's/^host: //p')}"
+case "$TRIPLE" in
+  *-linux-*) ;;
+  *) ../tauri/sidecar/fetch-node.sh ${TARGET:+"$TARGET"} ;;
+esac
 # Windows helpers: voice (Parakeet speech on the PC) and hands (windows, capture, UI Automation, OCR); macOS
 # builds its Swift twins in build.rs. Linux has the voice helper only (the same Rust one as Windows).
 # Always optimised: a debug voice build is far too slow at reading speech.
@@ -28,7 +35,10 @@ case "$TRIPLE" in
     cp "src-tauri/voice-win/target/$TRIPLE/release/roamies-voice" "src-tauri/binaries/roamies-voice-$TRIPLE"
     # Input through the desktop portal (libei): the Wayland path with no root, no uinput and no daemon.
     cargo build --release --locked --manifest-path src-tauri/input-linux/Cargo.toml --target "$TRIPLE"
-    cp "src-tauri/input-linux/target/$TRIPLE/release/roamies-input" "src-tauri/binaries/roamies-input-$TRIPLE" ;;
+    cp "src-tauri/input-linux/target/$TRIPLE/release/roamies-input" "src-tauri/binaries/roamies-input-$TRIPLE"
+    # Live screen streaming through the same portal (ScreenCast + PipeWire): frames on stdout, in memory only.
+    cargo build --release --locked --manifest-path src-tauri/screen-linux/Cargo.toml --target "$TRIPLE"
+    cp "src-tauri/screen-linux/target/$TRIPLE/release/roamies-screen" "src-tauri/binaries/roamies-screen-$TRIPLE" ;;
 esac
 cd src-tauri
 # macOS signing: APPLE_SIGNING_IDENTITY if set, else the first Developer ID Application certificate in
