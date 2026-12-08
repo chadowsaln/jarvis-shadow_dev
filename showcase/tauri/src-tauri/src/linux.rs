@@ -499,7 +499,7 @@ fn exec_quoted(path: &str) -> Option<String> {
 /// The XDG autostart entry that starts JARVIS V2 when the user logs in.
 fn autostart_entry(program: &str) -> Option<String> {
     let exec = exec_quoted(program)?;
-    Some(format!("[Desktop Entry]\nType=Application\nName=JARVIS V2\nComment=AI Agent + Computer Control + Perception + Memory + Skills + Security\nExec={exec}\nIcon=jarvis-v2\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"))
+    Some(format!("[Desktop Entry]\nType=Application\nName=JARVIS V2\nComment=AI Agent + Computer Control + Perception + Memory + Skills + Security\nExec={exec}\nIcon=jarvis-v2\nTerminal=false\nX-GNOME-Autostart-enabled=true\nX-KDE-autostart-after=panel\n"))
 }
 
 /// Whether an autostart entry is switched on: desktops' own "startup apps" settings switch one off by adding
@@ -687,6 +687,250 @@ pub(crate) fn host_env(cmd: &mut std::process::Command) {
             None => cmd.env_remove(k),
         };
     }
+}
+
+// ---------- Wayland GlobalShortcuts portal (KDE Plasma / GNOME / Hyprland) ----------
+
+/// Whether the desktop offers `org.freedesktop.portal.GlobalShortcuts` on the session bus.
+/// Checked once and cached: lets Wayland sessions bind the talk function key (e.g. F8) natively
+/// without X11 key grabs.
+pub(crate) fn portal_global_shortcuts_available() -> bool {
+    static AVAIL: OnceLock<bool> = OnceLock::new();
+    *AVAIL.get_or_init(|| {
+        use zbus::blocking::{Connection, Proxy};
+        let Ok(conn) = Connection::session() else { return false };
+        let Ok(proxy) = Proxy::new(
+            &conn,
+            "org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.GlobalShortcuts",
+        ) else {
+            return false;
+        };
+        proxy.get_property::<u32>("version").is_ok()
+    })
+}
+
+struct WaylandShortcutState {
+    accel: String,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    session_path: Option<String>,
+}
+
+static WAYLAND_TALK: std::sync::Mutex<Option<WaylandShortcutState>> = std::sync::Mutex::new(None);
+
+fn close_portal_session(path: &str) {
+    use zbus::blocking::{Connection, Proxy};
+    if let Ok(conn) = Connection::session() {
+        if let Ok(p) = Proxy::new(&conn, "org.freedesktop.portal.Desktop", path, "org.freedesktop.portal.Session") {
+            let _: Result<(), _> = p.call("Close", &());
+        }
+    }
+}
+
+/// Registers (or clears) the talk function key (e.g. "F8") via `org.freedesktop.portal.GlobalShortcuts`.
+/// Runs asynchronously on a dedicated D-Bus signal thread so the GTK main thread never blocks.
+pub(crate) fn set_wayland_talk_key(app: &AppHandle, accel: &str) -> Result<(), String> {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    let accel = accel.trim().to_string();
+    {
+        let mut slot = WAYLAND_TALK.lock().unwrap();
+        if let Some(cur) = slot.as_ref() {
+            if cur.accel == accel {
+                return Ok(());
+            }
+            cur.stop.store(true, Ordering::SeqCst);
+            if let Some(sp) = cur.session_path.as_deref() {
+                close_portal_session(sp);
+            }
+        }
+        if accel.is_empty() {
+            *slot = None;
+            return Ok(());
+        }
+    }
+    if !portal_global_shortcuts_available() {
+        return Err("Desktop GlobalShortcuts portal is unavailable".to_string());
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    {
+        let mut slot = WAYLAND_TALK.lock().unwrap();
+        *slot = Some(WaylandShortcutState {
+            accel: accel.clone(),
+            stop: stop.clone(),
+            session_path: None,
+        });
+    }
+    let app = app.clone();
+    let accel_owned = accel.clone();
+    std::thread::Builder::new()
+        .name("jarvis-portal-shortcuts".into())
+        .spawn(move || {
+            if let Err(e) = run_wayland_talk_shortcut(&app, &accel_owned, &stop) {
+                if !stop.load(Ordering::SeqCst) {
+                    eprintln!("wayland talkKey {accel_owned}: {e}");
+                    let mut slot = WAYLAND_TALK.lock().unwrap();
+                    if slot.as_ref().is_some_and(|s| Arc::ptr_eq(&s.stop, &stop)) {
+                        *slot = None;
+                    }
+                    crate::to_sidecar(
+                        &app,
+                        &json!({ "type": "keybind_error", "which": "talkKey", "accel": accel_owned, "error": e }),
+                    );
+                }
+            }
+        })
+        .map_err(|e| format!("failed to spawn shortcut thread: {e}"))?;
+    Ok(())
+}
+
+fn portal_session_path(unique_name: &str, token: &str) -> String {
+    format!("/org/freedesktop/portal/desktop/session/{}/{token}", unique_name.trim_start_matches(':').replace('.', "_"))
+}
+
+fn run_wayland_talk_shortcut(
+    app: &AppHandle,
+    accel: &str,
+    stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<(), String> {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use zbus::blocking::{Connection, Proxy};
+    use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value as V};
+
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    let err = |e: zbus::Error| e.to_string();
+    let conn = Connection::session().map_err(err)?;
+    let me = conn.unique_name().map(|n| n.to_string()).ok_or("no session bus name")?;
+    let portal = Proxy::new(
+        &conn,
+        "org.freedesktop.portal.Desktop",
+        "/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.GlobalShortcuts",
+    )
+    .map_err(err)?;
+
+    let next_tok = |prefix: &str| format!("jarvis_{prefix}_{}_{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
+
+    // 1. CreateSession
+    let req_tok = next_tok("gs_create");
+    let sess_tok = next_tok("gs_sess");
+    let req = Proxy::new(&conn, "org.freedesktop.portal.Desktop", portal_request_path(&me, &req_tok), "org.freedesktop.portal.Request").map_err(err)?;
+    let mut answers = req.receive_signal("Response").map_err(err)?;
+    let mut create_opts: HashMap<&str, V> = HashMap::new();
+    create_opts.insert("handle_token", V::from(req_tok.as_str()));
+    create_opts.insert("session_handle_token", V::from(sess_tok.as_str()));
+    let _handle: OwnedObjectPath = portal.call("CreateSession", &(create_opts,)).map_err(err)?;
+    let msg = answers.next().ok_or("CreateSession request dropped")?;
+    let (code, results): (u32, HashMap<String, OwnedValue>) = msg.body().deserialize().map_err(err)?;
+    if code != 0 {
+        return Err(format!("CreateSession refused (code {code})"));
+    }
+    let session_handle = results
+        .get("session_handle")
+        .and_then(|v| v.downcast_ref::<&str>().ok().map(str::to_owned).or_else(|| v.downcast_ref::<zbus::zvariant::ObjectPath>().ok().map(|p| p.as_str().to_owned())))
+        .unwrap_or_else(|| portal_session_path(&me, &sess_tok));
+
+    if stop.load(Ordering::SeqCst) {
+        close_portal_session(&session_handle);
+        return Ok(());
+    }
+    {
+        let mut slot = WAYLAND_TALK.lock().unwrap();
+        if let Some(s) = slot.as_mut().filter(|s| std::sync::Arc::ptr_eq(&s.stop, stop)) {
+            s.session_path = Some(session_handle.clone());
+        }
+    }
+
+    // 2. Check ListShortcuts first so restarts with F8 already bound do not re-open a KDE dialog.
+    let mut already_bound = false;
+    {
+        let list_tok = next_tok("gs_list");
+        let lreq = Proxy::new(&conn, "org.freedesktop.portal.Desktop", portal_request_path(&me, &list_tok), "org.freedesktop.portal.Request").map_err(err)?;
+        let mut lanswers = lreq.receive_signal("Response").map_err(err)?;
+        let mut list_opts: HashMap<&str, V> = HashMap::new();
+        list_opts.insert("handle_token", V::from(list_tok.as_str()));
+        let sess_obj = zbus::zvariant::ObjectPath::try_from(session_handle.as_str()).map_err(|e| e.to_string())?;
+        if portal.call::<_, _, OwnedObjectPath>("ListShortcuts", &(sess_obj, list_opts)).is_ok() {
+            if let Some(lmsg) = lanswers.next() {
+                if let Ok((0, lres)) = lmsg.body().deserialize::<(u32, HashMap<String, OwnedValue>)>() {
+                    if let Some(sc_val) = lres.get("shortcuts") {
+                        if let Ok(list) = Vec::<(String, HashMap<String, OwnedValue>)>::try_from(sc_val.clone()) {
+                            already_bound = list.iter().any(|(id, meta)| {
+                                id == "talk"
+                                    && meta
+                                        .get("trigger_description")
+                                        .and_then(|v| v.downcast_ref::<&str>().ok())
+                                        .is_some_and(|t| t.eq_ignore_ascii_case(accel))
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Subscribe to Activated/Deactivated signals before binding so nothing is missed.
+    let mut signals = portal.receive_all_signals().map_err(err)?;
+
+    // 3. BindShortcuts if not already bound to `accel`.
+    if !already_bound {
+        let bind_tok = next_tok("gs_bind");
+        let breq = Proxy::new(&conn, "org.freedesktop.portal.Desktop", portal_request_path(&me, &bind_tok), "org.freedesktop.portal.Request").map_err(err)?;
+        let mut banswers = breq.receive_signal("Response").map_err(err)?;
+        let mut meta: HashMap<&str, V> = HashMap::new();
+        meta.insert("description", V::from("Talk to JARVIS V2 (hold or tap)"));
+        meta.insert("preferred_trigger", V::from(accel));
+        let shortcuts: Vec<(&str, HashMap<&str, V>)> = vec![("talk", meta)];
+        let mut bind_opts: HashMap<&str, V> = HashMap::new();
+        bind_opts.insert("handle_token", V::from(bind_tok.as_str()));
+        let sess_obj = zbus::zvariant::ObjectPath::try_from(session_handle.as_str()).map_err(|e| e.to_string())?;
+        let _bh: OwnedObjectPath = portal.call("BindShortcuts", &(sess_obj, shortcuts, "", bind_opts)).map_err(err)?;
+        let bmsg = banswers.next().ok_or("BindShortcuts request dropped")?;
+        let (bcode, _bres): (u32, HashMap<String, OwnedValue>) = bmsg.body().deserialize().map_err(err)?;
+        if bcode != 0 {
+            close_portal_session(&session_handle);
+            return Err(if bcode == 1 {
+                "Shortcut binding was cancelled in the desktop prompt".to_string()
+            } else {
+                format!("BindShortcuts failed (code {bcode})")
+            });
+        }
+    }
+
+    eprintln!("wayland talkKey bound via GlobalShortcuts portal: {accel}");
+
+    // 4. Listen for Activated (press) and Deactivated (release).
+    for sig in &mut signals {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let member = sig.header().member().map(|m| m.as_str().to_string());
+        match member.as_deref() {
+            Some("Activated") => {
+                if let Ok((sh, id, _ts, _opts)) = sig.body().deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedValue>)>() {
+                    if sh.as_str() == session_handle && id == "talk" {
+                        let app2 = app.clone();
+                        let _ = app.run_on_main_thread(move || crate::to_voice(&app2, &json!({ "cmd": "talk_press" })));
+                    }
+                }
+            }
+            Some("Deactivated") => {
+                if let Ok((sh, id, _ts, _opts)) = sig.body().deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedValue>)>() {
+                    if sh.as_str() == session_handle && id == "talk" {
+                        let app2 = app.clone();
+                        let _ = app.run_on_main_thread(move || crate::to_voice(&app2, &json!({ "cmd": "end" })));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    close_portal_session(&session_handle);
+    Ok(())
 }
 
 #[cfg(test)]

@@ -17,8 +17,7 @@
 
   const css = `
 .lc-wrap {
-  --ink: #e8fffa; --ink-2: #b4d8d1; --ink-3: #8ab8b0; --accent: #78ffe2;
-  --line-hi: #2f7c74; --line-hot: #4fbfa9; --live: #ff4d5a; --warn: #ffb020; --s: 2px;
+  --live: #ff4d5a; --warn: #ffb020; --s: 2px;
   --notch: polygon(
     calc(var(--s) * 2) 0, calc(100% - var(--s) * 2) 0, calc(100% - var(--s) * 2) var(--s), calc(100% - var(--s)) var(--s),
     calc(100% - var(--s)) calc(var(--s) * 2), 100% calc(var(--s) * 2), 100% calc(100% - var(--s) * 2),
@@ -43,7 +42,7 @@
 
 .lc-pill {
   display: flex; align-items: center; gap: 8px; padding: 6px 10px;
-  background: rgba(5, 18, 20, .96); color: var(--ink); clip-path: var(--notch);
+  background: var(--glass, rgba(5, 18, 20, .96)); color: var(--ink); clip-path: var(--notch);
 }
 .lc-pill.hidden { display: none; }
 
@@ -63,16 +62,16 @@
 .lc-badge { font-weight: 700; font-size: 11px; letter-spacing: .04em; color: var(--ink); max-width: 190px; overflow: hidden; text-overflow: ellipsis; }
 .lc-timer { font-size: 11px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
 
-.lc-sep { width: 1px; height: 16px; background: rgba(120, 255, 226, .22); flex: none; }
+.lc-sep { width: 1px; height: 16px; background: rgba(var(--accent-rgb, 120, 255, 226), .24); flex: none; }
 .lc-hints { font-size: 8.5px; color: var(--ink-3); margin-top: 3px; text-align: center; letter-spacing: .02em; }
 
 .lc-btns { display: inline-flex; align-items: center; gap: 5px; }
 .lc-btn {
   position: relative; display: inline-flex; align-items: center; gap: 5px; height: 26px; min-width: 28px; padding: 0 8px;
-  border: 1px solid rgba(120, 255, 226, .28); background: rgba(12, 34, 38, .92); color: var(--ink);
+  border: 1px solid rgba(var(--accent-rgb, 120, 255, 226), .28); background: var(--panel-rgba, rgba(12, 34, 38, .92)); color: var(--ink);
   font: 600 11px/1 "Martian Mono", ui-monospace, Menlo, monospace; cursor: pointer; white-space: nowrap;
 }
-.lc-btn:hover { border-color: var(--accent); background: rgba(20, 52, 58, .95); }
+.lc-btn:hover { border-color: var(--accent); background: var(--panel-hi-rgba, rgba(20, 52, 58, .95)); }
 .lc-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .lc-btn.off { border-color: rgba(255, 176, 32, .55); color: #ffd480; background: rgba(54, 34, 8, .78); }
 .lc-btn.active { border-color: var(--accent); color: var(--accent); }
@@ -97,7 +96,7 @@
 .lc-caps-frame.stale { opacity: .35; }
 .lc-caps {
   display: flex; flex-direction: column; gap: 4px; padding: 7px 11px;
-  background: rgba(5, 18, 20, .93); clip-path: var(--notch); font-size: 11.5px; line-height: 1.4;
+  background: var(--glass, rgba(5, 18, 20, .93)); clip-path: var(--notch); font-size: 11.5px; line-height: 1.4;
 }
 .lc-line { display: flex; gap: 6px; align-items: baseline; }
 .lc-role { flex: none; font-size: 10px; font-weight: 700; text-transform: uppercase; color: var(--accent); }
@@ -105,7 +104,7 @@
 .lc-text { flex: 1; min-width: 0; color: var(--ink); word-break: break-word; }
 .lc-tool-pill {
   display: inline-flex; align-items: center; gap: 6px; align-self: flex-start;
-  padding: 2px 7px; border: 1px solid rgba(120, 255, 226, .35); background: rgba(16, 48, 52, .85);
+  padding: 2px 7px; border: 1px solid rgba(var(--accent-rgb, 120, 255, 226), .35); background: var(--panel-hi-rgba, rgba(16, 48, 52, .85));
   color: var(--accent); font-size: 10.5px;
 }
 
@@ -116,7 +115,7 @@
 .lc-toast-frame.hidden { display: none; }
 .lc-toast {
   display: flex; align-items: flex-start; gap: 8px; padding: 8px 11px;
-  background: rgba(5, 18, 20, .97); clip-path: var(--notch); font-size: 11.5px;
+  background: var(--glass, rgba(5, 18, 20, .97)); clip-path: var(--notch); font-size: 11.5px;
 }
 .lc-toast-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .lc-toast-msg { color: var(--ink); font-weight: 600; }
@@ -210,11 +209,7 @@
   const syncTheme = () => {
     const pal = R.theme?.palette;
     if (!pal || !wrap) return;
-    wrap.style.setProperty('--accent', pal.ACC);
-    wrap.style.setProperty('--line-hot', pal.ACC);
-    wrap.style.setProperty('--line-hi', pal.MID);
-    wrap.style.setProperty('--ink', pal.TEXT);
-    wrap.style.setProperty('--ink-3', pal.DIM);
+    R.theme?.applyToRoot?.(wrap, pal);
   };
   R.theme?.on?.(syncTheme);
 

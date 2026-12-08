@@ -106,22 +106,42 @@ export async function createLinuxWindowsBackend() {
     async focus(target) {
       const { createATSPIDriver } = await import('../computer-control/atspi-adapter.mjs');
       const driver = await createATSPIDriver();
-      try { await driver.focusWindow(String(target)); return { ok: true }; } finally { await driver.disconnect(); }
+      try {
+        const w = await driver.focusWindow(String(target));
+        if (w?.focused) return { ok: true };
+      } catch {} finally { await driver.disconnect(); }
+      const { getDBusIntegration } = await import('../computer-control/dbus-integration.mjs');
+      const dbusInt = await getDBusIntegration();
+      const res = await dbusInt.controlWindow(String(target), 'focus');
+      if (res?.ok) return { ok: true };
+      throw new Error(res?.error || `Window not found or could not focus: ${target}`);
     },
     async minimize(target) {
       const r = await runCmd('wmctrl', ['-r', String(target), '-b', 'add,hidden']);
-      if (!r.ok) throw new Error(r.error || 'minimize unsupported');
-      return { ok: true };
+      if (r.ok) return { ok: true };
+      const { getDBusIntegration } = await import('../computer-control/dbus-integration.mjs');
+      const dbusInt = await getDBusIntegration();
+      const k = await dbusInt.controlWindow(String(target), 'minimize');
+      if (k?.ok) return { ok: true };
+      throw new Error(k?.error || r.error || 'minimize unsupported');
     },
     async maximize(target) {
       const r = await runCmd('wmctrl', ['-r', String(target), '-b', 'add,maximized_vert,maximized_horz']);
-      if (!r.ok) throw new Error(r.error || 'maximize unsupported');
-      return { ok: true };
+      if (r.ok) return { ok: true };
+      const { getDBusIntegration } = await import('../computer-control/dbus-integration.mjs');
+      const dbusInt = await getDBusIntegration();
+      const k = await dbusInt.controlWindow(String(target), 'maximize');
+      if (k?.ok) return { ok: true };
+      throw new Error(k?.error || r.error || 'maximize unsupported');
     },
     async restore(target) {
       const r = await runCmd('wmctrl', ['-r', String(target), '-b', 'remove,hidden,maximized_vert,maximized_horz']);
-      if (!r.ok) throw new Error(r.error || 'restore unsupported');
-      return { ok: true };
+      if (r.ok) return { ok: true };
+      const { getDBusIntegration } = await import('../computer-control/dbus-integration.mjs');
+      const dbusInt = await getDBusIntegration();
+      const k = await dbusInt.controlWindow(String(target), 'restore');
+      if (k?.ok) return { ok: true };
+      throw new Error(k?.error || r.error || 'restore unsupported');
     },
     async move(target, x, y) {
       const r = await runCmd('wmctrl', ['-r', String(target), '-e', `0,${x},${y},-1,-1`]);
@@ -146,6 +166,31 @@ export async function createLinuxWindowsBackend() {
       throw new Error(r.error || 'resize unsupported');
     },
     async monitors() {
+      // 1. KDE Plasma Wayland/X11: kscreen-doctor -o gives exact logical geometry, scale, and active mode
+      const ks = await runCmd('kscreen-doctor', ['-o']);
+      if (ks.ok && ks.stdout?.trim()) {
+        const clean = ks.stdout.replace(/\x1b\[[0-9;]*m/g, '');
+        const blocks = clean.split(/^Output:\s+/m).filter((b) => b.trim());
+        const lines = [];
+        for (const block of blocks) {
+          if (!/\bconnected\b/i.test(block) || /\bdisabled\b/i.test(block)) continue;
+          const head = block.split('\n')[0]?.trim().split(/\s+/) || [];
+          const idx = head[0] || lines.length;
+          const name = head[1] || `display-${lines.length}`;
+          const geomMatch = block.match(/Geometry:\s*(-?\d+),(-?\d+)\s+(\d+)x(\d+)/i);
+          const scaleMatch = block.match(/Scale:\s*([0-9.]+)/i);
+          const prioMatch = block.match(/priority\s+(\d+)/i);
+          const modeMatch = block.match(/\b(\d+x\d+@[0-9.]+)\*/);
+          const gx = geomMatch ? geomMatch[1] : '0';
+          const gy = geomMatch ? geomMatch[2] : '0';
+          const gw = geomMatch ? geomMatch[3] : (modeMatch ? modeMatch[1].split('x')[0] : '1920');
+          const gh = geomMatch ? geomMatch[4] : '1080';
+          const scale = scaleMatch ? scaleMatch[1] : '1';
+          const primary = prioMatch && prioMatch[1] === '1';
+          lines.push(` ${idx}: +*${name} ${gw}x${gh}+${gx}+${gy} (scale ${scale}${modeMatch ? `, mode ${modeMatch[1]}` : ''}${primary ? ', primary' : ''})`);
+        }
+        if (lines.length) return [`Monitors: ${lines.length}`, ...lines].join('\n');
+      }
       const r = await runCmd('xrandr', ['--listmonitors']);
       if (r.ok && r.stdout?.trim()) return r.stdout;
       // Fallback: Query GNOME Mutter DisplayConfig via D-Bus on Wayland
@@ -264,9 +309,16 @@ export function createLinuxAppsBackend() {
       const driver = await createATSPIDriver();
       try {
         const wins = await driver.getWindowList();
-        const active = wins.find(w => (w.states || []).includes('STATE_ACTIVE'));
-        return active ? { app: active.appName, title: active.title } : null;
+        const active = wins.find(w => w.active || (w.states || []).includes('STATE_ACTIVE') || (w.states || []).includes('active'));
+        if (active) return { app: active.appName, title: active.title };
       } finally { await driver.disconnect(); }
+      try {
+        const { getDBusIntegration } = await import('../computer-control/dbus-integration.mjs');
+        const dbusInt = await getDBusIntegration();
+        const active = await dbusInt.getActiveWindow();
+        if (active) return { app: active.app, title: active.title };
+      } catch {}
+      return null;
     },
   };
 }

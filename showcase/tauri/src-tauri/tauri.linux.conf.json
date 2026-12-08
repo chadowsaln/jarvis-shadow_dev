@@ -3,7 +3,9 @@
     "externalBin": [
       "binaries/roamies-voice",
       "binaries/roamies-input",
-      "binaries/roamies-screen"
+      "binaries/roamies-screen",
+      "binaries/jarvis-securityd",
+      "binaries/jarvis-sec-broker"
     ],
     "linux": {
       "appimage": {

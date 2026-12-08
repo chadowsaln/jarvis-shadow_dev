@@ -122,11 +122,13 @@ async function defaultConnectBus() {
 }
 
 class ATSPIDriver {
-  constructor({ connectBus = defaultConnectBus, cacheTtlMs = 1500, maxDepth = MAX_DEPTH, maxElements = MAX_ELEMENTS } = {}) {
+  constructor({ connectBus = defaultConnectBus, cacheTtlMs = 1500, maxDepth = MAX_DEPTH, maxElements = MAX_ELEMENTS, compositorFallback = null } = {}) {
     this.connectBus = connectBus;
     this.cacheTtlMs = cacheTtlMs;
     this.maxDepth = maxDepth;
     this.maxElements = maxElements;
+    // Allow compositor D-Bus fallback (KWin 6 Scripting / GNOME Shell) on live desktop buses when AT-SPI is disabled.
+    this.compositorFallback = compositorFallback !== null ? Boolean(compositorFallback) : (connectBus === defaultConnectBus);
     this.bus = null;
     this._ifaces = new Map();
     this._cache = new Map();
@@ -375,15 +377,44 @@ class ATSPIDriver {
         } catch { /* a window that vanished */ }
       }
     }
+    const hasActive = windows.some((w) => w.states?.some((s) => s === 'STATE_ACTIVE' || s === 'STATE_FOCUSED'));
+    if (this.compositorFallback && (!hasActive || windows.length <= 1)) {
+      try {
+        const { getDBusIntegration } = await import('./dbus-integration.mjs');
+        const dbusInt = await getDBusIntegration();
+        const compWins = await dbusInt.listWindows();
+        if (Array.isArray(compWins) && compWins.length > windows.length) {
+          return this._cacheSet('windows', compWins);
+        }
+        if (!hasActive && Array.isArray(compWins)) {
+          const activeComp = compWins.find((w) => w.active || w.states?.includes('STATE_ACTIVE'));
+          if (activeComp) {
+            return this._cacheSet('windows', [activeComp, ...windows.filter((w) => w.title !== activeComp.title)]);
+          }
+        }
+      } catch {
+        // Keep AT-SPI window list if compositor D-Bus is unavailable
+      }
+    }
     return this._cacheSet('windows', windows);
   }
 
   async getFocusedApplication() {
     for (const w of await this.getWindowList()) {
-      if (w.states?.some((s) => s === 'STATE_ACTIVE' || s === 'STATE_FOCUSED')) {
+      if (w.states?.some((s) => s === 'STATE_ACTIVE' || s === 'STATE_FOCUSED' || s === 'active') || w.active) {
         const name = w.appName || w.title;
         if (name) return { name };
       }
+    }
+    if (this.compositorFallback) {
+      try {
+        const { getDBusIntegration } = await import('./dbus-integration.mjs');
+        const dbusInt = await getDBusIntegration();
+        const active = await dbusInt.getActiveWindow();
+        if (active && (active.app || active.title)) {
+          return { name: active.app || active.title };
+        }
+      } catch {}
     }
     return null;
   }
@@ -500,7 +531,18 @@ class ATSPIDriver {
     const needle = String(title).toLowerCase();
     const w = windows.find((x) => (x.title || '').toLowerCase().includes(needle) || (x.appName || '').toLowerCase().includes(needle));
     if (!w) throw new Error(`Window not found: ${title}`);
-    const focused = await this.setFocus(w.path, w.busName).catch(() => false);
+    let focused = false;
+    if (w.path && w.busName) {
+      focused = await this.setFocus(w.path, w.busName).catch(() => false);
+    }
+    if (!focused && this.compositorFallback) {
+      try {
+        const { getDBusIntegration } = await import('./dbus-integration.mjs');
+        const dbusInt = await getDBusIntegration();
+        const res = await dbusInt.controlWindow(w.id || title, 'focus');
+        focused = Boolean(res?.ok);
+      } catch {}
+    }
     return { ...w, focused };
   }
 
@@ -509,13 +551,22 @@ class ATSPIDriver {
     const needle = String(title).toLowerCase();
     const w = windows.find((n) => (n.title || '').toLowerCase().includes(needle) || (n.appName || '').toLowerCase().includes(needle));
     if (!w) throw new Error(`Window not found: ${title}`);
-    try {
-      const comp = await this._iface(w.busName, w.path, COMPONENT_IFACE);
-      const ok = await comp.SetPosition(Math.round(x), Math.round(y));
-      return ok !== false;
-    } catch {
-      return false;
+    if (w.path && w.busName) {
+      try {
+        const comp = await this._iface(w.busName, w.path, COMPONENT_IFACE);
+        const ok = await comp.SetPosition(Math.round(x), Math.round(y));
+        if (ok !== false) return true;
+      } catch {}
     }
+    if (this.compositorFallback) {
+      try {
+        const { getDBusIntegration } = await import('./dbus-integration.mjs');
+        const dbusInt = await getDBusIntegration();
+        const res = await dbusInt.controlWindow(w.id || title, 'move', { x: Math.round(x), y: Math.round(y) });
+        if (res?.ok) return true;
+      } catch {}
+    }
+    return false;
   }
 
   async setWindowSize(title, width, height) {
@@ -523,13 +574,22 @@ class ATSPIDriver {
     const needle = String(title).toLowerCase();
     const w = windows.find((n) => (n.title || '').toLowerCase().includes(needle) || (n.appName || '').toLowerCase().includes(needle));
     if (!w) throw new Error(`Window not found: ${title}`);
-    try {
-      const comp = await this._iface(w.busName, w.path, COMPONENT_IFACE);
-      const ok = await comp.SetSize(Math.round(width), Math.round(height));
-      return ok !== false;
-    } catch {
-      return false;
+    if (w.path && w.busName) {
+      try {
+        const comp = await this._iface(w.busName, w.path, COMPONENT_IFACE);
+        const ok = await comp.SetSize(Math.round(width), Math.round(height));
+        if (ok !== false) return true;
+      } catch {}
     }
+    if (this.compositorFallback) {
+      try {
+        const { getDBusIntegration } = await import('./dbus-integration.mjs');
+        const dbusInt = await getDBusIntegration();
+        const res = await dbusInt.controlWindow(w.id || title, 'resize', { width: Math.round(width), height: Math.round(height) });
+        if (res?.ok) return true;
+      } catch {}
+    }
+    return false;
   }
 }
 

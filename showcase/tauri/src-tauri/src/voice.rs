@@ -156,7 +156,11 @@ pub(crate) fn init_hotkeys(app: &AppHandle) {
                 HotKeyState::Pressed => {
                     TALK_DOWN.store(true, Ordering::Relaxed);
                     let app2 = app.clone();
-                    let _ = app.run_on_main_thread(move || to_voice(&app2, &json!({ "cmd": "listen" })));
+                    #[cfg(target_os = "macos")]
+                    let cmd = "listen";
+                    #[cfg(not(target_os = "macos"))]
+                    let cmd = "talk_press";
+                    let _ = app.run_on_main_thread(move || to_voice(&app2, &json!({ "cmd": cmd })));
                 }
                 HotKeyState::Released => {
                     TALK_DOWN.store(false, Ordering::Relaxed);
@@ -342,6 +346,10 @@ fn handle_voice(app: &AppHandle, msg: Value) {
         Some("state") => {
             to_overlays(app, &ui);
             to_sidecar(app, &json!({ "type": "voice_state", "state": msg.get("state") }));
+        }
+        Some("model_state") => {
+            to_overlays(app, &ui);
+            to_sidecar(app, &json!({ "type": "voice_model_state", "loaded": msg.get("loaded"), "reason": msg.get("reason") }));
         }
         // Which microphone is really recording (and whether a pick fell back to the default): the panel says so.
         Some("mic") => to_sidecar(app, &json!({ "type": "voice_mic", "state": msg.get("state"), "name": msg.get("name"), "wanted": msg.get("wanted") })),

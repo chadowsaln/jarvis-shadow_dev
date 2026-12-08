@@ -5,10 +5,19 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { getEpisodicMemory } from '../memory/episodic.mjs';
 
+const DEFAULT_PROACTIVE_DIR = () => {
+  const dataDir = process.env.JARVIS_DATA_DIR || process.env.ROAMIES_DATA_DIR;
+  return dataDir
+    ? path.join(dataDir, 'proactive')
+    : path.join(os.homedir(), '.local', 'share', 'jarvis-v2', 'proactive');
+};
+
 export class ProactiveScheduler {
   constructor(opts = {}) {
-    this.taskDir = opts.taskDir || path.join(os.homedir(), '.local', 'share', 'jarvis-v2', 'proactive');
+    this.taskDir = opts.taskDir || DEFAULT_PROACTIVE_DIR();
+    this.logger = typeof opts.logger === 'function' ? opts.logger : console.error;
     this.tasks = new Map(); // id -> task
+    this.timers = new Map(); // id -> timeout handle for sub-minute / exact-delay tasks
     this.triggers = new Map(); // triggerId -> trigger
     this.running = new Set(); // taskIds currently running
     this.idleThreshold = opts.idleThreshold || 30000; // 30 seconds
@@ -17,12 +26,19 @@ export class ProactiveScheduler {
     this.timer = null;
     this.activityTimer = null;
     this.executor = opts.executor; // Function to execute tasks
+    this.persist = opts.persist !== false;
   }
 
   async initialize() {
     if (this.loaded) return this;
-    await fs.mkdir(this.taskDir, { recursive: true });
-    await this.loadTasks();
+    if (this.persist) {
+      try {
+        await fs.mkdir(this.taskDir, { recursive: true, mode: 0o700 });
+        await this.loadTasks();
+      } catch {
+        // Read-only sandbox fallback: operate in memory
+      }
+    }
     this.loaded = true;
     this.start();
     return this;
@@ -48,44 +64,143 @@ export class ProactiveScheduler {
   }
 
   async saveTask(task) {
+    if (!this.persist) return;
     // The directory may not exist when the first task is scheduled (initialize() is async and
     // may not have run yet); writing into a missing directory rejected and killed the process.
-    await fs.mkdir(this.taskDir, { recursive: true });
-    const filePath = path.join(this.taskDir, `${task.id}.json`);
-    await fs.writeFile(filePath, JSON.stringify(task, null, 2));
+    try {
+      await fs.mkdir(this.taskDir, { recursive: true, mode: 0o700 });
+      const filePath = path.join(this.taskDir, `${task.id}.json`);
+      const { action, ...rest } = task;
+      const serializable = typeof action === 'function' ? rest : task;
+      await fs.writeFile(filePath, JSON.stringify(serializable, null, 2), { mode: 0o600 });
+    } catch {
+      // Read-only sandbox fallback: keep task alive in memory without throwing
+    }
   }
 
   async deleteTaskFile(taskId) {
+    if (!this.persist) return;
     const filePath = path.join(this.taskDir, `${taskId}.json`);
     await fs.unlink(filePath).catch(() => {});
+  }
+
+  _armExactTimer(task) {
+    const prev = this.timers.get(task.id);
+    if (prev) {
+      clearTimeout(prev);
+      this.timers.delete(task.id);
+    }
+    if (!task.enabled || task.nextRun == null) return;
+    const delay = Math.max(0, task.nextRun - Date.now());
+    // Sub-minute schedules get an exact unref'd timer so short intervals and one-shots fire promptly.
+    if (delay <= this.checkInterval) {
+      const handle = setTimeout(() => {
+        this.timers.delete(task.id);
+        this.executeTask(task).catch((e) => this.logger(`[Scheduler] ${e?.message || e}`));
+      }, delay);
+      if (handle.unref) handle.unref();
+      this.timers.set(task.id, handle);
+    }
   }
 
   // Task management
   createTask(definition) {
     const id = definition.id || crypto.randomUUID();
+    if (this.tasks.has(id)) {
+      this.cancelTask(id);
+    }
     const task = {
       id,
       name: definition.name,
       description: definition.description,
       schedule: definition.schedule, // cron expression or interval
+      intervalSeconds: definition.intervalSeconds ?? null,
       trigger: definition.trigger, // event trigger
       action: definition.action, // { tool, args } or function
+      args: definition.args || {},
       conditions: definition.conditions || [], // preconditions
       enabled: definition.enabled !== false,
+      status: definition.enabled === false ? 'disabled' : 'active',
       createdAt: Date.now(),
       updatedAt: Date.now(),
       lastRun: null,
       nextRun: this.calculateNextRun(definition.schedule),
       runCount: 0,
+      runsCount: 0,
+      lastError: null,
       maxRuns: definition.maxRuns,
       timeout: definition.timeout || 300000, // 5 minutes
       retryPolicy: definition.retryPolicy || { maxRetries: 3, backoffMs: 5000 },
     };
 
     this.tasks.set(id, task);
+    this._armExactTimer(task);
     // Best effort: a failed write must not be an unhandled rejection. The task still runs this session.
-    this.saveTask(task).catch((error) => console.error(`Task ${id} was not saved:`, error.message));
+    this.saveTask(task).catch(() => {});
     return task;
+  }
+
+  /**
+   * High-level schedule API compatible with `TaskScheduler` (`intervalSeconds` or `runOnceAt`).
+   */
+  scheduleTask({ id = null, description, intervalSeconds = null, runOnceAt = null, action, args = {} }) {
+    if (!description) throw new Error('Task description is required.');
+    if (!intervalSeconds && !runOnceAt) {
+      throw new Error('Either intervalSeconds or runOnceAt must be specified.');
+    }
+    if (typeof action !== 'function' && (!action || typeof action !== 'object')) {
+      throw new Error('Task action must be an executable function or action descriptor.');
+    }
+    const targetOnce = runOnceAt
+      ? (typeof runOnceAt === 'number' ? runOnceAt : new Date(runOnceAt).getTime())
+      : null;
+    if (runOnceAt && Number.isNaN(targetOnce)) {
+      throw new Error('Invalid runOnceAt timestamp.');
+    }
+    const schedule = intervalSeconds ? `@every ${intervalSeconds}s` : `@once ${targetOnce}`;
+    const task = this.createTask({
+      id: id || `task_${crypto.randomBytes(4).toString('hex')}`,
+      description,
+      schedule,
+      intervalSeconds: intervalSeconds || null,
+      action,
+      args,
+    });
+    return {
+      ok: true,
+      taskId: task.id,
+      nextRun: task.nextRun ? new Date(task.nextRun).toISOString() : null,
+    };
+  }
+
+  async runTaskNow(taskId) {
+    const task = this.tasks.get(taskId);
+    if (!task) throw new Error(`No task found with id: ${taskId}`);
+    return this.executeTask(task, { manual: true });
+  }
+
+  cancelTask(taskId) {
+    const task = this.tasks.get(taskId);
+    if (!task) return { ok: false, error: 'Task not found' };
+    const timer = this.timers.get(taskId);
+    if (timer) {
+      clearTimeout(timer);
+      this.timers.delete(taskId);
+    }
+    task.enabled = false;
+    task.status = 'cancelled';
+    this.tasks.delete(taskId);
+    this.deleteTaskFile(taskId).catch(() => {});
+    return { ok: true, taskId, cancelled: true };
+  }
+
+  clearAll() {
+    for (const timer of this.timers.values()) {
+      clearTimeout(timer);
+    }
+    this.timers.clear();
+    this.tasks.clear();
+    this.stop();
   }
 
   getTask(id) {
@@ -210,6 +325,10 @@ export class ProactiveScheduler {
       clearInterval(this.activityTimer);
       this.activityTimer = null;
     }
+    for (const handle of this.timers.values()) {
+      clearTimeout(handle);
+    }
+    this.timers.clear();
   }
 
   recordActivity() {
@@ -240,48 +359,63 @@ export class ProactiveScheduler {
     }
   }
 
-  async executeTask(task) {
-    if (this.running.has(task.id)) return;
+  async executeTask(task, { manual = false } = {}) {
+    if (this.running.has(task.id)) return { ok: false, taskId: task.id, error: 'Task already running' };
     this.running.add(task.id);
+    const prevTimer = this.timers.get(task.id);
+    if (prevTimer) {
+      clearTimeout(prevTimer);
+      this.timers.delete(task.id);
+    }
 
     try {
-      // Check preconditions
-      for (const condition of task.conditions || []) {
-        const met = await this.checkCondition(condition);
-        if (!met) {
-          console.log(`Task ${task.id} precondition not met: ${condition.type}`);
-          return;
+      // Check preconditions unless manually invoked
+      if (!manual) {
+        for (const condition of task.conditions || []) {
+          const met = await this.checkCondition(condition);
+          if (!met) {
+            return { ok: false, taskId: task.id, skipped: true, reason: condition.type };
+          }
         }
       }
 
       // Execute action. Tasks scheduled by the agent carry a function that JSON cannot persist;
       // call it directly instead of requiring a separately wired executor.
+      let result = null;
       if (typeof task.action === 'function') {
-        await task.action({ taskId: task.id, scheduled: true });
+        result = await task.action(task.args && Object.keys(task.args).length ? task.args : { taskId: task.id, scheduled: !manual });
       } else if (this.executor) {
-        await this.executor(task.action, { taskId: task.id, scheduled: true });
+        result = await this.executor(task.action, { taskId: task.id, scheduled: !manual });
       }
 
       // Update task
       task.lastRun = Date.now();
       task.runCount++;
-      if (String(task.schedule || '').startsWith('@once')) {
+      task.runsCount = task.runCount;
+      task.lastError = null;
+      if (!manual && String(task.schedule || '').startsWith('@once')) {
         task.enabled = false;
+        task.status = 'completed';
         task.nextRun = null;
-      } else {
+      } else if (!manual) {
         task.nextRun = this.calculateNextRun(task.schedule);
+        this._armExactTimer(task);
       }
       await this.saveTask(task);
+      return { ok: true, taskId: task.id, result };
     } catch (error) {
-      console.error(`Task ${task.id} failed:`, error.message);
+      task.lastError = error?.message || String(error);
+      this.logger(`[Scheduler] Task ${task.id} failed: ${task.lastError}`);
       // Handle retry
       const retry = task.retryPolicy || { maxRetries: 0, backoffMs: 5000 };
-      if (retry.maxRetries > 0) {
+      if (!manual && retry.maxRetries > 0) {
         retry.maxRetries--;
         task.retryPolicy = retry;
         task.nextRun = Date.now() + (retry.backoffMs || 5000);
+        this._armExactTimer(task);
         await this.saveTask(task).catch(() => {});
       }
+      return { ok: false, taskId: task.id, error: task.lastError };
     } finally {
       this.running.delete(task.id);
     }
@@ -331,11 +465,17 @@ export class ProactiveScheduler {
   }
 }
 
+// Backwards-compatible alias for `TaskScheduler` callers and tests.
+export const TaskScheduler = ProactiveScheduler;
+
 let defaultScheduler = null;
-export function getProactiveScheduler(opts = {}) {
-  if (!defaultScheduler) defaultScheduler = new ProactiveScheduler(opts);
+export function getProactiveScheduler(opts) {
+  if (opts instanceof ProactiveScheduler) return opts;
+  if (!defaultScheduler) defaultScheduler = new ProactiveScheduler(opts || {});
   return defaultScheduler;
 }
+
+export const getTaskScheduler = getProactiveScheduler;
 
 export async function initializeProactiveScheduler(opts = {}) {
   const scheduler = getProactiveScheduler(opts);

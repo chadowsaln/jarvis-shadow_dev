@@ -4,6 +4,8 @@
 // Screenshot with the real two-argument signature, and returns the picture's bytes as well as its URI.
 import dbus from 'dbus-next';
 import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 
 const PORTAL_BUS = 'org.freedesktop.portal.Desktop';
 const PORTAL_PATH = '/org/freedesktop/portal/desktop';
@@ -148,14 +150,241 @@ export async function getDBusIntegration() {
 export { DBusIntegration };
 export { fileUriPath };
 
-// Window listing via D-Bus (GNOME Shell / KWin)
+// ---------- KDE Plasma 6 KWin Wayland Scripting & GNOME Shell D-Bus Window Bridge ----------
+
+const KWIN_CB_IFACE = 'ai.jarvis.v2.KWinBridge';
+let kwinSeq = 0;
+
+class KWinCallbackInterface extends dbus.interface.Interface {
+  constructor(onPayload) {
+    super(KWIN_CB_IFACE);
+    this._onPayload = onPayload;
+  }
+  Report(jsonStr) {
+    this._onPayload(String(jsonStr ?? ''));
+  }
+}
+KWinCallbackInterface.configureMembers({
+  methods: {
+    Report: { inSignature: 's', outSignature: '' },
+  },
+});
+
+async function ensureBusHello(bus) {
+  if (bus.name) return bus.name;
+  try {
+    await bus.call(new dbus.Message({
+      destination: 'org.freedesktop.DBus',
+      path: '/org/freedesktop/DBus',
+      interface: 'org.freedesktop.DBus',
+      member: 'Hello',
+    }));
+  } catch {
+    // Already greeted or mock bus
+  }
+  return bus.name;
+}
+
+/**
+ * Run a short ephemeral KWin 6 script over D-Bus and receive its JSON response via a one-shot callback object.
+ * Works on KDE Plasma 6 Wayland (Fedora 45+) without AT-SPI, without XWayland, and without extra binaries.
+ */
+async function evalKWinScript(bus, scriptBodyBuilder, timeoutMs = 1500) {
+  const myName = await ensureBusHello(bus);
+  if (!myName || typeof bus.call !== 'function' || typeof bus.export !== 'function') return null;
+
+  const seq = `${Date.now()}_${++kwinSeq}`;
+  const cbPath = `/ai/jarvis/v2/KWinBridge_${seq}`;
+  const plugin = `jarvis_kwin_${seq}`;
+  const scriptFile = path.join(os.tmpdir(), `${plugin}.js`);
+
+  let resolvePayload;
+  const payloadPromise = new Promise((resolve) => { resolvePayload = resolve; });
+  const cbObj = new KWinCallbackInterface((str) => resolvePayload(str));
+  bus.export(cbPath, cbObj);
+
+  const js = scriptBodyBuilder({
+    busName: myName,
+    objectPath: cbPath,
+    ifaceName: KWIN_CB_IFACE,
+  });
+
+  try {
+    await fs.writeFile(scriptFile, js, { mode: 0o600 });
+    const loadReply = await bus.call(new dbus.Message({
+      destination: 'org.kde.KWin',
+      path: '/Scripting',
+      interface: 'org.kde.kwin.Scripting',
+      member: 'loadScript',
+      signature: 'ss',
+      body: [scriptFile, plugin],
+    }));
+    const scriptId = loadReply?.body?.[0];
+    if (scriptId === undefined || scriptId === null || Number(scriptId) < 0) return null;
+
+    let started = false;
+    for (const sp of [`/Scripting/Script${scriptId}`, `/${scriptId}`]) {
+      const ok = await bus.call(new dbus.Message({
+        destination: 'org.kde.KWin',
+        path: sp,
+        interface: 'org.kde.kwin.Script',
+        member: 'run',
+      })).then(() => true, () => false);
+      if (ok) { started = true; break; }
+    }
+    if (!started) return null;
+
+    const raw = await Promise.race([
+      payloadPromise,
+      new Promise((resolve) => {
+        const t = setTimeout(() => resolve(null), timeoutMs);
+        t.unref?.();
+      }),
+    ]);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  } finally {
+    try { bus.unexport(cbPath, cbObj); } catch {}
+    await bus.call(new dbus.Message({
+      destination: 'org.kde.KWin',
+      path: '/Scripting',
+      interface: 'org.kde.kwin.Scripting',
+      member: 'unloadScript',
+      signature: 's',
+      body: [plugin],
+    })).catch(() => {});
+    await fs.unlink(scriptFile).catch(() => {});
+  }
+}
+
+export async function queryKWinWindows(bus) {
+  const rows = await evalKWinScript(bus, ({ busName, objectPath, ifaceName }) => `
+    (function() {
+      var list = workspace.windowList ? workspace.windowList() : (workspace.clientList ? workspace.clientList() : []);
+      var active = workspace.activeWindow || workspace.activeClient || null;
+      var out = [];
+      for (var i = 0; i < list.length; i++) {
+        var w = list[i];
+        if (!w || w.specialWindow || w.desktopWindow || w.dock || w.splash || w.utility || w.notification || w.onScreenDisplay || w.popupWindow) continue;
+        var cls = String(w.resourceClass || w.resourceName || "");
+        if (cls === "kwin_wayland" || cls === "kwin_x11" || cls === "plasmashell" || cls === "xwaylandvideobridge") continue;
+        var g = w.frameGeometry || { x: 0, y: 0, width: 0, height: 0 };
+        if (Number(g.width || 0) <= 1 || Number(g.height || 0) <= 1) continue;
+        var isAct = active ? (w === active || String(w.internalId) === String(active.internalId)) : Boolean(w.active);
+        out.push({
+          id: String(w.internalId || ""),
+          title: String(w.caption || ""),
+          appName: String(w.resourceClass || w.resourceName || w.desktopFileName || ""),
+          desktopFile: String(w.desktopFileName || ""),
+          pid: Number(w.pid || 0),
+          active: isAct,
+          minimized: Boolean(w.minimized),
+          maximized: Boolean(w.maximizable && (w.maximizeMode === 3)),
+          bounds: {
+            x: Math.round(Number(g.x || 0)),
+            y: Math.round(Number(g.y || 0)),
+            width: Math.round(Number(g.width || 0)),
+            height: Math.round(Number(g.height || 0))
+          }
+        });
+      }
+      // If KWin's internal surface temporarily holds workspace.activeWindow while a real top-level window is open,
+      // promote the last-stacked non-minimized user window so focus/safety tracking always names the foreground app.
+      var hasActive = false;
+      for (var j = 0; j < out.length; j++) { if (out[j].active) { hasActive = true; break; } }
+      if (!hasActive && out.length > 0) {
+        for (var k = out.length - 1; k >= 0; k--) {
+          if (!out[k].minimized) { out[k].active = true; break; }
+        }
+      }
+      callDBus(${JSON.stringify(busName)}, ${JSON.stringify(objectPath)}, ${JSON.stringify(ifaceName)}, "Report", JSON.stringify(out));
+    })();
+  `);
+  if (!Array.isArray(rows)) return null;
+  return rows.map((w) => {
+    const states = [];
+    if (w.active) states.push('STATE_ACTIVE', 'STATE_FOCUSED', 'active');
+    if (w.minimized) states.push('minimized');
+    if (w.maximized) states.push('maximized');
+    return {
+      id: w.id,
+      title: w.title,
+      appName: w.appName,
+      desktopFile: w.desktopFile,
+      pid: w.pid,
+      active: Boolean(w.active),
+      bounds: w.bounds,
+      role: 'ROLE_FRAME',
+      states,
+    };
+  });
+}
+
+export async function controlKWinWindow(bus, target, op, geom = {}) {
+  const needle = String(target ?? '').toLowerCase().trim();
+  if (!needle) return { ok: false, error: 'Window target is required' };
+  const res = await evalKWinScript(bus, ({ busName, objectPath, ifaceName }) => `
+    (function() {
+      var needle = ${JSON.stringify(needle)};
+      var op = ${JSON.stringify(op)};
+      var geom = ${JSON.stringify(geom)};
+      var list = workspace.windowList ? workspace.windowList() : (workspace.clientList ? workspace.clientList() : []);
+      var hit = null;
+      for (var i = 0; i < list.length; i++) {
+        var w = list[i];
+        if (!w || w.specialWindow || w.desktopWindow || w.dock) continue;
+        var id = String(w.internalId || "").toLowerCase();
+        var title = String(w.caption || "").toLowerCase();
+        var app = String(w.resourceClass || w.resourceName || w.desktopFileName || "").toLowerCase();
+        if (id === needle || title.indexOf(needle) !== -1 || app.indexOf(needle) !== -1) {
+          hit = w;
+          break;
+        }
+      }
+      if (!hit) {
+        callDBus(${JSON.stringify(busName)}, ${JSON.stringify(objectPath)}, ${JSON.stringify(ifaceName)}, "Report", JSON.stringify({ ok: false, error: "Window not found" }));
+        return;
+      }
+      if (op === "focus") {
+        if (hit.minimized) hit.minimized = false;
+        workspace.activeWindow = hit;
+      } else if (op === "minimize") {
+        hit.minimized = true;
+      } else if (op === "maximize") {
+        if (typeof hit.setMaximize === "function") hit.setMaximize(true, true);
+      } else if (op === "restore") {
+        hit.minimized = false;
+        if (typeof hit.setMaximize === "function") hit.setMaximize(false, false);
+      } else if (op === "move") {
+        var fg = hit.frameGeometry;
+        hit.frameGeometry = { x: Number(geom.x), y: Number(geom.y), width: fg.width, height: fg.height };
+      } else if (op === "resize") {
+        var fg2 = hit.frameGeometry;
+        hit.frameGeometry = { x: fg2.x, y: fg2.y, width: Number(geom.width), height: Number(geom.height) };
+      }
+      callDBus(${JSON.stringify(busName)}, ${JSON.stringify(objectPath)}, ${JSON.stringify(ifaceName)}, "Report", JSON.stringify({
+        ok: true,
+        id: String(hit.internalId || ""),
+        title: String(hit.caption || ""),
+        appName: String(hit.resourceClass || hit.resourceName || "")
+      }));
+    })();
+  `);
+  return res || { ok: false, error: 'KWin scripting unavailable' };
+}
+
+// Window listing via D-Bus (KDE KWin 6 Scripting / GNOME Shell / legacy KWin)
 async function listWindowsViaDBus(bus) {
-  // Try GNOME Shell first
+  // 1. KDE Plasma 6 KWin Scripting (Wayland + X11)
+  const kwin6 = await queryKWinWindows(bus);
+  if (Array.isArray(kwin6) && kwin6.length > 0) return kwin6;
+
+  // 2. GNOME Shell
   try {
     const obj = await bus.getProxyObject('org.gnome.Shell', '/org/gnome/Shell');
     const iface = obj.getInterface('org.gnome.Shell');
     const windows = await iface.GetWindows();
-    // windows is an array of arrays: [id, title, app, x, y, width, height, states...]
     return (windows || []).map(w => ({
       id: String(w[0]),
       title: String(w[1] || ''),
@@ -164,12 +393,12 @@ async function listWindowsViaDBus(bus) {
       states: (w[7] || []).map(String),
     }));
   } catch {}
-  // Try KWin
+
+  // 3. Legacy KWin 5 fallback
   try {
     const obj = await bus.getProxyObject('org.kde.KWin', '/org/kde/KWin');
     const iface = obj.getInterface('org.kde.KWin');
     const windows = await iface.getWindows();
-    // KWin returns array of objects
     return (windows || []).map(w => ({
       id: String(w.id || ''),
       title: String(w.title || ''),
@@ -178,11 +407,23 @@ async function listWindowsViaDBus(bus) {
       states: Array.isArray(w.states) ? w.states.map(String) : [],
     }));
   } catch {}
-  return [];
+
+  return Array.isArray(kwin6) ? kwin6 : [];
 }
 
-// Add listWindows method to DBusIntegration prototype
 DBusIntegration.prototype.listWindows = async function() {
   if (!this.bus) await this.connect();
   return listWindowsViaDBus(this.bus);
+};
+
+DBusIntegration.prototype.getActiveWindow = async function() {
+  if (!this.bus) await this.connect();
+  const wins = await listWindowsViaDBus(this.bus);
+  const active = wins.find((w) => w.active || (w.states || []).includes('STATE_ACTIVE') || (w.states || []).includes('active'));
+  return active ? { app: active.appName || '', title: active.title || '', pid: active.pid || 0, bounds: active.bounds } : null;
+};
+
+DBusIntegration.prototype.controlWindow = async function(target, op, geom = {}) {
+  if (!this.bus) await this.connect();
+  return controlKWinWindow(this.bus, target, op, geom);
 };

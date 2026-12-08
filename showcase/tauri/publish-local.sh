@@ -64,7 +64,7 @@ gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --draft --tit
 gh release upload "$TAG" "${files[@]}" "${sigs[@]}" --clobber
 
 echo "=== Generating updater feed (latest.json) ==="
-mkdir -p /tmp/jarvis-feed && rm -rf /tmp/jarvis-feed/*
+rm -rf /tmp/jarvis-feed && mkdir -p /tmp/jarvis-feed
 cp "${sigs[@]}" /tmp/jarvis-feed/
 gh release view "$TAG" --json assets > /tmp/jarvis-feed/assets.json
 

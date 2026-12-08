@@ -1964,6 +1964,14 @@ fn handle_sidecar(app: &AppHandle, msg: Value) {
         Some("keybinds") => {
             for (slot, which) in [(0usize, "summon"), (1, "snap"), (2, "list"), (3, "talkKey")] {
                 if let Some(accel) = msg.get(which).and_then(Value::as_str) {
+                    #[cfg(target_os = "linux")]
+                    if slot == 3 && linux::session() == linux::Session::Wayland {
+                        if let Err(e) = linux::set_wayland_talk_key(app, accel) {
+                            eprintln!("wayland talkKey {accel}: {e}");
+                            to_sidecar(app, &json!({ "type": "keybind_error", "which": which, "accel": accel, "error": e }));
+                        }
+                        continue;
+                    }
                     if let Err(e) = set_hotkey(slot, accel) {
                         eprintln!("{which} shortcut {accel}: {e}");
                         to_sidecar(app, &json!({ "type": "keybind_error", "which": which, "accel": accel, "error": e }));

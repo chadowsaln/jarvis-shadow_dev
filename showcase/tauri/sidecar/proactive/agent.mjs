@@ -2,29 +2,53 @@
 import { getEpisodicMemory } from '../memory/episodic.mjs';
 import { getSemanticMemory } from '../memory/semantic.mjs';
 import { getProactiveScheduler } from './scheduler.mjs';
+import { redactArgs, redactLiveEvent } from '../safety.mjs';
+
+export function isProactiveEnabled(env = process.env) {
+  const flag = String(env?.JARVIS_PROACTIVE ?? env?.ROAMIES_PROACTIVE ?? '').trim().toLowerCase();
+  return flag === '1' || flag === 'true' || flag === 'yes' || flag === 'on';
+}
 
 export class ProactiveAgent {
   constructor(opts = {}) {
     this.episodic = getEpisodicMemory(opts.episodic);
     this.semantic = getSemanticMemory(opts.semantic);
     this.scheduler = getProactiveScheduler(opts.scheduler);
-    this.enabled = opts.enabled !== false;
+    this.enabled = opts.enabled !== undefined ? Boolean(opts.enabled) : true;
     this.suggestionThreshold = opts.suggestionThreshold || 0.7;
     this.maxSuggestions = opts.maxSuggestions || 3;
+    this.quietHours = opts.quietHours || { start: 23, end: 7 }; // 23:00–07:00 quiet by default
+    this.onSuggestion = typeof opts.onSuggestion === 'function' ? opts.onSuggestion : null;
+    this.recentTools = [];
+    this.initialized = false;
   }
 
   async initialize() {
+    if (this.initialized) return this;
     await this.episodic.initialize();
     await this.semantic.initialize();
     await this.scheduler.initialize();
+    this.initialized = true;
+    return this;
+  }
+
+  isQuietHour(date = new Date()) {
+    if (!this.quietHours || this.quietHours.enabled === false) return false;
+    const hour = date.getHours();
+    const { start, end } = this.quietHours;
+    if (start === end) return false;
+    return start > end ? (hour >= start || hour < end) : (hour >= start && hour < end);
   }
 
   // Analyze current context and generate proactive suggestions
   async analyzeContext(context = {}) {
-    if (!this.enabled) return { suggestions: [] };
+    if (!this.enabled) return { suggestions: [], quiet: false };
+    if (!context.ignoreQuietHours && this.isQuietHour(context.now ? new Date(context.now) : new Date())) {
+      return { suggestions: [], quiet: true };
+    }
 
+    await this.initialize();
     const suggestions = [];
-    const now = Date.now();
 
     // 1. Check for recurring patterns in episodic memory
     const patternSuggestions = await this.detectPatterns(context);
@@ -44,7 +68,9 @@ export class ProactiveAgent {
 
     // Sort by confidence and limit
     suggestions.sort((a, b) => b.confidence - a.confidence);
-    return { suggestions: suggestions.slice(0, this.maxSuggestions) };
+    const minConfidence = context.minConfidence ?? 0;
+    const top = suggestions.filter((s) => s.confidence >= minConfidence).slice(0, this.maxSuggestions);
+    return { suggestions: top, quiet: false };
   }
 
   async detectPatterns(context) {
@@ -235,33 +261,49 @@ export class ProactiveAgent {
     return conditions;
   }
 
-  // Record tool usage for pattern detection
+  // Record tool usage for pattern detection (strictly redacts arguments before persisting)
   async recordToolUsage(toolName, args, result, context = {}) {
+    if (!this.enabled) return;
+    await this.initialize();
+    this.scheduler.recordActivity();
+    if (toolName) {
+      this.recentTools.push(toolName);
+      if (this.recentTools.length > 5) this.recentTools.shift();
+    }
+    const sequence = context.toolSequence || (this.recentTools.length >= 2 ? [...this.recentTools] : undefined);
+    const safeArgs = redactLiveEvent(redactArgs(toolName || '', args || {}));
     await this.episodic.store({
       type: 'tool_usage',
       content: `Used ${toolName}`,
       metadata: {
         tool: toolName,
-        args,
+        args: safeArgs,
         result: result ? 'success' : 'failure',
-        toolSequence: context.toolSequence,
+        ...(sequence ? { toolSequence: sequence } : {}),
       },
       tags: ['tool_usage', toolName],
     });
+  }
+
+  stop() {
+    this.scheduler.stop();
   }
 
   // Get agent status
   getStatus() {
     return {
       enabled: this.enabled,
+      initialized: this.initialized,
+      quiet: this.isQuietHour(),
       scheduler: this.scheduler.getStats(),
     };
   }
 }
 
 let defaultAgent = null;
-export function getProactiveAgent(opts = {}) {
-  if (!defaultAgent) defaultAgent = new ProactiveAgent(opts);
+export function getProactiveAgent(opts) {
+  if (opts instanceof ProactiveAgent) return opts;
+  if (!defaultAgent) defaultAgent = new ProactiveAgent(opts || {});
   return defaultAgent;
 }
 

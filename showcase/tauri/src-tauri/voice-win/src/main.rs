@@ -158,6 +158,8 @@ const READ_EVERY: f64 = 0.8;
 // Parakeet makes up words ("Thank you.") from silence, so a take is only read once the mic heard a voice:
 // about -49 dBFS, above room noise and below quiet speech.
 const SPEECH_LEVEL: f64 = 0.15;
+// Unload the on-device speech model after this many idle seconds to reclaim RAM (0 disables).
+const DEFAULT_IDLE_UNLOAD_SECS: f64 = 90.0;
 
 struct Voice {
     phase: Phase,
@@ -180,8 +182,13 @@ struct Voice {
     // that comes back is used again, and one that's gone falls back to the default instead of breaking listening.
     mic: Option<String>,
     source: Option<Source>,
+    model_dir: Option<PathBuf>,
     engine: Option<Sender<Job>>,
+    engine_thread: Option<thread::JoinHandle<()>>,
     engine_error: Option<String>,
+    idle_unload_secs: f64,
+    last_active_at: f64,
+    tts_speaking: bool,
     reading: bool,
     read_at: f64,
     read_len: usize,
@@ -220,8 +227,13 @@ impl Voice {
             buf: Arc::new(Mutex::new(Vec::new())),
             mic,
             source: None,
+            model_dir: None,
             engine,
+            engine_thread: None,
             engine_error: None,
+            idle_unload_secs: DEFAULT_IDLE_UNLOAD_SECS,
+            last_active_at: 0.0,
+            tts_speaking: false,
             reading: false,
             read_at: 0.0,
             read_len: 0,
@@ -236,6 +248,48 @@ impl Voice {
             tx,
             t0: Instant::now(),
         }
+    }
+
+    fn set_model_dir(&mut self, dir: Option<PathBuf>) {
+        self.model_dir = dir;
+    }
+
+    fn has_model(&self) -> bool {
+        self.engine.is_some() || self.model_dir.as_ref().is_some_and(|d| model_present(d))
+    }
+
+    /// Lazily spawn the local STT worker thread on demand so idle RAM stays minimal.
+    fn ensure_engine(&mut self) -> bool {
+        if self.engine.is_some() {
+            return true;
+        }
+        let Some(dir) = self.model_dir.clone().filter(|d| model_present(d)) else {
+            return false;
+        };
+        if let Some(h) = self.engine_thread.take() {
+            let _ = h.join();
+        }
+        let (jobs, handle) = spawn_engine(dir, self.tx.clone());
+        self.engine = Some(jobs);
+        self.engine_thread = Some(handle);
+        self.engine_error = None;
+        self.last_active_at = self.now();
+        emit(json!({ "type": "model_state", "loaded": true, "reason": "demand" }));
+        true
+    }
+
+    /// Drop the local STT worker so ONNX Runtime releases model RAM while idle.
+    fn unload_engine(&mut self, reason: &str) -> bool {
+        if self.engine.is_none() || self.phase != Phase::Idle || self.streaming {
+            return false;
+        }
+        self.engine = None;
+        if let Some(h) = self.engine_thread.take() {
+            let _ = h.join();
+        }
+        log(&format!("speech model unloaded ({reason})"));
+        emit(json!({ "type": "model_state", "loaded": false, "reason": reason }));
+        true
     }
 
     /// Hand each take's audio over (or stop): the app says this when the user picks a hearing service that runs
@@ -270,6 +324,11 @@ impl Voice {
         self.ink.set_armed(matches!(self.phase, Phase::Armed | Phase::Holding), now);
         self.ink.follow(now);
         match self.phase {
+            Phase::Idle => {
+                if self.engine.is_some() && self.idle_unload_secs > 0.0 && now - self.last_active_at >= self.idle_unload_secs {
+                    self.unload_engine("idle");
+                }
+            }
             Phase::Holding | Phase::HandsFree => self.maybe_read(now),
             Phase::Finishing => {
                 if self.tail_until.is_some_and(|t| now >= t) {
@@ -362,11 +421,13 @@ impl Voice {
     fn arm(&mut self, now: f64) {
         self.phase = Phase::Armed;
         self.chord_at = now;
+        self.last_active_at = now;
         self.best.clear();
         self.spoke = false;
         self.take += 1;
         self.reading = false;
         self.read_len = 0;
+        self.ensure_engine();
         // Start the mic now so the first word isn't lost (a shortcut cancels it a moment later).
         if self.engine.is_some() && keys::mic_allowed() {
             self.start_audio();
@@ -378,6 +439,8 @@ impl Voice {
         self.heard_at = now;
         self.voice_at = now;
         self.read_at = now;
+        self.last_active_at = now;
+        self.ensure_engine();
         // No speech model is fine when the take is handed over: the words are written down somewhere else, and
         // this is only the recorder.
         if self.engine.is_none() && !self.take_audio {
@@ -582,11 +645,15 @@ impl Voice {
 
     fn on_level(&mut self, v: f64) {
         let now = self.now();
-        if v > 0.2 {
-            self.voice_at = now;
-        }
-        if v > SPEECH_LEVEL && self.phase != Phase::Idle {
-            self.spoke = true;
+        // Suppress TTS playback echo during hands-free listening so JARVIS never triggers itself.
+        let suppress_echo = self.tts_speaking && self.phase == Phase::HandsFree;
+        if !suppress_echo {
+            if v > 0.2 {
+                self.voice_at = now;
+            }
+            if v > SPEECH_LEVEL && self.phase != Phase::Idle {
+                self.spoke = true;
+            }
         }
         if !matches!(self.phase, Phase::Holding | Phase::HandsFree) || now - self.level_at < 0.05 {
             return;
@@ -604,6 +671,7 @@ impl Voice {
         self.final_until = None;
         self.take += 1;
         self.phase = Phase::Idle;
+        self.last_active_at = self.now();
         let text = self.best.trim().to_string();
         let area = self.ink.take();
         // A take with no words of its own can still be worth sending: its audio is what someone else reads.
@@ -647,6 +715,7 @@ impl Voice {
         self.phase = Phase::Idle;
         self.report_empty = false;
         let now = self.now();
+        self.last_active_at = now;
         self.ink.clear(now);
         emit(json!({ "type": "state", "state": "idle", "cancelled": true }));
     }
@@ -684,6 +753,26 @@ impl Voice {
         }
     }
 
+    /// Talk key released: if held (>= 0.35 s) end and send right away; a quick tap stays in HandsFree mode
+    /// (ends on a speech pause or a second press).
+    fn end_now(&mut self) {
+        if self.streaming {
+            return;
+        }
+        if matches!(self.phase, Phase::Armed | Phase::Holding | Phase::HandsFree) {
+            let now = self.now();
+            if now - self.listen_at >= 0.35 {
+                self.end("released", now);
+                self.finish();
+            }
+        }
+    }
+
+    /// Talk key pressed: starts listening when idle, or ends & sends if already listening (hands-free second tap).
+    fn talk_press(&mut self) {
+        self.toggle();
+    }
+
     /// Roamies saw its show/hide shortcut: that chord press was a shortcut, not a request to talk.
     fn external_cancel(&mut self) {
         if matches!(self.phase, Phase::Armed | Phase::Holding | Phase::HandsFree) {
@@ -698,6 +787,8 @@ impl Voice {
             Ev::Cmd(msg) => match msg.get("cmd").and_then(Value::as_str) {
                 Some("cancel") => self.external_cancel(),
                 Some("listen") => self.listen_now(),
+                Some("end") => self.end_now(),
+                Some("talk_press") => self.talk_press(),
                 Some("toggle") => self.toggle(),
                 Some("chord") => {
                     let mods: Vec<String> = msg.get("mods").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();
@@ -707,6 +798,17 @@ impl Voice {
                 Some("audio") => self.set_take_audio(msg.get("on").and_then(Value::as_bool) == Some(true)),
                 Some("stream_start") => self.stream_start(parse_stream_chunk_ms(&msg)),
                 Some("stream_stop") => self.stream_stop(),
+                Some("tts_speaking") => {
+                    self.tts_speaking = msg.get("on").and_then(Value::as_bool) == Some(true);
+                }
+                Some("unload") => {
+                    self.unload_engine("manual");
+                }
+                Some("idle_unload") => {
+                    if let Some(secs) = msg.get("secs").and_then(Value::as_f64) {
+                        self.idle_unload_secs = secs.max(0.0);
+                    }
+                }
                 // Muting the speakers while listening is macOS-only for now.
                 _ => {}
             },
@@ -854,17 +956,20 @@ fn main() {
     }
 
     let (tx, rx): (Sender<Ev>, Receiver<Ev>) = mpsc::channel();
-    let (engine, engine_thread) = match &model {
-        Some(dir) if model_present(dir) => {
-            let (jobs, handle) = spawn_engine(dir.clone(), tx.clone());
-            (Some(jobs), Some(handle))
-        }
-        _ => {
+    let mut voice = Voice::new(None, arg(&args, "--test-audio").map(PathBuf::from), tx.clone(), arg(&args, "--mic"));
+    if let Some(dir) = model {
+        if model_present(&dir) {
+            // Lazy load on first take so idle RAM stays minimal on 8 GiB machines.
+            voice.set_model_dir(Some(dir));
+        } else {
             log("speech model not downloaded yet");
-            (None, None)
         }
-    };
-    let mut voice = Voice::new(engine, arg(&args, "--test-audio").map(PathBuf::from), tx.clone(), arg(&args, "--mic"));
+    } else {
+        log("speech model not downloaded yet");
+    }
+    if let Some(secs) = arg(&args, "--idle-unload").and_then(|s| s.parse::<f64>().ok()) {
+        voice.idle_unload_secs = secs.max(0.0);
+    }
     voice.set_take_audio(args.iter().any(|a| a == "--take-audio"));
     if let Some(c) = arg(&args, "--chord") {
         voice.set_chord(&c.split(',').map(str::to_owned).collect::<Vec<_>>());
@@ -880,7 +985,7 @@ fn main() {
         let _ = stdin_tx.send(Ev::StdinClosed);
     });
 
-    emit(json!({ "type": "ready", "engine": "parakeet", "model": voice.engine.is_some() }));
+    emit(json!({ "type": "ready", "engine": "parakeet", "model": voice.has_model(), "loaded": voice.engine.is_some() }));
     loop {
         let timeout = if voice.phase == Phase::Idle {
             if keys::can_watch_keys() {
@@ -909,6 +1014,7 @@ fn main() {
     }
     // Let the engine thread finish (a model still loading included) before exiting: tearing ONNX Runtime
     // down under it crashes.
+    let engine_thread = voice.engine_thread.take();
     drop(voice);
     if let Some(h) = engine_thread {
         let _ = h.join();
@@ -1127,6 +1233,48 @@ mod tests {
         assert!(!v.streaming);
         assert!(v.source.is_none());
 
+        let _ = std::fs::remove_file(wav);
+    }
+
+    #[test]
+    fn manual_and_idle_unload_drop_engine_only_when_idle() {
+        let (mut v, _jobs, wav) = voice();
+        assert!(v.engine.is_some());
+        // Cannot unload while actively listening.
+        v.toggle();
+        assert_eq!(v.phase, Phase::HandsFree);
+        assert!(!v.unload_engine("manual"), "must not unload during active take");
+        assert!(v.engine.is_some());
+        v.cancel();
+        assert_eq!(v.phase, Phase::Idle);
+        // Manual unload command drops the engine when idle.
+        v.handle(Ev::Cmd(json!({ "cmd": "unload" })));
+        assert!(v.engine.is_none(), "manual unload drops engine when idle");
+
+        // Idle timeout unloads automatically on tick.
+        let (mut v2, _jobs2, wav2) = voice();
+        v2.handle(Ev::Cmd(json!({ "cmd": "idle_unload", "secs": 0.01 })));
+        v2.last_active_at = -1.0;
+        v2.tick();
+        assert!(v2.engine.is_none(), "idle timeout drops engine on tick");
+
+        let _ = std::fs::remove_file(wav);
+        let _ = std::fs::remove_file(wav2);
+    }
+
+    #[test]
+    fn tts_speaking_suppresses_handsfree_echo_trigger() {
+        let (mut v, _jobs, wav) = voice();
+        v.toggle();
+        assert_eq!(v.phase, Phase::HandsFree);
+        v.spoke = false;
+        v.handle(Ev::Cmd(json!({ "cmd": "tts_speaking", "on": true })));
+        v.on_level(0.5);
+        assert!(!v.spoke, "TTS playback echo must not mark hands-free speech");
+        v.handle(Ev::Cmd(json!({ "cmd": "tts_speaking", "on": false })));
+        v.on_level(0.5);
+        assert!(v.spoke, "user speech registers once TTS finishes");
+        v.cancel();
         let _ = std::fs::remove_file(wav);
     }
 }

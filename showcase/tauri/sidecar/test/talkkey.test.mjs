@@ -71,4 +71,12 @@ for (const over of [{ voiceOn: false }, { ready: false }, { error: 'F8' }, { hot
   assert.ok(!/^Hold F8 to talk/.test(state(over).summary), 'no hold claim while it cannot listen');
 }
 
+// Wayland with XDG GlobalShortcuts portal (KDE Plasma / GNOME / Hyprland): F8 works natively!
+const portalOn = state({ hotkeys: false, portalShortcuts: true });
+assert.equal(portalOn.usable, true);
+assert.equal(portalOn.locked, false);
+assert.equal(portalOn.summary, 'Hold or tap F8 to talk');
+assert.match(portalOn.hint, /F8/);
+assert.match(portalOn.holdHint, /Hold F8/);
+
 console.log('talkkey tests: passed');

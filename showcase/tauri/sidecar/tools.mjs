@@ -19,11 +19,11 @@ import { linuxSession, seesPointer } from './platform.mjs';
 import { addCommitment, forgetFact, parseDue, parseRepeat, repeatLabel, updateCommitment } from './store.mjs';
 import { CATEGORIES, formatMemories, memoryDelete, memoryList, memorySave, memorySearch, memorySemanticSearch, memoryUpdate } from './memory.mjs';
 import { createPlan, validatePlan, updateStep, refreshPlan } from './agentcore/planner.mjs';
-import { getSkillRegistry } from './skills/registry.mjs';
+import { getSkillRegistry, getSkillExecutor } from './skills/index.mjs';
 import { getBrowserAutomation } from './browser-intelligence/automation.mjs';
 import { getBrowserIntelligence, getPlaywrightAdapter, getBrowserSessionManager } from './browser-intelligence/index.mjs';
-import { getProactiveScheduler } from './proactive/scheduler.mjs';
-import { auditSystemSecurity, scanPathForSecrets, checkUrlSafety } from './security/index.mjs';
+import { getProactiveScheduler, getProactiveAgent } from './proactive/index.mjs';
+import { auditSystemSecurity, auditNetworkSecurity, scanPathForSecrets, checkUrlSafety } from './security/index.mjs';
 
 const HOME = os.homedir();
 export const expand = (p) => path.resolve(String(p).replace(/^~(?=$|\/|\\)/, HOME));
@@ -412,12 +412,35 @@ const verifyAfterAction = async (driver, verify) => {
 };
 
 // On Linux, typing and clicking go to whichever app is in front; refuse the off-limits ones first.
-const guardDesktopInput = async () => {
+// Queries AT-SPI2 first, then falls back to the compositor D-Bus bridge (KWin 6 Scripting / GNOME Shell)
+// so KDE Plasma 6 Wayland sessions with AT-SPI disabled still identify and guard the active window accurately.
+const resolveFocusedLinuxApp = async (driver) => {
+  const focused = await driver.getFocusedApplication().catch(() => null);
+  if (focused?.name) return focused;
+  try {
+    const { getDBusIntegration } = await import('./computer-control/dbus-integration.mjs');
+    const dbusInt = await getDBusIntegration();
+    const active = await dbusInt.getActiveWindow();
+    if (active && (active.app || active.title)) {
+      return { name: active.app || active.title, title: active.title || '' };
+    }
+  } catch {}
+  return null;
+};
+
+const guardDesktopInput = async (existingDriver = null) => {
   if (!LINUX) return;
-  const driver = await getSharedATSPIDriver();
-  const focused = await driver.getFocusedApplication();
+  const driver = existingDriver || await getSharedATSPIDriver();
+  const focused = await resolveFocusedLinuxApp(driver);
   if (focused?.name) {
     const verdict = checkLinuxInputTarget(focused.name);
+    if (verdict?.level === BLOCK) throw new Error(verdict.reason);
+    return;
+  }
+  // If we are in a live graphical desktop session (Wayland/X11 + D-Bus) and neither AT-SPI nor the compositor
+  // could identify the focused window, fail closed via checkLinuxInputTarget('') rather than typing blindly.
+  if ((process.env.WAYLAND_DISPLAY || process.env.DISPLAY) && process.env.DBUS_SESSION_BUS_ADDRESS) {
+    const verdict = checkLinuxInputTarget('');
     if (verdict?.level === BLOCK) throw new Error(verdict.reason);
   }
 };
@@ -1437,11 +1460,7 @@ A drawing stays until the user clears it or the window changes; your next drawin
           const driver = await getSharedATSPIDriver();
           const { getInputSimulator } = await import('./computer-control/input-simulation.mjs');
           const input = await getInputSimulator();
-          const focused = await driver.getFocusedApplication();
-          if (focused?.name) {
-            const fverdict = checkLinuxInputTarget(focused.name);
-            if (fverdict?.level === BLOCK) throw new Error(fverdict.reason);
-          }
+          await guardDesktopInput(driver);
           const element = await driver.findElement(criteria);
           if (element?.applicationName) {
             const everdict = checkLinuxInputTarget(element.applicationName);
@@ -1482,11 +1501,7 @@ A drawing stays until the user clears it or the window changes; your next drawin
         execute: async ({ text, delayMs = 10, verify }) => {
           const driver = await getSharedATSPIDriver();
           const { getInputSimulator } = await import('./computer-control/input-simulation.mjs');
-          const focused = await driver.getFocusedApplication();
-          if (focused?.name) {
-            const verdict = checkLinuxInputTarget(focused.name);
-            if (verdict?.level === BLOCK) throw new Error(verdict.reason);
-          }
+          await guardDesktopInput(driver);
           const input = await getInputSimulator();
           await input.type(text, delayMs);
           await verifyAfterAction(driver, verify);
@@ -1507,11 +1522,7 @@ A drawing stays until the user clears it or the window changes; your next drawin
         permission: { level: 'trusted', requiresApproval: false, description: 'Write text into a field on Linux through accessibility' },
         execute: async ({ text, name, role, applicationName, index }) => {
           const driver = await getSharedATSPIDriver();
-          const focused = await driver.getFocusedApplication();
-          if (focused?.name) {
-            const verdict = checkLinuxInputTarget(focused.name);
-            if (verdict?.level === BLOCK) throw new Error(verdict.reason);
-          }
+          await guardDesktopInput(driver);
           const element = await driver.findElement({
             name,
             ...(role ? { role } : {}),
@@ -1539,11 +1550,7 @@ A drawing stays until the user clears it or the window changes; your next drawin
         execute: async ({ key, modifiers = [], verify }) => {
           const driver = await getSharedATSPIDriver();
           const { getInputSimulator } = await import('./computer-control/input-simulation.mjs');
-          const focused = await driver.getFocusedApplication();
-          if (focused?.name) {
-            const verdict = checkLinuxInputTarget(focused.name);
-            if (verdict?.level === BLOCK) throw new Error(verdict.reason);
-          }
+          await guardDesktopInput(driver);
           const input = await getInputSimulator();
           if (modifiers.length) {
             await input.hotkey(modifiers, key);
@@ -1566,11 +1573,7 @@ A drawing stays until the user clears it or the window changes; your next drawin
         execute: async ({ x, y, durationMs }) => {
           const driver = await getSharedATSPIDriver();
           const { getInputSimulator } = await import('./computer-control/input-simulation.mjs');
-          const focused = await driver.getFocusedApplication();
-          if (focused?.name) {
-            const verdict = checkLinuxInputTarget(focused.name);
-            if (verdict?.level === BLOCK) throw new Error(verdict.reason);
-          }
+          await guardDesktopInput(driver);
           const input = await getInputSimulator();
           await input.move(x, y, durationMs);
           return `Moved mouse to ${x},${y}`;
@@ -1662,11 +1665,7 @@ A drawing stays until the user clears it or the window changes; your next drawin
           const driver = await getSharedATSPIDriver();
           const { getInputSimulator } = await import('./computer-control/input-simulation.mjs');
           const input = await getInputSimulator();
-          const focused = await driver.getFocusedApplication();
-          if (focused?.name) {
-            const verdict = checkLinuxInputTarget(focused.name);
-            if (verdict?.level === BLOCK) throw new Error(verdict.reason);
-          }
+          await guardDesktopInput(driver);
           const element = await driver.findElement(args);
           if (element?.applicationName) {
             const everdict = checkLinuxInputTarget(element.applicationName);
@@ -2697,7 +2696,47 @@ A drawing stays until the user clears it or the window changes; your next drawin
           const failed = res.find(r => !r.ok);
           return failed ? { ok: false, error: failed.error } : { ok: true };
         };
-        return reg.executeSkill(id, p || {}, { runTool, verifyCondition });
+        const executor = getSkillExecutor({ registry: reg });
+        return executor.executeDeclarative(id, p || {}, { runTool, verifyCondition, signal: ctx?.signal });
+      },
+    },
+    {
+      name: 'skill_save',
+      description: 'Register and save a declarative workflow skill (V2.4) composed of authorized tool steps. Never executes raw JS code.',
+      parameters: z.object({
+        id: z.string().min(1).max(80).regex(/^[a-z0-9_-]+$/i).describe('Alphanumeric skill ID with dashes/underscores'),
+        name: z.string().min(1).max(120).describe('Human-readable skill title'),
+        description: z.string().max(500).optional().describe('What the workflow skill accomplishes'),
+        triggers: z.array(z.string().min(1).max(120)).optional().describe('Trigger phrases that match this skill'),
+        stepsJson: z.string().min(2).describe('JSON array of declarative steps, e.g. "[{\\"id\\":\\"s1\\",\\"tool\\":\\"memory_search\\",\\"args\\":{\\"query\\":\\"${topic}\\"}}]"'),
+      }),
+      permission: { level: 'trusted', requiresApproval: true, description: 'Save a declarative workflow skill' },
+      execute: async ({ id, name, description = '', triggers = [], stepsJson }, ctx) => {
+        let steps;
+        try {
+          steps = JSON.parse(stepsJson);
+        } catch (e) {
+          throw new Error(`Invalid stepsJson: ${e.message}`);
+        }
+        if (!Array.isArray(steps) || steps.length === 0) {
+          throw new Error('stepsJson must be a non-empty JSON array of tool steps.');
+        }
+        for (const s of steps) {
+          if (!s?.tool || !tools.some((t) => t.name === s.tool)) {
+            throw new Error(`Step references unknown tool "${s?.tool}".`);
+          }
+          if (s.tool === 'skill_run' || s.tool === 'skill_save') {
+            throw new Error(`Recursive skill tool "${s.tool}" is not allowed inside a skill step.`);
+          }
+        }
+        if (!ctx?.approved && !(await confirm(`Save declarative skill "${name}" (${steps.length} step${steps.length === 1 ? '' : 's'})?`, ctx))) {
+          throw new Error(`${userName} denied saving skill "${name}".`);
+        }
+        const reg = getSkillRegistry();
+        await reg.init();
+        reg.register({ id, name, description, triggers, steps });
+        await reg.saveToDisk(id);
+        return `Saved skill "${id}" (${name}) with ${steps.length} step(s).`;
       },
     },
     {
@@ -2708,12 +2747,26 @@ A drawing stays until the user clears it or the window changes; your next drawin
     },
     {
       name: 'security_audit_system',
-      description: 'Run a read-only local defensive security posture audit on this computer (listening network ports, sensitive ~/.ssh/~/.gg/~/.gnupg file permissions, firewall state, and autostart entries). Never reads secret file contents.',
+      description: 'Run a read-only local defensive security posture audit on this computer (listening network ports, active outbound connections, firewalld/ufw zones, SELinux status, kernel network hardening, DNS, ~/.ssh/~/.gg/~/.gnupg/KWallet permissions, and autostart entries). Never reads secret file contents.',
       parameters: z.object({}),
       permission: { level: 'observe', requiresApproval: false, description: 'Audit local system security posture (read-only)' },
       execute: async () => {
         const res = await auditSystemSecurity({ home: HOME });
-        return JSON.stringify({ score: res.score, status: res.status, summary: res.summary, findings: res.findings, checkedAt: res.checkedAt }, null, 2);
+        return JSON.stringify({
+          score: res.score, status: res.status, summary: res.summary,
+          firewall: res.firewall, selinux: res.selinux, dns: res.dns, sysctl: res.sysctl,
+          establishedCount: res.establishedCount, findings: res.findings, checkedAt: res.checkedAt,
+        }, null, 2);
+      },
+    },
+    {
+      name: 'security_network_audit',
+      description: 'Run a focused read-only network security audit on this device (exposed listening services, suspicious active outbound connections, firewalld/ufw active zone & ports, kernel SYN-cookie/rp_filter/ICMP-redirect hardening, and DNS/DoT resolver posture).',
+      parameters: z.object({}),
+      permission: { level: 'observe', requiresApproval: false, description: 'Audit local network security posture (read-only)' },
+      execute: async () => {
+        const res = await auditNetworkSecurity();
+        return JSON.stringify(res, null, 2);
       },
     },
     {
@@ -3040,6 +3093,25 @@ A drawing stays until the user clears it or the window changes; your next drawin
         const res = await scheduler.deleteTask(taskId);
         if (!res) return `Could not cancel task: not found`;
         return `Cancelled scheduled task ${taskId}.`;
+      },
+    },
+    {
+      name: 'proactive_suggestions',
+      description: 'Analyze recent usage patterns, routines, and memory state to surface proactive assistant suggestions and status (V2.6). Read-only.',
+      parameters: z.object({
+        ignoreQuietHours: z.boolean().optional().describe('Set true to compute suggestions even during quiet hours'),
+      }),
+      permission: { level: 'observe', requiresApproval: false, description: 'Read proactive assistant suggestions and status' },
+      execute: async ({ ignoreQuietHours = true } = {}) => {
+        const agent = getProactiveAgent();
+        await agent.initialize();
+        const analysis = await agent.analyzeContext({ ignoreQuietHours });
+        const status = agent.getStatus();
+        if (!analysis.suggestions.length) {
+          return `Proactive status: ${status.enabled ? 'ready' : 'disabled'} (scheduled tasks: ${status.scheduler.tasks}, quiet hours: ${status.quiet ? 'active' : 'inactive'}). No suggestions right now.`;
+        }
+        const lines = analysis.suggestions.map((s, i) => `${i + 1}. [${s.type}] ${s.title} (${Math.round(s.confidence * 100)}%): ${s.description}`);
+        return `Proactive suggestions (${analysis.suggestions.length}):\n${lines.join('\n')}`;
       },
     },
   ];

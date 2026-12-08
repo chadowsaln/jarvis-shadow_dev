@@ -79,7 +79,7 @@ const bothOf = (abs) => { const r = realOf(abs); return samePath(r, abs) ? [abs]
 
 // Buttons that delete, pay, send or sign out: Sidekick needs the user's yes before clicking one,
 // even if it was asked to "show" it. Kept in sync with RISKY in hands/main.swift.
-export const RISKY_CLICK = /(?:^|[^\p{L}])(delete|remove|erase|destroy|wipe|reset|deactivate|close (my |your )?account|cancel (my |your |the )?(subscription|plan|membership|account|order)|unsubscribe|pay|purchase|buy|place (the |your )?order|checkout|check out|confirm (payment|order|purchase|transfer)|send|transfer|withdraw|uninstall|empty trash|discard|sign out|log out|logout|format|revoke|publish|eliminar|borrar|pagar|comprar|enviar|cerrar sesi[oó]n|supprimer|effacer|payer|acheter|envoyer|se d[eé]connecter|d[eé]connexion|l[oö]schen|entfernen|bezahlen|kaufen|senden|abmelden|excluir|apagar|terminar sess[aã]o|elimina|cancella|paga|acquista|invia|esci|verwijderen|betalen|kopen|verzenden|uitloggen|afmelden|padam|hapus|bayar|beli|hantar|kirim|log keluar|nyahlanggan)(?![\p{L}])|删除|刪除|移除|清空|支付|付款|购买|購買|发送|發送|退出登录|登出|注销|削除|消去|支払|購入|送信|ログアウト|退会|삭제|결제|구매|전송|보내기|로그아웃/iu;
+export const RISKY_CLICK = /(?:^|[^\p{L}])(delete|remove|erase|destroy|wipe|reset|deactivate|close (my |your )?account|cancel (my |your |the )?(subscription|plan|membership|account|order)|unsubscribe|pay|purchase|buy|place (the |your )?order|checkout|check out|confirm (payment|order|purchase|transfer)|send|transfer|withdraw|uninstall|empty trash|discard|sign out|log out|logout|format|revoke|publish|eliminar|borrar|pagar|comprar|enviar|cerrar sesi[oó]n|supprimer|effacer|payer|acheter|envoyer|se d[eé]connecter|d[eé]connexion|l[oö]schen|entfernen|bezahlen|kaufen|senden|abmelden|excluir|apagar|terminar sess[aã]o|elimina|cancella|paga|acquista|invia|esci|verwijderen|betalen|kopen|verzenden|uitloggen|afmelden|padam|hapus|bayar|beli|hantar|kirim|log keluar|nyahlanggan)(?![\p{L}])|删除|刪除|移除|清空|支付|付款|购买|購買|发送|發送|退出登录|登出|注销|削除|消去|支払|購入|送信|ログアウト|退会|삭제|결제|구매|전송|보내기|로그아웃|حذف|امسح|إزالة|ازالة|دفع|شراء|اشتري|اشتر الآن|إرسال|ارسال|أرسل|ارسل|نشر|إلغاء الاشتراك|الغاء الاشتراك|إلغاء التثبيت|الغاء التثبيت|تسجيل الخروج|تسجيل خروج|إفراغ سلة المهملات|افراغ سلة المهملات|تفريغ سلة المهملات|إعادة تعيين|اعادة تعيين|إعادة ضبط|اعادة ضبط|تعطيل الحساب|إغلاق الحساب|اغلاق الحساب|تحويل الأموال|سحب الأموال|فرمتة/iu;
 export const isRiskyClick = (label) => RISKY_CLICK.test(String(label ?? ''));
 // Which kind of risky click a label is ("Delete post" → "delete"), so one yes can cover the same kind and no other.
 export function riskyKind(label) {
@@ -471,6 +471,9 @@ const LINUX_HANDS_OFF = new Map([
   ['1password', '1Password'], ['bitwarden', 'Bitwarden'], ['keepassxc', 'KeePassXC'], ['keepass', 'KeePass'],
   ['seahorse', 'Passwords and Keys'], ['kleopatra', 'Kleopatra'], ['authenticator', 'Authenticator'],
   ['gnome-authenticator', 'Authenticator'],
+  // KDE Plasma: the drop-down terminal, the wallet, password prompts (ssh, gpg) and the polkit admin dialog.
+  ['yakuake', 'Yakuake'], ['kwalletmanager', 'KDE Wallet'], ['kwalletmanager5', 'KDE Wallet'],
+  ['ksshaskpass', 'SSH password prompt'], ['pinentry', 'Passphrase prompt'], ['polkit', 'Authentication dialog'],
 ]);
 export function linuxHandsOff(name) {
   const n = String(name ?? '').trim().toLowerCase();
@@ -766,13 +769,15 @@ export function checkLiveScreenApp(app, title = '', { extraBlockedApps = [], str
   return { level: SAFE, reason: 'ok' };
 }
 
-const LIVE_SENSITIVE_KEYS = new Set(['data', 'pcm', 'inlinedata', 'apikey', 'api_key', 'token', 'authorization']);
-const SENSITIVE_KEY_RE = /(^|_)(api_?key|token|authorization)$/i;
+const LIVE_SENSITIVE_KEYS = new Set(['data', 'pcm', 'inlinedata', 'apikey', 'api_key', 'token', 'authorization', 'password', 'passwd', 'secret', 'secretkey', 'secret_key', 'credential', 'credentials']);
+const SENSITIVE_KEY_RE = /(?:^|_)(?:api_?key|token|authorization|password|passwd|secret|credential)s?|(?:ApiKey|SecretKey|Secret|Token|Password|Credential)s?$/;
+const INLINE_TOKEN_RE = /(?:sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})/g;
 
 function stripSensitiveFromString(s) {
   let out = s;
-  out = out.replace(/\?(key|token|authorization|api_?key)=[^&\s#]*&/gi, '?');
-  out = out.replace(/[?&](key|token|authorization|api_?key)=[^&\s#]*/gi, '');
+  out = out.replace(/\?(key|token|authorization|api_?key|secret|password)=[^&\s#]*&/gi, '?');
+  out = out.replace(/[?&](key|token|authorization|api_?key|secret|password)=[^&\s#]*/gi, '');
+  out = out.replace(INLINE_TOKEN_RE, '[redacted]');
   return out;
 }
 
@@ -783,7 +788,10 @@ function redactValue(v) {
     for (const re of LIVE_SCREEN_PRIVATE_TITLES) {
       if (re.test(v)) return '[redacted private title]';
     }
-    if (/[?&](key|token|authorization|api_?key)=/i.test(v)) return stripSensitiveFromString(v);
+    if (/[?&](key|token|authorization|api_?key|secret|password)=/i.test(v) || INLINE_TOKEN_RE.test(v)) {
+      INLINE_TOKEN_RE.lastIndex = 0;
+      return stripSensitiveFromString(v);
+    }
     return v;
   }
   if (Array.isArray(v)) return v.map(redactValue);

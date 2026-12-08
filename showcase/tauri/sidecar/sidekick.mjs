@@ -38,13 +38,17 @@ import { copyText, createTools, expand, fitImage, imageBlock, winOpen } from './
 import { describeMarks } from './marks.mjs';
 import { faviconFor } from './draw.mjs';
 import { talkKeyState } from './talkkey.mjs';
+import { createVoiceControl, computeGridCell, VOICE_MODE } from './voice-control.mjs';
 import { createAgentCore, createAgentCoreRuntime, createApprovalChannel, isAgentCoreEnabled } from './agentcore/index.mjs';
+import { getProactiveAgent, isProactiveEnabled } from './proactive/index.mjs';
 import { QUESTIONS, openNote, answerTurn, wantsSkip, endsChat, splitTurn, plain, stripNote, tourBeats, goalFrom, showcaseBeats } from './intro.mjs';
 import { SpeechText, CueFilter, VOICE_CUES, endsWithQuestion } from './speech.mjs';
 import { createSpeaker } from './speaker.mjs';
 import { createLinuxPlayer } from './player-linux.mjs';
 import { createLiveCallController } from './live/index.mjs';
-import { createSecurityGuardian } from './security/index.mjs';
+import { createSecurityGuardian, auditNetworkSecurity, hardenLocalDataDir } from './security/index.mjs';
+import { createGuardianClient, readGuardian, securityPaths } from './security/daemon-client.mjs';
+import { analyseIncident } from './security/analyst.mjs';
 import { arabicSupport } from './lang.mjs';
 import { DEFAULT_VOICE, FISH_CHOICES } from './fish.mjs';
 import { GEMINI_CHOICES, GEMINI_DEFAULT_VOICE, GEMINI_LIVE_MODEL, GEMINI_LOOK_VOICES, GEMINI_VOICES } from './gemini.mjs';
@@ -169,14 +173,70 @@ const DEFAULTS = {
   // Exa (optional). The key is saved in the secure store when entered in the panel; EXA_API_KEY still works.
   exaEnabled: true,
   exaKeySaved: false,
-  // Custom tint color for the avatar (hex string like #7ff3ff). Empty means use the default LED palette.
+  // Custom tint color for the avatar (hex string like #7ff3ff). Empty means use the default / system LED palette.
   customColor: '',
+  // Automatically harmonize JARVIS colors with the desktop system accent color (e.g. KDE Plasma kdeglobals).
+  syncSystemColor: null,
+  // Low-pressure hardware Eco Mode (null = auto-detect on <=4 CPU threads or <=9 GiB RAM).
+  ecoMode: null,
   // Live Screen Call capture mode: 'all' (all monitors together, also works on 1-screen PCs) or 'single' (one screen).
   liveScreenMode: 'all',
   // The hybrid entity's theme (colors, glow, particles, quality, animation), plain JSON: roamies/theme.js owns the
   // shape and validates it on every page, so a bad value can never blank the entity. null: the defaults.
   theme: null,
 };
+const LOW_SPEC_HOST = os.totalmem() <= 9 * 1024 ** 3 || (os.cpus()?.length ?? 4) <= 4;
+const ecoModeOn = () => (typeof config.ecoMode === 'boolean' ? config.ecoMode : LOW_SPEC_HOST);
+
+// Read the desktop's system accent color (KDE Plasma ~/.config/kdeglobals) so JARVIS harmonizes automatically.
+function parseRgbTriplet(raw) {
+  const m = String(raw ?? '').trim().match(/^(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})$/);
+  if (!m) return null;
+  const nums = [Number(m[1]), Number(m[2]), Number(m[3])];
+  if (nums.some((n) => n < 0 || n > 255)) return null;
+  return '#' + nums.map((n) => n.toString(16).padStart(2, '0')).join('');
+}
+function detectSystemAccentColor(home = os.homedir()) {
+  if (process.platform !== 'linux') return null;
+  try {
+    const kdePath = path.join(home, '.config', 'kdeglobals');
+    if (!existsSync(kdePath)) return null;
+    const text = readFileSync(kdePath, 'utf8');
+    let section = '';
+    let generalAccent = null, selectionBg = null, focusDecor = null;
+    for (const line of text.split(/\r?\n/)) {
+      const s = line.trim();
+      if (!s || s.startsWith('#') || s.startsWith(';')) continue;
+      if (s.startsWith('[') && s.endsWith(']')) { section = s.slice(1, -1); continue; }
+      const eq = s.indexOf('=');
+      if (eq < 0) continue;
+      const key = s.slice(0, eq).trim();
+      const val = s.slice(eq + 1).trim();
+      if (section === 'General' && key === 'AccentColor') generalAccent = parseRgbTriplet(val);
+      else if (section === 'Colors:Selection' && key === 'BackgroundNormal') selectionBg = parseRgbTriplet(val);
+      else if (section === 'Colors:Window' && key === 'DecorationFocus') focusDecor = parseRgbTriplet(val);
+    }
+    return generalAccent || selectionBg || focusDecor || null;
+  } catch {
+    return null;
+  }
+}
+let systemAccentColor = detectSystemAccentColor();
+const syncSystemColorOn = () => (typeof config.syncSystemColor === 'boolean' ? config.syncSystemColor : (!config.customColor && !!systemAccentColor));
+function effectiveTheme() {
+  const base = config.theme && typeof config.theme === 'object' ? { ...config.theme } : {};
+  if (syncSystemColorOn() && systemAccentColor) {
+    base.customColor = systemAccentColor;
+    base.glow = systemAccentColor;
+    base.core = systemAccentColor;
+    base.reactor = systemAccentColor;
+    base.neural = systemAccentColor;
+  }
+  if (ecoModeOn()) {
+    base.quality = 'low';
+  }
+  return Object.keys(base).length ? base : null;
+}
 const LINUX = process.platform === 'linux';
 // Linux: "x11" or "wayland" (the app says which). Wayland keeps apps from seeing the pointer over other apps and
 // from holding global shortcuts, so a few things change there (platform.mjs).
@@ -184,6 +244,7 @@ const SESSION = LINUX ? linuxSession() : '';
 const WAYLAND = SESSION === 'wayland';
 const POINTER_OK = seesPointer(process.platform, SESSION);
 const HOTKEYS_OK = hasHotkeys(process.platform, SESSION);
+const PORTAL_SHORTCUTS_OK = LINUX && WAYLAND && process.env.ROAMIES_PORTAL_SHORTCUTS === '1';
 // Cursor size follows the pointer, which a Wayland session can't see over other apps.
 const SIZES = [['default', 'Default'], ['small', 'Small'], ...(POINTER_OK ? [['cursor', 'Cursor']] : [])];
 const sizeNow = () => (SIZES.some(([s]) => s === config.size) ? config.size : 'default');
@@ -475,10 +536,10 @@ const cloudHearing = () => hearing() === 'gemini' && !!stt.key;
 // Point hearing at a provider. A service with no key stays on the on-device one, so talking never stops working —
 // and it says why, so picking Gemini is never a press that quietly undoes itself.
 async function useHearing(id) {
-  if (id !== 'gemini' || !CLOUD_AUDIO) { config.stt = 'local'; saveConfig(); voiceConfig(); menu(); panel(); return; }
+  if (id !== 'gemini' || !CLOUD_AUDIO) { config.stt = 'local'; saveConfig(); voiceConfig(); sendKeys(); menu(); panel(); return; }
   [stt.key, stt.kind] = await sttKey().catch(() => [null, false]);
   config.stt = stt.key ? 'gemini' : 'local';
-  saveConfig(); voiceConfig(); menu(); panel();
+  saveConfig(); voiceConfig(); sendKeys(); menu(); panel();
   if (!stt.key) panelNote('Gemini hearing needs a Gemini key: add one under Hearing, or for the Gemini voice, on the Voice page. This computer keeps listening until then.');
 }
 // A key for hearing on its own (else the Gemini voice's key, or the AI's Gemini key, is used).
@@ -494,7 +555,7 @@ async function sttKeyLogin({ given = null, note = null } = {}) {
     return say(p.text, 'concerned', p);
   }
   stt.key = key; stt.kind = 'own';
-  config.stt = 'gemini'; saveConfig(); voiceConfig(); menu(); panel(); if (onboarding) obState();
+  config.stt = 'gemini'; saveConfig(); voiceConfig(); sendKeys(); menu(); panel(); if (onboarding) obState();
   say('I hear you through Gemini now, in Arabic or English. The take\'s audio goes to Google to be written down.', 'happy');
 }
 async function removeSttKey() {
@@ -502,7 +563,7 @@ async function removeSttKey() {
   config.sttKeySaved = false;
   [stt.key, stt.kind] = await sttKey().catch(() => [null, false]);
   if (!stt.key) config.stt = 'local';
-  saveConfig(); voiceConfig(); menu(); panel();
+  saveConfig(); voiceConfig(); sendKeys(); menu(); panel();
   say(stt.kind === 'voice' ? "Hearing key removed. I'll use my Gemini voice key."
     : stt.key ? "Hearing key removed. I'll use the Gemini key from the Model page."
       : 'Hearing key removed. I hear you with this computer again.', 'happy');
@@ -610,7 +671,7 @@ const keys = () => {
 };
 // The talk key, decided and worded in one place (talkkey.mjs): the panel shows these words, the shell gets a key
 // only while it can listen.
-const talkState = () => talkKeyState({ key: keys().talkKey, voiceOn: !!config.voice, ready: voiceReady(), error: talkKeyError, hotkeys: HOTKEYS_OK, hold: talkSymbols() });
+const talkState = () => talkKeyState({ key: keys().talkKey, voiceOn: !!config.voice, ready: canHear(), error: talkKeyError, hotkeys: HOTKEYS_OK, portalShortcuts: PORTAL_SHORTCUTS_OK, hold: talkSymbols() });
 const talkKeyOn = () => talkState().usable;
 const sortMods = (m) => [...m].sort((a, b) => MOD_ORDER.indexOf(a) - MOD_ORDER.indexOf(b));
 const talkSymbols = () => (process.platform === 'darwin' ? sortMods(keys().talk).map((m) => MOD_SYMBOL[m]).join('') : talkWords());
@@ -620,9 +681,9 @@ const writeSymbols = () => (process.platform === 'darwin' ? sortMods(keys().writ
 const validTalk = (t) => Array.isArray(t) && t.length === 2 && new Set(t).size === 2 && t.every((m) => MOD_ORDER.includes(m));
 // Accelerators look like "Control+Alt+KeyS": at least one of Control/Alt/Command, then one key code.
 const validSummon = (a) => typeof a === 'string' && /^((Control|Alt|Shift|Command)\+)+[A-Za-z0-9]+$/.test(a) && /(Control|Alt|Command)\+/.test(a);
-// The shell watches for the type-to-ask tap itself; on Wayland it can't see the keys, so it gets no pair. It only
-// takes the talk key while that key can listen, so one saved for later isn't taken from every app for nothing.
-const sendKeys = () => send({ type: 'keybinds', ...keys(), talkKey: HOTKEYS_OK ? (talkKeyOn() ? keys().talkKey : '') : undefined, write: HOTKEYS_OK ? keys().write : undefined });
+// The shell watches for the type-to-ask tap itself; on Wayland it can't see the modifier chord, so it gets no pair.
+// The single talk function key (F1–F24) works on X11/macOS/Windows AND on Wayland via org.freedesktop.portal.GlobalShortcuts.
+const sendKeys = () => send({ type: 'keybinds', ...keys(), talkKey: (HOTKEYS_OK || PORTAL_SHORTCUTS_OK) ? (talkKeyOn() ? keys().talkKey : '') : undefined, write: HOTKEYS_OK ? keys().write : undefined });
 // How to talk, in a sentence: hold the keys, or on Wayland (where no app can watch the keyboard) press the shortcut
 // they bound to `roamies --talk`, which holds to talk and releases to send.
 const talkHow = () => talkKeyOn() ? `Hold ${keys().talkKey}` : HOTKEYS_OK ? `Hold ${talkWords().replace('+', ' and ')}` : 'Press your talk shortcut';
@@ -903,11 +964,18 @@ let requestNo = 0; // the request being answered (nextTurn), for holdAfterLaunch
 // Respan tracing for the request in flight (null when telemetry is off or not ready).
 let currentTrace = null;
 const traceToolStart = new Map();
+const proactiveAgent = isProactiveEnabled() ? getProactiveAgent({ enabled: true }) : null;
+if (proactiveAgent) {
+  proactiveAgent.initialize().catch((err) => console.error('[proactive] init:', err?.message || err));
+}
 function logAgentCore(e) {
   logLine(`agentcore_${e.type}`, e);
   // The executor is the authority on whether a step ran: its word is what observability should show.
   if (['step_completed', 'step_failed', 'step_denied', 'step_cancelled'].includes(e.type)) {
     recordAgentStep(currentTrace, { title: e.tool || 'step', status: e.type.slice(5) });
+  }
+  if (proactiveAgent && (e.type === 'step_completed' || e.type === 'step_failed') && e.tool) {
+    proactiveAgent.recordToolUsage(e.tool, e.args || {}, e.type === 'step_completed').catch(() => {});
   }
 }
 holdAfterLaunch(tools, () => requestNo);
@@ -991,18 +1059,114 @@ liveController = createLiveCallController({
 });
 
 // ---------- personal security guardian ----------
+hardenLocalDataDir(HOME).catch(() => {});
 const securityAlerts = [];
 const securityGuardian = createSecurityGuardian({
-  pollMs: 60_000,
+  pollMs: 180_000,
   onAlert: (alert) => {
     securityAlerts.unshift(alert);
     if (securityAlerts.length > 20) securityAlerts.length = 20;
     logLine('security_alert', alert);
     panelNote(`Security alert: ${alert.type} (${Array.isArray(alert.detail) ? alert.detail.length : 1} item)`, true);
+    menu();
     panel();
   },
 });
 if (config.securityGuardian !== false) securityGuardian.start();
+
+// ---------- Security Center (jarvis-securityd) ----------
+// The daemon is a separate systemd user service on purpose: it keeps observing when this app closes, and this app
+// keeps working (chat, voice, tray) when it is stopped. This side only reads, shows, and asks; containment happens
+// inside the daemon, after a click, against an unexpired single-use approval.
+const secPaths = securityPaths();
+const guardianClient = createGuardianClient({ socketPath: secPaths.socket });
+let secCache = { at: 0, data: null };
+let secDetail = null;
+async function refreshSecurityCenter({ force = false } = {}) {
+  if (!force && secCache.data && Date.now() - secCache.at < 3000) return secCache.data;
+  secCache = { at: Date.now(), data: await readGuardian(guardianClient) };
+  if (!secCache.data.ok) secDetail = null;
+  return secCache.data;
+}
+function securityCenterView() {
+  const d = secCache.data;
+  if (!d || !d.ok) {
+    return {
+      ok: false,
+      code: d?.code || 'offline',
+      message: d?.message || 'The Security Guardian daemon is not running.',
+      canInstall: LINUX && !!secPaths.daemonBinary,
+      socket: secPaths.socket,
+    };
+  }
+  const st = d.status || {};
+  return {
+    ok: true,
+    socket: secPaths.socket,
+    daemon: {
+      version: st.version, state: st.state, uptimeMs: st.uptimeMs || 0, rssKb: st.rssKb || 0, dbBytes: st.dbBytes || 0,
+      policy: st.policy?.mode || 'observe', dropped: st.queue?.dropped || 0, lastScanAt: st.lastScanAt || 0,
+      counts: st.counts || {}, db: st.db,
+    },
+    sensors: (st.sensors || []).map((x) => ({
+      id: x.id, label: x.label, state: x.state, lastEventAt: x.last_event_ts || x.lastEventAt || 0, dropped: x.dropped || 0, detail: x.detail,
+    })),
+    actionsCatalog: st.actions || [],
+    plannedActions: st.plannedActions || [],
+    incidents: (d.incidents || []).map((i) => ({
+      id: i.id, ruleId: i.rule_id ?? i.ruleId, title: i.title, summary: i.summary, severity: i.severity,
+      confidence: i.confidence, status: i.status, count: i.count, firstTs: i.first_ts ?? i.firstTs, lastTs: i.last_ts ?? i.lastTs,
+      analysis: i.analysis ? {
+        summary: i.analysis.summary, severity: i.analysis.severity, confidence: i.analysis.confidence,
+        uncertainties: i.analysis.uncertainties || [], recommendedActions: i.analysis.recommended_actions || [],
+        model: i.analysis.model || '', ts: i.analysis.ts || 0,
+      } : null,
+    })),
+    approvals: (d.approvals || []).map((a) => ({
+      id: a.id, actionId: a.action_id ?? a.actionId, impact: a.impact, expiresAt: a.expires_ts ?? a.expiresAt,
+      createdAt: a.created_ts ?? a.createdAt, target: a.target, confirmRequired: !!(a.confirm_required ?? a.confirmRequired),
+      reason: a.reason || '',
+    })),
+    events: (d.events || []).slice(0, 40).map((e) => ({
+      id: e.event_id ?? e.eventId, ts: e.timestamp, source: e.source, type: e.event_type ?? e.eventType, severity: e.severity,
+      process: e.process ? { pid: e.process.pid, exe: e.process.exe, comm: e.process.comm, startTime: e.process.start_time ?? e.process.startTime } : null,
+      network: e.network || null, evidence: e.evidence ?? null,
+    })),
+    audit: (d.audit || []).slice(0, 30).map((a) => ({ id: a.id, ts: a.ts, actor: a.actor, action: a.action, target: a.target, result: a.result, detail: a.detail })),
+    records: (d.actions || []).slice(0, 12).map((r) => ({
+      id: r.id, ts: r.ts, actionId: r.action_id ?? r.actionId, result: r.result, detail: r.detail, target: r.target,
+      canRollback: !!r.rollback && !r.rolled_back_ts, rolledBack: !!r.rolled_back_ts,
+    })),
+    network: d.network ? {
+      takenAt: (d.network.taken_at ?? d.network.takenAt) || 0, processes: d.network.processes || 0,
+      listeners: (d.network.listeners || []).slice(0, 30).map((l) => ({ ...l, exposed: /^(0\.0\.0\.0:|\[::\]:|\*:)/.test(l.local || '') })),
+      connections: (d.network.connections || []).slice(0, 20),
+    } : null,
+    detail: secDetail,
+  };
+}
+/** The typed target an incident's evidence supports for an action. The daemon re-verifies all of it. */
+function targetForAction(actionId, detail) {
+  const events = detail?.evidence || [];
+  const path = events.map((e) => e.evidence && e.evidence.path).find((p) => typeof p === 'string');
+  if (actionId === 'suspend_process' || actionId === 'resume_process' || actionId === 'terminate_process') {
+    const ev = events.find((e) => e.process && e.process.pid);
+    if (!ev) return null;
+    return { kind: 'process', pid: ev.process.pid, start_time: ev.process.start_time, exe: ev.process.exe };
+  }
+  if (actionId === 'quarantine_file' || actionId === 'restore_file' || actionId === 'scan_file') {
+    return path ? { kind: 'file', path } : null;
+  }
+  if (actionId === 'block_connection') {
+    const net = events.map((e) => e.network).find(Boolean);
+    if (!net || !net.remote) return null;
+    const host = String(net.remote).replace(/:\d+$/, '');
+    const port = Number(String(net.remote).split(':').pop()) || net.port;
+    if (!port) return null;
+    return { kind: 'connection', remote: host, port, ttl_secs: 600 };
+  }
+  return null;
+}
 
 // The step trail: plan_steps names the parts; a part marked "now" ticks off when the other tool calls of that
 // turn succeed, or shows the first error (in plain words) when one fails. No extra round trips for progress.
@@ -2264,7 +2428,9 @@ async function saveDiagnostics() {
 // The right-click menu: the basics. Everything else (memory, model, settings, updates) is in the panel.
 function menu() {
   const current = getModel(config.model);
-  const status = busy ? `${lookName()} is working…` : loggingIn ? `Signing in to ${PROVIDER_LABELS[loggingIn]}…` : current || config.model ? `${current?.name ?? config.model} · ${PROVIDER_LABELS[config.provider] ?? config.provider}` : 'Not signed in';
+  const sec = securityGuardian.getStatus();
+  const secTag = sec?.checkedAt && sec.summary !== 'Not audited yet' ? ` · Sec ${sec.score}/100` : '';
+  const status = busy ? `${lookName()} is working…` : loggingIn ? `Signing in to ${PROVIDER_LABELS[loggingIn]}…` : current || config.model ? `${current?.name ?? config.model} · ${PROVIDER_LABELS[config.provider] ?? config.provider}${secTag}` : `Not signed in${secTag}`;
   const items = [
     { id: 'status', label: status, enabled: false },
     { sep: true },
@@ -2273,6 +2439,11 @@ function menu() {
     { id: 'ask', label: `Ask ${lookName()}…`, enabled: !busy },
     { id: 'live_call', label: liveController?.isActive() ? 'End Live Screen Call 🔴' : 'Start Live Screen Call' },
     ...(SNAP_OK ? [{ id: 'snap', label: 'Ask About an Area…', accel: keys().snap }] : []),
+    { sep: true },
+    { id: 'security_audit', label: sec?.summary && sec.summary !== 'Not audited yet' ? `Security Audit (${sec.score}/100)` : 'Run Security Audit…' },
+    { id: 'security_center', label: secCache.data?.ok ? `Security Center${secCache.data.status?.counts?.incidents_open ? ` (${secCache.data.status.counts.incidents_open})` : ''}` : 'Security Center…' },
+    { id: 'eco_mode', label: 'Eco Mode (Low CPU/RAM)', checked: ecoModeOn() },
+    { sep: true },
     { id: 'stop', label: 'Stop', enabled: busy },
     { id: 'diagnostics', label: 'Save Diagnostics…', enabled: !diagnosing },
     ...(update.available ? [{ sep: true }, { id: 'install_update', label: update.installing ? `Installing ${update.available}…` : `Install Update ${update.available} and Restart`, enabled: !update.installing }] : []),
@@ -2334,8 +2505,12 @@ function panelState() {
     commitments: openCommitments().map((c) => ({ id: c.id, text: c.text, due: c.due ?? null, when: c.due ? `${fmtWhen(c.due)}${c.repeat ? ` · repeats ${repeatLabel(c.repeat)}` : ''}` : '', overdue: !!(c.due && c.due < Date.now()), repeat: c.repeat ?? null })),
     memories: memList({ limit: 200 }).map((m) => ({ id: m.id, category: m.category, title: m.title || '', content: m.content, updatedAt: m.updatedAt, createdAt: m.createdAt })),
     look: config.look ?? 'hybrid', looks: LOOKS.map(([id, label]) => [id, label]), name: lookName(),
-    customColor: config.customColor ?? '',
-    theme: config.theme ?? null,
+    customColor: (syncSystemColorOn() && systemAccentColor) ? systemAccentColor : (config.customColor ?? ''),
+    syncSystemColor: syncSystemColorOn(),
+    systemAccentColor,
+    ecoMode: ecoModeOn(),
+    lowSpecHost: LOW_SPEC_HOST,
+    theme: effectiveTheme(),
     size: sizeNow(), sizes: SIZES,
     replies: VOICE_ON() ? 'voice' : 'text', tts: tts().id, fishKey: hasVoiceKey('fish'), geminiKey: hasVoiceKey('gemini'),
     fishModel: config.fishModel, fishModels: FISH_CHOICES, fishFree: tts().id === 'fish' && speech.on && speech.model.endsWith('-free'),
@@ -2384,9 +2559,15 @@ function panelState() {
       guardianOn: config.securityGuardian !== false,
       lastAudit: (() => {
         const s = securityGuardian.getStatus();
-        return s ? { score: s.score, status: s.status, summary: s.summary || `${(s.findings || []).length} findings`, findings: (s.findings || []).slice(0, 8), checkedAt: s.checkedAt } : null;
+        return s ? {
+          score: s.score, status: s.status, summary: s.summary || `${(s.findings || []).length} findings`,
+          firewall: s.firewall || null, selinux: s.selinux || null, dns: s.dns || null,
+          establishedCount: s.establishedCount ?? 0,
+          findings: (s.findings || []).slice(0, 8), checkedAt: s.checkedAt,
+        } : null;
       })(),
       alerts: securityAlerts.slice(0, 5),
+      center: securityCenterView(),
     },
     login: login.supported ? { on: login.on } : null,
     update: { available: update.available, installing: update.installing, checking: update.checking, result: update.result, done: update.done },
@@ -2458,8 +2639,14 @@ const startVoiceDownload = () => {
 };
 const PRIVACY = { microphone: 'Privacy_Microphone', speech: 'Privacy_SpeechRecognition' };
 function onVoice(m) {
+  if (m.type === 'voice_model_state') {
+    logLine('voice_model_state', { loaded: !!m.loaded, reason: String(m.reason ?? '') });
+    return;
+  }
   if (m.type === 'voice_state') { voiceBusy = m.state === 'listening' || m.state === 'processing'; stir(); }
   if (m.type === 'voice_state' && m.state === 'listening') {
+    // Explicit talk trigger wakes SLEEP mode back to COMMAND.
+    if (voiceControl.getMode() === VOICE_MODE.SLEEP) voiceControl.wake('talk_trigger');
     // A new take: whatever the last one was still having transcribed is no longer what's being said.
     if (hearingNow) { hearingNow.controller.abort(); hearingNow = null; }
     interruptQuietly('listening'); speech.stop(); warmUp();
@@ -2636,21 +2823,48 @@ async function onMenu(id, via) {
       if (JSON.stringify(theme).length > 4000) return panelNote('That theme is too large.', true);
     }
     config.theme = theme;
-    if (theme?.customColor) config.customColor = theme.customColor;
+    if (theme?.customColor) { config.customColor = theme.customColor; config.syncSystemColor = false; }
     saveConfig();
-    ui({ kind: 'theme', theme }); panel();
+    ui({ kind: 'theme', theme: effectiveTheme() }); panel();
+  }
+  else if (id === 'sync_system_color') {
+    const next = !syncSystemColorOn();
+    config.syncSystemColor = next;
+    if (next) {
+      systemAccentColor = detectSystemAccentColor();
+      if (systemAccentColor) config.customColor = systemAccentColor;
+    }
+    saveConfig();
+    const eff = effectiveTheme();
+    ui({ kind: 'theme', theme: eff });
+    if (onboarding) obState();
+    panel();
+    panelNote(next
+      ? (systemAccentColor ? `Synced automatically with desktop accent (${systemAccentColor.toUpperCase()}).` : 'Auto system color sync enabled (using default accent).')
+      : 'Manual color control enabled.');
+  }
+  else if (id === 'eco_mode') {
+    config.ecoMode = !ecoModeOn();
+    saveConfig();
+    ui({ kind: 'eco', on: ecoModeOn() });
+    ui({ kind: 'theme', theme: effectiveTheme() });
+    if (onboarding) obState();
+    menu(); panel();
+    panelNote(ecoModeOn() ? 'Eco Mode ON — reduced FPS, lighter effects, lower CPU/RAM usage.' : 'Eco Mode OFF — full visual quality enabled.');
   }
   else if (id.startsWith('customcolor:')) {
     const color = id.slice(12);
     if (color && !/^#[0-9a-fA-F]{6}$/.test(color)) return panelNote('Invalid color format.', true);
     config.customColor = color;
+    config.syncSystemColor = false;
     if (color) {
       config.theme = { ...(config.theme || {}), customColor: color, glow: color };
     } else if (config.theme) {
       delete config.theme.customColor;
     }
     saveConfig();
-    ui({ kind: 'theme', theme: config.theme });
+    ui({ kind: 'theme', theme: effectiveTheme() });
+    if (onboarding) obState();
     menu(); panel(); say(color ? 'Custom color saved.' : 'Custom color reset to default.', 'happy');
   }
   else if (id === 'replies:text') setReplies('text');
@@ -2674,11 +2888,12 @@ async function onMenu(id, via) {
     const previous = keys().talkKey;
     talkKeyError = '';
     config.keys = { ...keys(), talkKey: key }; saveConfig(); sendKeys(); menu(); panel();
-    if (!key) panelNote(WAYLAND && previous ? `Remove the ${previous} binding from Keyboard settings too.` : 'The talk key was cleared; the modifier shortcut still works.');
-    else if (WAYLAND) panelNote(`In your desktop's Keyboard Shortcuts settings (Hyprland: add a bindkey line to ~/.config/hypr/hyprland.conf), bind ${key} to the Talk to me command, ${LAUNCH} --talk.`);
+    if (!key) panelNote(WAYLAND && !PORTAL_SHORTCUTS_OK && previous ? `Remove the ${previous} binding from Keyboard settings too.` : 'The talk key was cleared.');
+    else if (WAYLAND && !PORTAL_SHORTCUTS_OK) panelNote(`In your desktop's Keyboard Shortcuts settings (Hyprland: add a bindkey line to ~/.config/hypr/hyprland.conf), bind ${key} to the Talk to me command, ${LAUNCH} --talk.`);
     else if (!config.voice) panelNote(`Saved ${key}. It listens once Voice control is on.`);
-    else if (!canHear()) panelNote(`Saved ${key}. It listens once the voice model is downloaded.`);
-    else panelNote(`Press ${key} to listen; press it again or pause to send.`);
+    else if (!canHear()) panelNote(`Saved ${key}. It listens once voice hearing is ready.`);
+    else if (PORTAL_SHORTCUTS_OK) panelNote(`Saved ${key} via Wayland Global Shortcuts. Hold or tap ${key} anywhere to talk (accept the desktop shortcut prompt once if shown).`);
+    else panelNote(`Press or hold ${key} to talk.`);
   }
   else if (id === 'voicetest') testVoice().catch((e) => console.error('voice test', e.message));
   else if (id === 'voicestudio_check') { await speech.checkLocal(); menu(); if (onboarding) obState(); }
@@ -2726,11 +2941,126 @@ async function onMenu(id, via) {
   else if (id === 'security_audit') {
     securityGuardian.runAudit().then((res) => {
       logLine('security_audit', { score: res.score, status: res.status, count: res.findings.length });
+      menu();
       panel();
-      panelNote(`Security audit complete: ${res.score}/100 (${res.status.toUpperCase()}) — ${res.findings.length} finding${res.findings.length === 1 ? '' : 's'}.`, res.status === 'risk');
+      panelNote(`Security audit complete: ${res.score}/100 (${res.status.toUpperCase()}) — ${res.summary}.`, res.status === 'risk');
     }).catch((e) => {
       panelNote(`Security audit failed: ${e?.message || e}`, true);
     });
+  }
+  else if (id === 'network_audit') {
+    auditNetworkSecurity().then((res) => {
+      logLine('network_audit', { score: res.score, status: res.status, count: res.findings.length });
+      panel();
+      panelNote(`Network security: ${res.score}/100 (${res.status.toUpperCase()}) — ${res.summary}.`, res.status === 'risk');
+    }).catch((e) => {
+      panelNote(`Network audit failed: ${e?.message || e}`, true);
+    });
+  }
+  else if (id === 'security_center') {
+    openPanel('security');
+    refreshSecurityCenter({ force: true }).then(() => panel()).catch(() => {});
+  }
+  else if (id === 'security_refresh') {
+    refreshSecurityCenter({ force: true }).then(() => {
+      panel();
+      const d = secCache.data;
+      panelNote(d?.ok ? 'Security Center refreshed.' : `Security Guardian offline: ${d?.message || 'not running'}`, !d?.ok);
+    });
+  }
+  else if (id === 'security_scan') {
+    guardianClient.scanNow()
+      .then(() => refreshSecurityCenter({ force: true }))
+      .then(() => { panel(); panelNote('Scan requested; findings land in the Threat Inbox.'); })
+      .catch((e) => panelNote(`Scan failed: ${e?.message || e}`, true));
+  }
+  else if (id === 'security_service_install') {
+    const bin = secPaths.daemonBinary;
+    if (!bin) return panelNote('The guardian daemon is not installed next to the app.', true);
+    execFile(bin, ['install-unit'], { timeout: 30_000 }, (err, stdout, stderr) => {
+      refreshSecurityCenter({ force: true }).then(() => { menu(); panel(); }).catch(() => {});
+      if (err) panelNote(`Could not enable background monitoring: ${String(stderr || err.message).trim().slice(0, 300)}`, true);
+      else panelNote('Background monitoring enabled (systemd --user). It keeps observing when JARVIS is closed.');
+    });
+  }
+  else if (id.startsWith('security_policy:')) {
+    const mode = id.slice('security_policy:'.length);
+    guardianClient.setPolicy(mode)
+      .then(() => refreshSecurityCenter({ force: true }))
+      .then(() => { menu(); panel(); panelNote(mode === 'active' ? 'Containment enabled: every action still needs your click, and approvals expire in 120 seconds.' : 'Observe-only mode: detection and logging continue; containment is disabled.'); })
+      .catch((e) => panelNote(`Policy change failed: ${e?.message || e}`, true));
+  }
+  else if (id.startsWith('security_approve:')) {
+    const approvalId = id.slice('security_approve:'.length);
+    guardianClient.approve(approvalId)
+      .then((res) => refreshSecurityCenter({ force: true }).then(() => res))
+      .then((res) => {
+        menu(); panel();
+        const r = res?.record || {};
+        panelNote(r.result === 'executed' ? `Executed: ${r.detail || r.actionId || 'action'} (${res.mode || 'direct'})` : `Not executed: ${r.detail || 'failed'}`, r.result !== 'executed');
+      })
+      .catch((e) => { refreshSecurityCenter({ force: true }).then(() => panel()).catch(() => {}); panelNote(`Approval failed: ${e?.message || e}`, true); });
+  }
+  else if (id.startsWith('security_deny:')) {
+    guardianClient.deny(id.slice('security_deny:'.length))
+      .then(() => refreshSecurityCenter({ force: true }))
+      .then(() => { panel(); panelNote('Denied. Nothing was run, and the approval can never be used.'); })
+      .catch((e) => panelNote(`Deny failed: ${e?.message || e}`, true));
+  }
+  else if (id.startsWith('security_rollback:')) {
+    guardianClient.rollback(id.slice('security_rollback:'.length))
+      .then((res) => refreshSecurityCenter({ force: true }).then(() => res))
+      .then((res) => { panel(); panelNote(`Rolled back: ${res?.detail || 'done'}`); })
+      .catch((e) => panelNote(`Rollback failed: ${e?.message || e}`, true));
+  }
+  else if (id.startsWith('security_detail:')) {
+    const incidentId = id.slice('security_detail:'.length);
+    if (incidentId === '') { secDetail = null; panel(); }
+    else {
+      guardianClient.incident(incidentId).then((detail) => {
+        secDetail = { incidentId, incident: detail.incident, evidence: detail.evidence || [] };
+        panel();
+      }).catch((e) => panelNote(`Could not open the incident: ${e?.message || e}`, true));
+    }
+  }
+  else if (id.startsWith('security_incident_status:')) {
+    const [, , incidentId, status] = id.split(':');
+    guardianClient.setIncidentStatus(incidentId, status)
+      .then(() => refreshSecurityCenter({ force: true }))
+      .then(() => { panel(); panelNote(`Incident ${status}.`); })
+      .catch((e) => panelNote(`Could not update the incident: ${e?.message || e}`, true));
+  }
+  else if (id.startsWith('security_action:')) {
+    const [, , incidentId, actionId] = id.split(':');
+    (async () => {
+      const detail = await guardianClient.incident(incidentId);
+      const target = targetForAction(actionId, detail);
+      if (!target) return panelNote('This incident has no target that action can safely use.', true);
+      const res = await guardianClient.requestAction(actionId, target, `incident ${incidentId}`);
+      await refreshSecurityCenter({ force: true });
+      panel();
+      panelNote(`Approval card ready: ${res?.approval?.impact || actionId}. It expires in two minutes.`);
+    })().catch((e) => panelNote(`Could not request the action: ${e?.message || e}`, true));
+  }
+  else if (id.startsWith('security_analyze:')) {
+    const incidentId = id.slice('security_analyze:'.length);
+    (async () => {
+      panelNote('Analyst is reading the evidence…');
+      const detail = await guardianClient.incident(incidentId);
+      const result = await analyseIncident({
+        incident: detail.incident,
+        evidence: detail.evidence || [],
+        run: async (o) => oneShot({ ...(await sideRoute()), system: o.system, text: o.text }),
+      });
+      if (!result.ok) {
+        logLine('security_analysis_rejected', { incident: incidentId, problems: (result.problems || []).slice(0, 4) });
+        return panelNote(`Analysis rejected: ${(result.problems || ['invalid reply'])[0]}`, true);
+      }
+      await guardianClient.saveAnalysis(incidentId, result.analysis);
+      await refreshSecurityCenter({ force: true });
+      panel();
+      panelNote(`Analysis ready${result.model ? ` (${result.model})` : ''}: ${result.analysis.recommended_actions.length} suggested action(s), each still needing your approval.`);
+    })().catch((e) => panelNote(`Analyst unavailable: ${e?.message || e}`, true));
   }
   else if (id === 'actions') {
     config.allowActions = !config.allowActions; agents.setAllow(config.allowActions); saveConfig(); menu(); // live section picks this up
@@ -2789,16 +3119,156 @@ async function areaSnap() {
 }
 let snapping = false;
 // Words said while ⌃⌥ was held, maybe with an area marked by drawing on the screen at the same time.
+let activeVoiceHints = null; // Map<number, { x, y, w, h, label }>
+let activeVoiceGrid = null;  // { x, y, w, h, depth }
+
+async function runAgentCoreTool(name, args) {
+  const list = agentCore?.tools ?? tools;
+  const tool = list.find((t) => t.name === name);
+  if (!tool || typeof tool.execute !== 'function') throw new Error(`Tool "${name}" is not available.`);
+  return tool.execute(args ?? {}, {});
+}
+
+async function resolveScreenBounds() {
+  try {
+    const list = agentCore?.tools ?? tools;
+    if (list.some((t) => t.name === 'monitors')) {
+      const res = await runAgentCoreTool('monitors', {});
+      const first = Array.isArray(res) ? res[0] : (res?.monitors?.[0] ?? null);
+      if (first && Number(first.width) > 0 && Number(first.height) > 0) {
+        return { x: Number(first.x || 0), y: Number(first.y || 0), w: Number(first.width), h: Number(first.height) };
+      }
+    }
+  } catch {}
+  return { x: 0, y: 0, w: 1920, h: 1080 };
+}
+
+function clearVoiceOverlay() {
+  activeVoiceHints = null;
+  activeVoiceGrid = null;
+  ui({ kind: 'voice_overlay', action: 'clear' });
+}
+
+async function handleVoiceOverlayCommand(cmd) {
+  if (cmd.action === 'hide_hints' || cmd.action === 'hide_grid') {
+    clearVoiceOverlay();
+    return;
+  }
+  if (cmd.action === 'show_grid') {
+    activeVoiceHints = null;
+    const b = await resolveScreenBounds();
+    activeVoiceGrid = { ...b, depth: 0 };
+    ui({ kind: 'voice_overlay', action: 'show_grid', bounds: b });
+    ui({ kind: 'voice_toast', text: 'الشبكة 3×3 جاهزة — اختر رقماً من 1 إلى 9', tone: 'ok' });
+    return;
+  }
+  if (cmd.action === 'show_hints') {
+    activeVoiceGrid = null;
+    let items = [];
+    try {
+      if (process.platform === 'linux') {
+        const { createATSPIDriver } = await import('./computer-control/atspi-adapter.mjs');
+        const driver = createATSPIDriver();
+        await driver.connect();
+        try {
+          const found = await driver.findElements({ states: ['STATE_VISIBLE', 'STATE_SHOWING'] });
+          items = (found || [])
+            .filter((el) => el?.coordinates && el.coordinates.width > 4 && el.coordinates.height > 4)
+            .slice(0, 60)
+            .map((el, i) => ({
+              index: i + 1,
+              x: el.coordinates.x,
+              y: el.coordinates.y,
+              w: el.coordinates.width,
+              h: el.coordinates.height,
+              label: el.name || el.role || '',
+            }));
+        } finally { await driver.disconnect().catch(() => {}); }
+      }
+    } catch {}
+    if (!items.length) {
+      // Automatic fallback to 3x3 Grid when AT-SPI2 exposes no elements (e.g. KDE accessibility off or Canvas app).
+      await handleVoiceOverlayCommand({ action: 'show_grid' });
+      return;
+    }
+    activeVoiceHints = new Map(items.map((it) => [it.index, it]));
+    ui({ kind: 'voice_overlay', action: 'show_hints', items });
+    ui({ kind: 'voice_toast', text: `تم عرض ${items.length} عنصراً — قل «اضغط رقم N»`, tone: 'ok' });
+    return;
+  }
+  if (cmd.action === 'select_hint') {
+    const idx = Number(cmd.index);
+    if (activeVoiceHints?.has(idx)) {
+      const target = activeVoiceHints.get(idx);
+      clearVoiceOverlay();
+      const cx = Math.round(target.x + target.w / 2);
+      const cy = Math.round(target.y + target.h / 2);
+      try {
+        await runAgentCoreTool('desktop_click', { x: cx, y: cy, button: 'left' });
+        ui({ kind: 'voice_toast', text: `✓ تم النقر على رقم ${idx}`, tone: 'ok' });
+      } catch (e) {
+        ui({ kind: 'voice_toast', text: String(e?.message || e), tone: 'error' });
+      }
+      return;
+    }
+    if (activeVoiceGrid && idx >= 1 && idx <= 9) {
+      const cell = computeGridCell(activeVoiceGrid, idx);
+      if (!cell) return;
+      if (activeVoiceGrid.depth === 0) {
+        activeVoiceGrid = { x: cell.x, y: cell.y, w: cell.w, h: cell.h, depth: 1 };
+        ui({ kind: 'voice_overlay', action: 'show_grid', bounds: activeVoiceGrid });
+        ui({ kind: 'voice_toast', text: `تم التكبير في الخانة ${idx} — اختر رقماً من 1 إلى 9 للنقر`, tone: 'ok' });
+      } else {
+        clearVoiceOverlay();
+        try {
+          await runAgentCoreTool('desktop_click', { x: cell.centerX, y: cell.centerY, button: 'left' });
+          ui({ kind: 'voice_toast', text: `✓ تم النقر في الخانة ${idx}`, tone: 'ok' });
+        } catch (e) {
+          ui({ kind: 'voice_toast', text: String(e?.message || e), tone: 'error' });
+        }
+      }
+    }
+  }
+}
+
+const voiceControl = createVoiceControl({
+  initialMode: VOICE_MODE.COMMAND,
+  hasTool: (name) => (agentCore?.tools ?? tools).some((t) => t.name === name),
+  executeTool: runAgentCoreTool,
+  onModeChange: (mode, prev, reason) => {
+    logLine('voice_mode', { mode, prev, reason });
+    ui({ kind: 'voice_mode', mode, prev, reason });
+    const label = mode === VOICE_MODE.DICTATION ? 'وضع الإملاء (DICTATION)' : mode === VOICE_MODE.SLEEP ? 'وضع السكون (SLEEP)' : 'وضع الأوامر (COMMAND)';
+    ui({ kind: 'voice_toast', text: label, tone: 'ok' });
+  },
+  onOverlay: handleVoiceOverlayCommand,
+  onCancel: () => { clearVoiceOverlay(); return onMenu('stop', 'voice'); },
+});
+
 async function onSpoken(text, area) {
-  if (!area?.file) return enqueue(text, { interrupt: true, image: takeSnap(), byVoice: true });
+  const routed = await voiceControl.handleSpoken(text, { area });
+  if (routed.handled) {
+    logLine('voice_control', { outcome: routed.outcome, mode: routed.mode, ms: routed.elapsedMs, tool: routed.tool ?? null });
+    if (routed.outcome === 'fast_executed') {
+      ui({ kind: 'voice_toast', text: `✓ ${routed.command?.label || routed.tool}`, tone: 'ok', undoable: !!routed.undoable });
+    } else if (routed.outcome === 'dictated') {
+      ui({ kind: 'voice_toast', text: '✓ تم الإملاء', tone: 'ok', undoable: true });
+    } else if (routed.outcome === 'fast_blocked' || routed.outcome === 'dictation_blocked') {
+      ui({ kind: 'voice_toast', text: routed.error || 'Action blocked by safety policy.', tone: 'error' });
+      say(routed.error || 'Action blocked by safety policy.', 'concerned');
+    }
+    return;
+  }
+  const spoken = routed.normalized || text;
+  if (!area?.file) return enqueue(spoken, { interrupt: true, image: takeSnap(), byVoice: true });
   try {
     await fitImage(area.file);
     const image = await imageBlock(area.file, 'image/png');
     takeSnap(); // the drawing replaces an older ⌃⌥A snap
-    enqueue(text, { interrupt: true, image, note: describeMarks(area.strokes, area.rect), byVoice: true });
+    enqueue(spoken, { interrupt: true, image, note: describeMarks(area.strokes, area.rect), byVoice: true });
   } catch {
     fs.unlink(area.file).catch(() => {});
-    enqueue(text, { interrupt: true, image: takeSnap(), byVoice: true });
+    enqueue(spoken, { interrupt: true, image: takeSnap(), byVoice: true });
   }
 }
 // A pending snap goes with the next spoken question, if it comes within two minutes.
@@ -2892,6 +3362,8 @@ function obState() {
     filesAsked: config.filesAsked,
     look: config.look ?? 'hybrid',
     size: sizeNow(),
+    theme: effectiveTheme(),
+    ecoMode: ecoModeOn(),
     replies: VOICE_ON() ? 'voice' : 'text', // voice only when it can really speak: a service picked without its key yet shows as text
     tts: tts().id, fishKey: hasVoiceKey('fish'), geminiKey: hasVoiceKey('gemini'),
     geminiVoice: geminiVoice(), geminiVoices: GEMINI_VOICES, geminiShared: ttsKeys.gemini === 'shared',
@@ -3002,6 +3474,18 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   try { m = JSON.parse(line); } catch { return; }
   observeAgentCore(m);
   if (m.type === 'menu') onMenu(m.id, m.via).catch((e) => console.error('menu', e));
+  else if (m.type === 'voice_action') {
+    if (m.action === 'set_mode' && typeof m.mode === 'string') {
+      voiceControl.setMode(m.mode, 'hud_click');
+    } else if (m.action === 'dismiss_overlay') {
+      clearVoiceOverlay();
+    } else if (m.action === 'undo') {
+      const undoTool = (agentCore?.tools ?? tools).some((t) => t.name === 'desktop_key') ? 'desktop_key' : 'linux_press_key';
+      runAgentCoreTool(undoTool, { key: 'Control+z' })
+        .then(() => ui({ kind: 'voice_toast', text: '✓ تم التراجع (Ctrl+Z)', tone: 'ok' }))
+        .catch((e) => ui({ kind: 'voice_toast', text: String(e?.message || e), tone: 'error' }));
+    }
+  }
   else if (m.type === 'memory_save' && m.entry && typeof m.entry === 'object') {
     try {
       memSave({ category: String(m.entry.category ?? ''), title: String(m.entry.title ?? ''), content: String(m.entry.content ?? '') });
@@ -3019,6 +3503,14 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   }
   else if (m.type === 'panel_open') {
     panelOpen = true; panelAt = Date.now(); logLine('panel_open', {}); requestMics();
+    refreshSecurityCenter({ force: true }).then(() => panel()).catch(() => {});
+    if (syncSystemColorOn()) {
+      const nextAccent = detectSystemAccentColor();
+      if (nextAccent && nextAccent !== systemAccentColor) {
+        systemAccentColor = nextAccent;
+        ui({ kind: 'theme', theme: effectiveTheme() });
+      }
+    }
     Promise.all([refreshAuth(), signedIn.get('local') && syncLocal(), tts().local && speech.checkLocal()]).then(() => {
       if (signedIn.get('openrouter')) refreshOpenRouterModels().catch(() => {});
       if (signedIn.get('gemini')) refreshGeminiModels().catch(() => {});
@@ -3117,7 +3609,9 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     ui({ kind: 'sound', on: config.sound });
     ui({ kind: 'size', size: sizeNow() });
     ui({ kind: 'look', look: config.look ?? 'hybrid' });
-    if (config.theme) ui({ kind: 'theme', theme: config.theme });
+    ui({ kind: 'eco', on: ecoModeOn() });
+    const eff = effectiveTheme();
+    if (eff) ui({ kind: 'theme', theme: eff });
     if (config.onboarded) ui({ kind: 'greet' });
     agents.sync();
   } else if (m.type?.startsWith('ob_') || m.type?.startsWith('chat_') || m.type === 'set_keys' || m.type === 'set_actions' || m.type === 'set_login' || m.type === 'keybind_error') onGuide(m).catch((e) => console.error('guide', e));
@@ -3192,6 +3686,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
 
 for (const sig of ['SIGTERM', 'SIGINT']) {
   process.on(sig, () => {
+    try { proactiveAgent?.stop?.(); } catch {}
     Promise.race([
       Promise.allSettled([liveController?.stop?.(), flushWrites()]),
       new Promise((r) => setTimeout(r, 1500)),
@@ -3284,10 +3779,13 @@ midnightClean();
 // Look for updates shortly after launch, then every 6 hours.
 setTimeout(() => checkUpdates(), 20_000);
 setInterval(() => checkUpdates(), 6 * 3600_000);
+// While the Security Center is on screen, keep its counters honest. Nothing polls when it is closed.
+setInterval(() => { if (!panelOpen) return; refreshSecurityCenter().then((d) => { if (d?.ok) panel(); }).catch(() => {}); }, 20_000);
 // Who hears: the saved Gemini key (if any) is read once before the first voice_config, so the helper is told from
 // the start whether its take should be handed over. A keyring that can't be read leaves hearing on-device.
 await sttKey().then(([k, kind]) => { stt.key = k; stt.kind = kind; }).catch(() => {});
 voiceConfig();
+sendKeys();
 // First run (or setup never finished): open the guide.
 // v2 added the "Control apps" (Accessibility) permission: people who finished setup before that
 // get the guide once more, on the permissions step.

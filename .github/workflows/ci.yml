@@ -78,6 +78,7 @@ jobs:
             showcase/tauri/src-tauri/hands-win -> target
             showcase/tauri/src-tauri/input-linux -> target
             showcase/tauri/src-tauri/screen-linux -> target
+            showcase/tauri/src-tauri/security-daemon -> target
 
       # Copies the web files into dist/, bundles the sidecar, then `cargo build` (debug). On macOS this also
       # compiles the Swift helpers; on Windows it builds the voice and hands helpers first, on Linux the voice helper
@@ -126,6 +127,21 @@ jobs:
       # build anywhere; on Linux the whole crate compiles, portal session included.
       - name: Test the Linux screen stream helper
         run: cargo test --locked --manifest-path src-tauri/screen-linux/Cargo.toml
+
+      # The Security Guardian: store, rules, approvals and the typed actions, against this runner's real /proc.
+      # Linux is the supported target; the largest coverage surface is the unprivileged one.
+      - name: Test the Security Guardian daemon
+        if: runner.os == 'Linux'
+        run: cargo test --locked --manifest-path src-tauri/security-daemon/Cargo.toml
+
+      # End-to-end: real daemon + real broker over the real socket (no root). Opt-in locally via
+      # `npm run test:security-e2e`; here it runs on Linux after the daemon build above.
+      - name: End-to-end test the Security Guardian
+        if: runner.os == 'Linux'
+        working-directory: showcase/tauri/sidecar
+        run: |
+          cargo build --locked --manifest-path ../src-tauri/security-daemon/Cargo.toml
+          npm run test:security-e2e
 
       - name: Test the Windows hands helper
         if: runner.os == 'Windows'

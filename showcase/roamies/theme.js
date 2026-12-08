@@ -154,22 +154,40 @@
     const hex0 = toHex(c0), hex1 = toHex(c1), hex2_ = toHex(c2), hex3 = toHex(c3), hex4 = toHex(c4);
     const [r0, g0, b0] = c0;
     const [r1, g1, b1] = c1;
+    const [r3, g3, b3] = c3;
 
+    const panelRgb = hslToRgb(h, clamp(s * 0.48, 0.08, 0.85), clamp(0.075 + sh * 0.03, 0.03, 0.16));
+    const panelHiRgb = hslToRgb(h, clamp(s * 0.58, 0.12, 0.9), clamp(0.13 + sh * 0.04, 0.06, 0.24));
+    const lineRgb = hslToRgb(h, clamp(s * 0.65, 0.12, 0.9), clamp(0.20 + sh * 0.06, 0.10, 0.34));
     const textRgb = hslToRgb(h, clamp(s * 0.2, 0.02, 0.3), clamp(0.93 + sh * 0.04, 0.85, 0.98));
+    const text2Rgb = hslToRgb(h, clamp(s * 0.28, 0.04, 0.4), clamp(0.80 + sh * 0.05, 0.68, 0.90));
     const dimRgb = hslToRgb(h, clamp(s * 0.35, 0.05, 0.5), clamp(0.68 + sh * 0.08, 0.5, 0.8));
     const inkdarkRgb = hslToRgb(h, clamp(s * 0.5, 0.1, 0.7), 0.08);
+    const [rp, gp, bp] = panelRgb;
+    const [rph, gph, bph] = panelHiRgb;
 
     return {
       ACC: hex3,
+      ACC_RGB: `${r3}, ${g3}, ${b3}`,
+      ACC_HI: hex4,
+      ACC_LO: hex2_,
       HOT: hex4,
       MID: hex2_,
       DEEP: hex1,
+      BG: hex0,
+      PANEL: toHex(panelRgb),
+      PANEL_HI: toHex(panelHiRgb),
+      PANEL_RGBA: `rgba(${rp},${gp},${bp},0.94)`,
+      PANEL_HI_RGBA: `rgba(${rph},${gph},${bph},0.92)`,
+      LINE: toHex(lineRgb),
       EDGE: `rgba(${r1},${g1},${b1},0.6)`,
-      GLASS: `rgba(${r0},${g0},${b0},0.94)`,
+      GLASS: `rgba(${r0},${g0},${b0},0.95)`,
       TEXT: toHex(textRgb),
+      TEXT_2: toHex(text2Rgb),
       DIM: toHex(dimRgb),
       INKDARK: toHex(inkdarkRgb),
       LED: [hex0, hex1, hex2_, hex3, hex4],
+      LED_RGB: [c0, c1, c2, c3, c4],
       TONES: {
         accent: hex3,
         teal: hex3,
@@ -296,12 +314,44 @@
   };
   const notify = () => { for (const fn of listeners) { try { fn(state.current) } catch { /* a bad listener must not blank the entity */ } } };
 
+  /** Push every derived color token onto a DOM root so all surfaces harmonize automatically with zero leaked colors. */
+  function applyToRoot(el, pal = state.palette) {
+    if (!el?.style || !pal) return;
+    const set = (k, v) => { if (v != null) el.style.setProperty(k, v); };
+    set('--accent', pal.ACC);
+    set('--acc', pal.ACC);
+    set('--accent-rgb', pal.ACC_RGB);
+    set('--accent-hi', pal.ACC_HI || pal.HOT);
+    set('--accent-lo', pal.ACC_LO || pal.MID);
+    set('--accent-ink', pal.INKDARK);
+    set('--bg', pal.BG);
+    set('--panel', pal.PANEL);
+    set('--panel-hi', pal.PANEL_HI);
+    set('--panel-rgba', pal.PANEL_RGBA);
+    set('--panel-hi-rgba', pal.PANEL_HI_RGBA);
+    set('--glass', pal.GLASS);
+    set('--deep', pal.DEEP);
+    set('--edge', pal.EDGE);
+    set('--line', pal.LINE);
+    set('--line-hi', pal.MID);
+    set('--mid', pal.MID);
+    set('--line-hot', pal.ACC);
+    set('--ink', pal.TEXT);
+    set('--text', pal.TEXT);
+    set('--ink-2', pal.TEXT_2);
+    set('--ink-3', pal.DIM);
+    set('--dim', pal.DIM);
+  }
+  const syncDoc = () => { if (typeof document !== 'undefined' && document.documentElement) applyToRoot(document.documentElement, state.palette); };
+  syncDoc();
+
   /** Applies a partial theme (or a whole one) at once: validated, saved by the caller, live before the next frame. */
   function apply(patch, { silent = false } = {}) {
     const { theme, problems } = normalize(patch, state.current);
     const changed = JSON.stringify(theme) !== JSON.stringify(state.current);
     state.current = theme;
     state.palette = paletteFrom(theme.customColor || theme.glow || theme.core, theme.colorShade, theme.colorSaturation);
+    syncDoc();
     if (changed && !silent) notify();
     return { theme, problems, changed };
   }
@@ -309,6 +359,7 @@
     const t = fromPreset('jarvis-blue');
     state.current = t;
     state.palette = paletteFrom(t.customColor || t.glow || t.core, t.colorShade, t.colorSaturation);
+    syncDoc();
     notify();
     return t;
   }
@@ -318,7 +369,7 @@
     get current() { return state.current; },
     get palette() { return state.palette; },
     on(fn) { listeners.add(fn); return () => listeners.delete(fn); },
-    apply, reset, normalize, fromPreset, withStyle, stylePalette, styleFor, parse, serialize,
+    apply, applyToRoot, reset, normalize, fromPreset, withStyle, stylePalette, styleFor, parse, serialize,
     parseColor, toHex, toRgb, css, shade, isTheme, matchesPreset,
     paletteFrom, hslToRgb, rgbToHsl,
   };

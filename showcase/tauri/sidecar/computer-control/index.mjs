@@ -116,12 +116,23 @@ if (process.argv.includes('--doctor')) {
       : fedoraLike
         ? `Install: ${pm} ${what === 'eng' ? 'tesseract tesseract-langpack-eng' : what === 'ara' ? 'tesseract tesseract-langpack-ara' : what}`
         : `Install: ${pm} ${what === 'eng' ? 'tesseract-ocr tesseract-ocr-eng' : what === 'ara' ? 'tesseract-ocr tesseract-ocr-ara' : what === 'tesseract' ? 'tesseract-ocr' : what}`;
-    // AT-SPI accessibility
+    // AT-SPI accessibility (check real org.a11y.Status.IsEnabled first — works on KDE Plasma 6 & GNOME)
     try {
       const { execSync } = await import('node:child_process');
-      let acc = false;
-      try { acc = execSync('gsettings get org.gnome.desktop.interface toolkit-accessibility', { encoding: 'utf8' }).trim() === 'true'; } catch {}
-      ok('AT-SPI accessibility enabled (gsettings org.gnome.desktop.interface toolkit-accessibility)', acc, 'Run: gsettings set org.gnome.desktop.interface toolkit-accessibility true');
+      const isKde = /kde|plasma/i.test(`${process.env.XDG_CURRENT_DESKTOP || ''} ${process.env.DESKTOP_SESSION || ''}`);
+      let busEnabled = null;
+      try {
+        const out = execSync('busctl --user get-property org.a11y.Bus /org/a11y/bus org.a11y.Status IsEnabled', { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+        if (out === 'b true') busEnabled = true;
+        else if (out === 'b false') busEnabled = false;
+      } catch {}
+      let gsettingsAcc = false;
+      try { gsettingsAcc = execSync('gsettings get org.gnome.desktop.interface toolkit-accessibility', { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() === 'true'; } catch {}
+      const acc = busEnabled !== null ? busEnabled : gsettingsAcc;
+      const hint = isKde
+        ? 'Enable in KDE System Settings → Accessibility, or run: busctl --user set-property org.a11y.Bus /org/a11y/bus org.a11y.Status IsEnabled b true'
+        : 'Run: gsettings set org.gnome.desktop.interface toolkit-accessibility true';
+      ok(`AT-SPI accessibility enabled (${busEnabled !== null ? 'org.a11y.Status.IsEnabled' : 'gsettings toolkit-accessibility'})`, acc, hint);
     } catch (e) { ok('AT-SPI accessibility', false, e?.message); }
     // AT-SPI bus reachable
     try {
@@ -130,25 +141,45 @@ if (process.argv.includes('--doctor')) {
       ok('AT-SPI bus reachable', true, '');
     } catch (e) { ok('AT-SPI bus reachable', false, 'Install at-spi2-core and ensure DBUS_SESSION_BUS_ADDRESS is set; ' + (e?.message || e)); }
     // Input through the desktop portal (libei): the Wayland path with no root and no daemon.
+    let libeiReady = false;
     try {
       const { LibeiBackend, findInputHelper } = await import('./libei-backend.mjs');
       const helper = findInputHelper();
       ok('input helper installed (roamies-input)', !!helper, 'Run ./build.sh in showcase/tauri to build it, or set ROAMIES_INPUT to its path');
       if (helper) {
         const probe = await new LibeiBackend({ helper }).probe();
+        libeiReady = !!probe.ok;
         ok('RemoteDesktop portal (libei input)', probe.ok, probe.ok ? `backend ${probe.backend}, portal v${probe.portalVersion}` : `${probe.reason || ''} ${probe.remediation || ''}`.trim());
       }
     } catch (e) { ok('portal input checks', false, e?.message); }
-    // ydotool
+    // KDE KWin 6 Wayland / GNOME compositor window bridge (tracks active window even when AT-SPI is off)
+    try {
+      const { createDBusIntegration } = await import('./dbus-integration.mjs');
+      const d = createDBusIntegration();
+      const wins = await d.listWindows();
+      const active = await d.getActiveWindow();
+      await d.disconnect().catch(() => {});
+      ok(`Compositor D-Bus window tracking (${wins.length} windows${active?.app ? `, active: ${active.app}` : ''})`, wins.length > 0 || !process.env.WAYLAND_DISPLAY, 'Ensure KWin Scripting or GNOME Shell D-Bus is reachable');
+    } catch (e) { ok('Compositor D-Bus window tracking', false, e?.message); }
+    // Wayland clipboard (wl-clipboard)
+    if (process.env.WAYLAND_DISPLAY) {
+      try {
+        const { execSync } = await import('node:child_process');
+        let wl = false;
+        try { execSync('command -v wl-copy && command -v wl-paste', { stdio: 'ignore' }); wl = true; } catch {}
+        ok('Wayland clipboard (wl-copy / wl-paste)', wl, pkg('wl-clipboard'));
+      } catch (e) { ok('Wayland clipboard', false, e?.message); }
+    }
+    // ydotool (strictly optional when libei portal input is ready)
     try {
       const { execSync } = await import('node:child_process');
       let ydotool = false, daemon = false, uinput = false;
       try { execSync('command -v ydotool', { stdio: 'ignore' }); ydotool = true; } catch {}
       try { execSync('pgrep -x ydotoold', { stdio: 'ignore' }); daemon = true; } catch {}
       try { const fs = await import('node:fs'); fs.accessSync('/dev/uinput', fs.constants.W_OK); uinput = true; } catch {}
-      ok('ydotool installed (optional fallback; the portal/libei path is primary)', ydotool, pkg('ydotool'));
-      ok('ydotoold running', daemon, 'Start: systemctl --user enable --now ydotoold');
-      ok('/dev/uinput writable', uinput, 'Add udev rule: echo \'KERNEL=="uinput", GROUP="input", MODE="0660"\' | sudo tee /etc/udev/rules.d/80-uinput.rules; sudo udevadm control --reload-rules');
+      ok('ydotool installed (optional fallback; the portal/libei path is primary)', ydotool || libeiReady, pkg('ydotool'));
+      ok('ydotoold running (optional fallback when portal/libei is ready)', daemon || libeiReady, 'Start: systemctl --user enable --now ydotoold');
+      ok('/dev/uinput writable', uinput || libeiReady, 'Add udev rule: echo \'KERNEL=="uinput", GROUP="input", MODE="0660"\' | sudo tee /etc/udev/rules.d/80-uinput.rules; sudo udevadm control --reload-rules');
     } catch (e) { ok('ydotool checks', false, e?.message); }
     // portals
     try {
@@ -166,8 +197,9 @@ if (process.argv.includes('--doctor')) {
       try { const out = execSync('tesseract --list-langs 2>/dev/null', { encoding: 'utf8' }); eng = /eng/.test(out); ara = /ara/.test(out); } catch {}
       ok('tesseract installed', t, pkg('tesseract'));
       ok('tesseract eng language data', eng, pkg('eng'));
-      // Arabic is optional: English OCR must not be reported as broken when only ara is missing.
-      ok('tesseract ara language data (optional)', true, ara ? '' : pkg('ara'));
+      // Arabic is optional: English OCR must not be reported as broken when only ara is missing,
+      // and never imply ara is present when tesseract itself is missing.
+      ok(`tesseract ara language data (${t && ara ? 'installed' : 'not installed'}, optional)`, true, t && ara ? '' : pkg('ara'));
     } catch (e) { ok('tesseract checks', false, e?.message); }
     // env
     ok('DBUS_SESSION_BUS_ADDRESS set', !!process.env.DBUS_SESSION_BUS_ADDRESS, 'Export DBUS_SESSION_BUS_ADDRESS in the sidecar environment');

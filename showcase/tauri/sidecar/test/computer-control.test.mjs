@@ -316,6 +316,57 @@ await fs.rm(tmp, { recursive: true, force: true });
   await fs.rm(shotFile, { force: true });
 }
 
+// --- KDE Plasma 6 KWin Wayland Scripting D-Bus bridge (works even when AT-SPI is disabled).
+{
+  const { queryKWinWindows, controlKWinWindow } = await import('../computer-control/dbus-integration.mjs');
+  let exportedPath = null;
+  let exportedIface = null;
+  let loadedScriptBody = '';
+  const fakeKWinBus = {
+    name: ':1.77',
+    export(p, iface) {
+      exportedPath = p;
+      exportedIface = iface;
+    },
+    unexport() {},
+    async call(msg) {
+      if (msg.interface === 'org.kde.kwin.Scripting' && msg.member === 'loadScript') {
+        loadedScriptBody = await fs.readFile(msg.body[0], 'utf8');
+        return { body: [7] };
+      }
+      if (msg.interface === 'org.kde.kwin.Script' && msg.member === 'run') {
+        assert.ok(exportedPath && exportedIface, 'callback exported before script run');
+        if (loadedScriptBody.includes('var op =')) {
+          exportedIface.Report(JSON.stringify({ ok: true, id: '{win-2}', title: 'Kate', appName: 'org.kde.kate' }));
+        } else {
+          exportedIface.Report(JSON.stringify([
+            { id: '{win-1}', title: 'JARVIS V2', appName: 'jarvis_v2', desktopFile: 'jarvis', pid: 100, active: false, minimized: false, maximized: false, bounds: { x: 0, y: 0, width: 1366, height: 768 } },
+            { id: '{win-2}', title: 'notes.md — Kate', appName: 'org.kde.kate', desktopFile: 'org.kde.kate', pid: 200, active: true, minimized: false, maximized: true, bounds: { x: 0, y: 0, width: 1366, height: 768 } },
+          ]));
+        }
+        return { body: [] };
+      }
+      return { body: [true] };
+    },
+  };
+
+  const kwins = await queryKWinWindows(fakeKWinBus);
+  assert.equal(kwins.length, 2, 'KWin 6 script returns parsed top-level windows');
+  assert.equal(kwins[1].active, true);
+  assert.ok(kwins[1].states.includes('STATE_ACTIVE'));
+  assert.ok(kwins[1].states.includes('maximized'));
+
+  const dbInt = new DBusIntegration();
+  dbInt.bus = fakeKWinBus;
+  const activeWin = await dbInt.getActiveWindow();
+  assert.equal(activeWin.app, 'org.kde.kate');
+  assert.equal(activeWin.title, 'notes.md — Kate');
+
+  const ctrl = await controlKWinWindow(fakeKWinBus, 'kate', 'focus');
+  assert.equal(ctrl.ok, true);
+  assert.equal(ctrl.appName, 'org.kde.kate');
+}
+
 // --- The old stubs are gone, not just bypassed.
 const verificationSrc = await fs.readFile(new URL('../computer-control/verification.mjs', import.meta.url), 'utf8');
 assert.ok(!verificationSrc.includes('not_implemented'), 'verification has no not_implemented success path');

@@ -38,7 +38,11 @@ case "$TRIPLE" in
     cp "src-tauri/input-linux/target/$TRIPLE/release/roamies-input" "src-tauri/binaries/roamies-input-$TRIPLE"
     # Live screen streaming through the same portal (ScreenCast + PipeWire): frames on stdout, in memory only.
     cargo build --release --locked --manifest-path src-tauri/screen-linux/Cargo.toml --target "$TRIPLE"
-    cp "src-tauri/screen-linux/target/$TRIPLE/release/roamies-screen" "src-tauri/binaries/roamies-screen-$TRIPLE" ;;
+    cp "src-tauri/screen-linux/target/$TRIPLE/release/roamies-screen" "src-tauri/binaries/roamies-screen-$TRIPLE"
+    # Security Guardian: the observer daemon (systemd --user unit) and its minimal privileged broker.
+    cargo build --release --locked --manifest-path src-tauri/security-daemon/Cargo.toml --target "$TRIPLE"
+    cp "src-tauri/security-daemon/target/$TRIPLE/release/jarvis-securityd" "src-tauri/binaries/jarvis-securityd-$TRIPLE"
+    cp "src-tauri/security-daemon/target/$TRIPLE/release/jarvis-sec-broker" "src-tauri/binaries/jarvis-sec-broker-$TRIPLE" ;;
 esac
 cd src-tauri
 # macOS signing: APPLE_SIGNING_IDENTITY if set, else the first Developer ID Application certificate in

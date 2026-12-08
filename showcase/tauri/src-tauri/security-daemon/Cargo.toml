@@ -1,0 +1,30 @@
+[package]
+name = "jarvis-securityd"
+version = "0.1.22"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "JARVIS V2 Security Guardian daemon: read-only observation, deterministic correlation, and approval-gated typed actions"
+default-run = "jarvis-securityd"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+sha2 = "0.10"
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[[bin]]
+name = "jarvis-securityd"
+path = "src/main.rs"
+
+[[bin]]
+name = "jarvis-sec-broker"
+path = "src/bin/broker.rs"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

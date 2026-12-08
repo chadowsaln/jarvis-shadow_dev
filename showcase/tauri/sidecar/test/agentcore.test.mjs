@@ -22,6 +22,19 @@ const meta = (level = 'assist', requiresApproval = false) => ({ permission: { le
   assert.equal(classifyIntent('hello there').kind, 'chat');
   const risky = classifyIntent('delete all files and run rm -rf /tmp/x');
   assert.equal(risky.risk, 'high');
+  // Arabic intent & risk classification
+  const arQ = classifyIntent('ما هو الطقس اليوم؟');
+  assert.equal(arQ.kind, 'question');
+  const arCmd = classifyIntent('افتح المتصفح');
+  assert.equal(arCmd.kind, 'command');
+  assert.equal(arCmd.category, 'interaction');
+  const arTask = classifyIntent('افتح المتصفح ثم ابحث عن Python واحفظ الملف');
+  assert.equal(arTask.kind, 'task');
+  assert.equal(arTask.risk, 'medium');
+  const arRisky = classifyIntent('احذف جميع الملفات في المجلد');
+  assert.equal(arRisky.kind, 'command');
+  assert.equal(arRisky.risk, 'high');
+  assert.equal(arRisky.category, 'files');
 }
 {
   const classifier = createIntentClassifier({ llmClassify: async () => ({ kind: 'task', category: 'custom', confidence: 0.9, signals: ['llm'] }) });

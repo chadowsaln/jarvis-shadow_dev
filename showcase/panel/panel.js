@@ -16,7 +16,7 @@
   let state = null, tab = 'home', deferred = false;
   // What's open in the panel itself: a key field (provider id, 'fish' or 'gemini'), the row action waiting for its
   // Confirm, each long list's page (pg) and how many rows fit on one (per, measured), Memory's tab and its search.
-  const ui = { key: null, kind: {}, arm: null, pg: {}, per: {}, mtab: 'facts', q: '', qg: '', qm: '', manual: '', geminiManual: '', recordTalk: false, bindShown: new Set(), editMem: null, newMem: false };
+  const ui = { key: null, kind: {}, arm: null, pg: {}, per: {}, mtab: 'facts', q: '', qg: '', qm: '', manual: '', geminiManual: '', recordTalk: false, bindShown: new Set(), editMem: null, newMem: false, secTab: 'overview', secArm: null };
   let armTimer = 0;
   const disarm = () => { clearTimeout(armTimer); if (ui.arm) { ui.arm = null; return true; } return false; };
   // Waiting for a talk key: it must end as soon as this page or the panel stops being the thing in front. A cancel
@@ -206,6 +206,11 @@
     react();
     // The sidebar marks a page that needs you: no account to answer with.
     mark('model', s.state === 'off' ? 'not signed in' : null);
+    // Security needs a person when an approval is waiting or something serious is open; quiet findings do not nag.
+    const sec = state.security?.center;
+    const waiting = sec?.ok ? (sec.approvals || []).length : 0;
+    const serious = sec?.ok ? (sec.incidents || []).filter((i) => i.status === 'open' && ['high', 'critical'].includes(i.severity)).length : 0;
+    mark('security', waiting ? `${waiting} approval${waiting === 1 ? '' : 's'} waiting` : serious ? `${serious} serious incident${serious === 1 ? '' : 's'}` : null);
   }
   // One button for updates, updated in place (not rebuilt) so it keeps focus: Check for updates, then Update to x
   // (it downloads, installs and restarts), then Done. "Up to date" shows for a few seconds after a check.
@@ -357,14 +362,24 @@
     live.add({ me, canvas });
     return me;
   }
-  let lastFrame = 0;
+  let lastFrame = 0, rafId = 0;
   function loop(now) {
-    requestAnimationFrame(loop);
-    const dt = Math.min(1 / 30, (now - (lastFrame || now)) / 1000); lastFrame = now;
-    if (document.hidden || $('frame').classList.contains('shut')) return;
+    rafId = 0;
+    if (document.hidden || $('frame').classList.contains('shut')) { lastFrame = 0; return; }
+    const minStep = window.Roamie?.ecoMode ? 50 : 16;
+    if (lastFrame && now - lastFrame < minStep) { rafId = requestAnimationFrame(loop); return; }
+    const dt = Math.min(1 / 20, (now - (lastFrame || now)) / 1000); lastFrame = now;
     for (const { me, canvas } of live) if (canvas.isConnected && canvas.offsetParent) me.step(dt);
+    rafId = requestAnimationFrame(loop);
   }
-  requestAnimationFrame(loop);
+  function wakeLoop() {
+    if (!rafId && !document.hidden && !$('frame').classList.contains('shut')) {
+      lastFrame = 0;
+      rafId = requestAnimationFrame(loop);
+    }
+  }
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) wakeLoop(); });
+  wakeLoop();
 
   // The header's Roamie: your look, reacting to what's going on. A short line beside it when something changes.
   // The same size and detail as the look tiles (fewer dots than that and the faces turn to noise).
@@ -373,11 +388,12 @@
   // makes a new one.
   let avatar = null, avatarColor;
   function makeAvatar() {
-    const color = state?.customColor ?? '';
+    const pal = window.Roamie?.theme?.palette;
+    const color = pal?.ACC || state?.customColor || '';
     if (avatar && color === avatarColor) return avatar;
     if (avatar) avatar.kit?.vanish?.(null, true);
     avatarColor = color;
-    avatar = liveRoamie($('avatar'), 100, 74, { y: 0.55, pal: color ? paletteFromColor(color) : LED });
+    avatar = liveRoamie($('avatar'), 100, 74, { y: 0.55, pal: pal?.LED_RGB || (color ? paletteFromColor(color) : LED) });
     return avatar;
   }
   const QUIPS = { hybrid: 'Reactor core online.' };
@@ -832,6 +848,15 @@
 
     return [
       group('Color & Tone (اللون ودرجته)', 'تحكم كامل في اللون الرئيسي ودرجته وسطوعه وتشبعه عبر كافة النوافذ والبطاقات والمجسمات.', null,
+        toggle(
+          'Auto-harmonize with system color (تناسق تلقائي مع ألوان النظام)',
+          state?.systemAccentColor
+            ? `متزامن تلقائياً مع لون نظام KDE/سطح المكتب (${state.systemAccentColor.toUpperCase()}) في كل نافذة ومكوّن`
+            : 'توحيد تلقائي للألوان عبر كافة النوافذ والبطاقات بدون استثناء',
+          !!state?.syncSystemColor,
+          () => act('sync_system_color'),
+          'sync-system-color'
+        ),
         // Color Picker & Quick Swatches
         el('div', { className: 'setting' },
           el('span', {}, 'Main color (اللون الأساسي)', el('small', { textContent: 'اختر أي لون بحرية تامة، أو اختر من الألوان السريعة.' })),
@@ -1279,15 +1304,21 @@
           el('span', {}, 'Screen permission',
             el('small', { textContent: 'Reset the remembered screen picker so you can choose monitors again' })),
           link('Choose again', () => act('livescreen_reset'), { k: 'livescreen-reset', aria: 'Clear remembered Live Screen selection' }))),
-      group('Security Guardian', 'JARVIS protects your privacy, audits ports & key permissions, and fails closed on sensitive windows.', null,
+      group('Security Guardian', 'JARVIS protects your privacy, audits network & firewall posture, checks key permissions, and fails closed on sensitive windows.', null,
         toggle('Strict screen privacy (fail-closed)', 'Pause screen sharing automatically on password managers, incognito, .env/SSH keys, or window lookup errors', sec.strictPrivacyMode, () => act('strict_privacy'), 'strict-privacy'),
-        toggle('Background Security Guardian', 'Watch for newly opened public ports and weakened ~/.ssh or ~/.gg permissions', sec.guardianOn, () => act('security_guardian'), 'security-guardian'),
+        toggle('Background Security Guardian', 'Watch for newly opened public ports, firewall drops, and weakened ~/.ssh, ~/.gg, or KWallet permissions', sec.guardianOn, () => act('security_guardian'), 'security-guardian'),
         el('div', { className: 'setting' },
-          el('span', {}, audit ? `System security score: ${audit.score}/100 (${audit.status.toUpperCase()})` : 'System security audit',
+          el('span', {}, audit ? `Security score: ${audit.score}/100 (${audit.status.toUpperCase()})` : 'System & network security audit',
             el('small', { textContent: audit
-              ? (audit.findings?.length ? audit.findings.slice(0, 2).map((f) => `[${f.severity}] ${f.title}`).join(' · ') : 'No issues found — ports, firewall, and key permissions look good.')
-              : 'Check listening ports, firewall status, autostart items, and ~/.ssh / ~/.gg permissions' })),
-          btn('Run audit', () => act('security_audit'), { k: 'security-audit', kind: 'ghost', aria: 'Run local system security audit' }))),
+              ? (audit.findings?.length
+                ? `${audit.summary} · ${audit.findings.slice(0, 2).map((f) => `[${f.severity}] ${f.title}`).join(' · ')}`
+                : `${audit.summary} — ports, firewall, SELinux, and key permissions look good.`)
+              : 'Check listening ports, active connections, firewalld/ufw, SELinux, kernel network hardening, and key permissions' })),
+          el('span', { className: 'row-btns' },
+            btn('Network audit', () => act('network_audit'), { k: 'network-audit', kind: 'ghost', aria: 'Run local network security audit' }),
+            btn('Full audit', () => act('security_audit'), { k: 'security-audit', kind: 'ghost', aria: 'Run full local system security audit' })))),
+      group('Performance & Hardware', state.lowSpecHost ? 'Auto-tuned for light CPU/GPU and low RAM usage on this system.' : 'Control visual effects and frame rate to keep hardware load minimal.', null,
+        toggle('Eco Mode (Low CPU/RAM)', 'Caps animation FPS, disables heavy blur filters, pauses idle WebGL/panel loops, and lowers memory pressure', !!state.ecoMode, () => act('eco_mode'), 'eco-mode')),
       group('Permissions & startup', 'Choose what JARVIS V2 can do and when it starts.', null,
         toggle('Sound effects', 'Short cues for listening and actions', state.sound, () => act('sound'), 'sound'),
         toggle('Allow file edits and commands', 'Risky actions still ask first', state.actions, () => act('actions'), 'actions'),
@@ -1409,7 +1440,242 @@
   }
 
   // ---------------------------------------------------------------- render
-  const PANES = { home, memory, model: modelPage, appearance: appearancePage, voice: voicePage, behavior: behaviorPage, connections: connectionsPage, about: aboutPage, whatsnew: whatsNewPage };
+  // ---------- Security Center ----------
+  // One page for the guardian plane: what the daemon sees, what it concluded, and the only place a containment can
+  // be approved. Nothing here executes: a click either asks the daemon for an approval card or answers one.
+  const SEC_TABS = [['overview', 'Overview'], ['activity', 'Activity'], ['network', 'Network'], ['inbox', 'Inbox'], ['approvals', 'Approvals'], ['sensors', 'Sensors'], ['audit', 'Audit']];
+  const secAgo = (ts) => {
+    const n = Number(ts) || 0;
+    if (!n) return 'never';
+    const s = Math.max(0, Math.round((Date.now() - n) / 1000));
+    if (s < 60) return `${s}s ago`;
+    if (s < 3600) return `${Math.round(s / 60)}m ago`;
+    if (s < 86400) return `${Math.round(s / 3600)}h ago`;
+    return `${Math.round(s / 86400)}d ago`;
+  };
+  const secLeft = (ts) => Math.max(0, Math.round(((Number(ts) || 0) - Date.now()) / 1000));
+  const secTag = (sev) => el('span', { className: `sec-tag sev-${String(sev || 'info').toLowerCase()}`, textContent: String(sev || 'info') });
+  const secEmpty = (text) => el('p', { className: 'sec-empty', textContent: text });
+  const secEvidence = (value) => el('details', { className: 'sec-evidence' },
+    el('summary', { textContent: 'Evidence' }),
+    el('pre', { textContent: typeof value === 'string' ? value : JSON.stringify(value ?? {}, null, 1).slice(0, 1200) }));
+
+  function securityPage() {
+    const sec = state.security ?? {};
+    const c = sec.center;
+    const audit = sec.lastAudit;
+    const tab = ui.secTab && SEC_TABS.some(([id]) => id === ui.secTab) ? ui.secTab : 'overview';
+    const tabs = el('div', { className: 'sec-tabs', role: 'tablist', 'aria-label': 'Security Center' },
+      SEC_TABS.map(([id, label]) => el('button', {
+        className: 'px btn ghost sec-tab', type: 'button', textContent: label, role: 'tab',
+        'aria-pressed': tab === id ? 'true' : 'false', 'aria-selected': tab === id ? 'true' : 'false',
+        'data-k': `sectab-${id}`,
+        on: { click: () => { ui.secTab = id; ui.secArm = null; render(null, false); } },
+      })));
+
+    if (!c || !c.ok) {
+      return [tabs, group('Security Guardian', 'An observer that keeps watching after JARVIS is closed, and never contains anything without your click.', null,
+        el('p', { className: 'why wrap', textContent: c?.message || 'The Security Guardian daemon is not running (or has not answered yet).' }),
+        el('p', { className: 'why wrap', textContent: 'Chat, voice, tools and memory work the same; only the Security Center is offline. Detection resumes the moment the daemon is back.' }),
+        c?.canInstall ? btn('Enable background monitoring', () => act('security_service_install'), { kind: 'primary', k: 'sec-install', aria: 'Install and start the Security Guardian systemd user unit' }) : null,
+        el('div', { className: 'row-btns' },
+          btn('Try again', () => act('security_refresh'), { k: 'sec-retry' }),
+          btn('Full audit', () => act('security_audit'), { k: 'sec-audit' })),
+        c?.socket ? el('p', { className: 'why wrap sec-mono', textContent: `socket ${c.socket}` }) : null)];
+    }
+
+    const d = c.daemon || {};
+    const catalog = new Map((c.actionsCatalog || []).map((a) => [a.id, a]));
+    const incidents = c.incidents || [];
+    const approvals = c.approvals || [];
+    const open = incidents.filter((i) => i.status === 'open');
+    const policyOn = d.policy === 'active';
+    const counts = d.counts || {};
+    const stateTag = (st) => el('span', { className: `sec-tag state-${st}`, textContent: st });
+
+    if (tab === 'overview') {
+      const incidentRows = open.slice(0, 3).map((i) => el('div', { className: 'setting' },
+        el('span', {}, i.title, el('small', { textContent: `${i.ruleId} · confidence ${i.confidence}/100 · ${i.count}×` })),
+        el('span', { className: 'row-btns' },
+          secTag(i.severity),
+          link('Open', () => { ui.secTab = 'inbox'; act(`security_detail:${i.id}`); }, { k: `sec-open-${i.id}` }))));
+      const approvalRows = approvals.slice(0, 2).map((a) => el('div', { className: 'setting sec-approval' },
+        el('span', {}, `Approve: ${catalog.get(a.actionId)?.label || a.actionId}`,
+          el('small', { textContent: `${a.impact} · expires in ${secLeft(a.expiresAt)}s` })),
+        el('span', { className: 'row-btns' },
+          link('Review', () => { ui.secTab = 'approvals'; render(null, false); }, { k: `sec-review-${a.id}` }),
+          link('Deny', () => act(`security_deny:${a.id}`), { k: `sec-deny-${a.id}`, danger: true }))));
+      return [tabs,
+        group('Guardian daemon', 'A systemd --user service. Closing JARVIS leaves it running; stopping it never disturbs JARVIS.', null,
+          el('div', { className: 'setting' },
+            el('span', {}, policyOn ? 'Containment enabled (approval required)' : 'Observe only',
+              el('small', { textContent: `v${d.version || '?'} · up ${Math.round((d.uptimeMs || 0) / 60000)}m · ${Math.round((d.rssKb || 0) / 1024)} MB RSS · last scan ${secAgo(d.lastScanAt)}${d.dropped ? ` · ${d.dropped} events shed` : ''}` })),
+            el('span', { className: 'row-btns' },
+              secTag(policyOn ? 'high' : 'info'),
+              btn('Scan now', () => act('security_scan'), { k: 'sec-scan' }),
+              btn('Refresh', () => act('security_refresh'), { k: 'sec-refresh' }))),
+          el('p', { className: 'why wrap', textContent: `${counts.events || 0} events · ${counts.incidents_open || 0} open incidents · ${counts.approvals_pending || 0} approvals waiting · ${counts.actions || 0} actions recorded. Store: ${Math.round((d.dbBytes || 0) / 1024)} KB SQLite (WAL), pruned by age and a hard cap.` }),
+          el('div', { className: 'sec-policy' },
+            el('button', { className: 'px btn ghost', type: 'button', textContent: 'Observe only', 'aria-pressed': policyOn ? 'false' : 'true', 'data-k': 'sec-policy-observe', on: { click: () => act('security_policy:observe') } }),
+            el('button', { className: 'px btn ghost', type: 'button', textContent: 'Allow approved actions', 'aria-pressed': policyOn ? 'true' : 'false', 'data-k': 'sec-policy-active', on: { click: () => act('security_policy:active') } })),
+          el('p', { className: 'why wrap', textContent: policyOn
+            ? 'Every action still needs a click, and approvals expire in 120 seconds. Nothing runs when the window closes, the daemon restarts, or the target changes.'
+            : 'Detection and logging still run; no approval can even be created. Switch only when you want the option to contain something.' })),
+        group('Posture audit', 'Read-only checks of this computer: firewall, ports, SELinux, kernel network hardening, DNS and key permissions.', null,
+          el('div', { className: 'setting' },
+            el('span', {}, audit ? `Score ${audit.score}/100 (${String(audit.status).toUpperCase()})` : 'Not audited yet',
+              el('small', { textContent: audit ? `${audit.summary || ''} · checked ${secAgo(audit.checkedAt)}` : 'Runs locally; never reads secret file contents.' })),
+            el('span', { className: 'row-btns' },
+              btn('Full audit', () => act('security_audit'), { k: 'sec-audit' }),
+              btn('Network audit', () => act('network_audit'), { k: 'sec-netaudit' }))),
+          audit?.findings?.length
+            ? el('ul', { className: 'sec-list' }, audit.findings.slice(0, 4).map((f) => el('li', { className: 'sec-row' },
+              secTag(f.severity),
+              el('span', { className: 'sec-row-main' }, el('span', { textContent: f.title }),
+                el('small', { textContent: f.detail || '' })))))
+            : null),
+        group('Sensors', 'What is actually watching, and what is not installed. JARVIS never claims protection it does not have.', null,
+          (c.sensors || []).filter((x) => ['socket', 'proc', 'fim', 'journal'].includes(x.id)).map((x) => el('div', { className: 'setting' },
+            el('span', {}, x.label, el('small', { textContent: x.detail || '' })),
+            el('span', { className: 'row-btns' }, stateTag(x.state), el('small', { textContent: secAgo(x.lastEventAt) }))))),
+        group('Needs you', 'Open incidents and approval cards, newest first.', null,
+          open.length === 0 && approvals.length === 0 ? secEmpty('Nothing open. This is what quiet looks like.') : null,
+          ...incidentRows,
+          ...approvalRows)];
+    }
+
+    if (tab === 'activity') {
+      const events = c.events || [];
+      const rows = events.map((e) => el('div', { className: 'sec-row' },
+        el('span', { className: 'sec-when', textContent: secAgo(e.ts) }),
+        secTag(e.severity),
+        el('span', { className: 'sec-row-main' },
+          el('span', { className: 'sec-mono', textContent: `${e.source} · ${e.type}` }),
+          el('small', { textContent: [e.process ? `${e.process.comm || e.process.exe} (pid ${e.process.pid})` : '', e.network ? `${e.network.proto} ${e.network.local} → ${e.network.remote}` : ''].filter(Boolean).join(' · ') }),
+          secEvidence(e.evidence))));
+      return [tabs,
+        group('Live activity', `The latest ${events.length} events the daemon kept (it sheds the oldest first). Each one is data: names and paths are clipped.`, null,
+          events.length ? el('div', { className: 'sec-table' }, rows) : secEmpty('No events yet.'))];
+    }
+
+    if (tab === 'network') {
+      const n = c.network;
+      const listeners = n?.listeners || [];
+      const connections = n?.connections || [];
+      const listenerRows = listeners.map((l) => el('div', { className: 'sec-row' },
+        secTag(l.exposed ? 'medium' : 'info'),
+        el('span', { className: 'sec-row-main sec-mono', textContent: `${l.proto} ${l.state} ${l.local} → ${l.peer}` }),
+        el('small', { textContent: [l.process ? `${l.process} (pid ${l.pid})` : 'process not visible', l.exposed ? 'all interfaces' : 'local only'].filter(Boolean).join(' · ') })));
+      const connectionRows = connections.map((x) => el('div', { className: 'sec-row sec-mono', textContent: `${x.proto} ${x.local} → ${x.peer}${x.process ? ` · ${x.process}` : ''}` }));
+      return [tabs,
+        group('Sockets now', n
+          ? `Read-only snapshot taken ${secAgo(n.takenAt)}; ${listeners.length} listeners, ${connections.length} established connections, ${n.processes || 0} processes.`
+          : 'No snapshot yet: the daemon has not finished a scan.', null,
+          el('div', { className: 'row-btns' },
+            btn('Scan now', () => act('security_scan'), { k: 'sec-scan' }),
+            btn('Network audit', () => act('network_audit'), { k: 'sec-netaudit' })),
+          listeners.length ? el('div', { className: 'sec-table' }, listenerRows) : secEmpty('No listeners reported.'),
+          connections.length
+            ? el('details', { className: 'sec-evidence' },
+              el('summary', { textContent: `Established connections (${connections.length})` }),
+              el('div', {}, connectionRows))
+            : null)];
+    }
+
+    if (tab === 'inbox') {
+      const detail = c.detail;
+      const detailIncident = detail?.incident || null;
+      const actionsFor = (ruleId) => {
+        const ids = String(ruleId || '').startsWith('fim.') ? ['quarantine_file', 'scan_file']
+          : String(ruleId || '').startsWith('network.') ? ['block_connection', 'terminate_process', 'suspend_process']
+            : String(ruleId || '').startsWith('listener.') ? ['suspend_process', 'terminate_process']
+              : String(ruleId || '').startsWith('process.') ? ['suspend_process', 'terminate_process'] : [];
+        return ids.filter((id) => catalog.has(id));
+      };
+      return [tabs,
+        group('Threat inbox', 'Deterministic findings, newest first. Severity is how bad it would be; confidence is how sure the evidence is.', null,
+          incidents.length ? incidents.map((i) => el('div', { className: 'sec-row' },
+            el('span', { className: 'sec-when', textContent: secAgo(i.lastTs) }),
+            secTag(i.severity),
+            el('span', { className: 'sec-row-main' },
+              el('span', { textContent: i.title }),
+              el('small', { textContent: `${i.ruleId} · confidence ${i.confidence}/100 · seen ${i.count}× · ${i.status}` })),
+            el('span', { className: 'row-btns' },
+              link(detail?.incidentId === i.id ? 'Close' : 'Open', () => act(`security_detail:${detail?.incidentId === i.id ? '' : i.id}`), { k: `sec-detail-${i.id}` }),
+              i.status === 'open' ? link('Analyze', () => act(`security_analyze:${i.id}`), { k: `sec-analyze-${i.id}`, aria: 'Ask the on-demand analyst to read this incident' }) : null,
+              i.status === 'open' ? link('Ack', () => act(`security_incident_status:${i.id}:acknowledged`), { k: `sec-ack-${i.id}` }) : null))) : secEmpty('No incidents. A quiet machine writes very little.'),
+          detailIncident && detailIncident.id ? el('div', { className: 'sec-detail' },
+            el('h2', { textContent: detailIncident.title }),
+            el('p', { className: 'why wrap', textContent: detailIncident.summary }),
+            el('div', { className: 'row-btns' },
+              el('small', { textContent: `${detailIncident.rule_id || detailIncident.ruleId} · ${detailIncident.evidence_ids?.length || 0} evidence item(s)` }),
+              link('Close', () => act('security_detail:'), { k: 'sec-detail-close' })),
+            detailIncident.analysis ? el('div', { className: 'sec-analysis' },
+              el('p', { className: 'why wrap', textContent: `Analyst (${detailIncident.analysis.model || 'model'}): ${detailIncident.analysis.summary}` }),
+              el('p', { className: 'why wrap', textContent: `Severity ${detailIncident.analysis.severity}, confidence ${Math.round((detailIncident.analysis.confidence || 0) * 100)}%.` }),
+              detailIncident.analysis.uncertainties?.length ? el('ul', { className: 'sec-list' }, detailIncident.analysis.uncertainties.map((u) => el('li', { textContent: `Uncertain: ${u}` }))) : null,
+              (detailIncident.analysis.recommended_actions || []).map((a) => el('div', { className: 'setting' },
+                el('span', {}, catalog.get(a.action_id)?.label || a.action_id, el('small', { textContent: a.why || 'Suggested by the analyst; it cannot run it.' })),
+                el('span', { className: 'row-btns' }, btn('Ask to approve', () => act(`security_action:${detailIncident.id}:${a.action_id}`), { k: `sec-req-${a.action_id}`, aria: 'Create a single-use approval card for this action' }))))) : null,
+            el('p', { className: 'why small', textContent: 'Observed facts are the evidence below; the analyst is a reading of them, not a decision.' }),
+            (detail.evidence || []).map((e) => el('div', { className: 'sec-row' },
+              el('span', { className: 'sec-when', textContent: secAgo(e.timestamp) }),
+              secTag(e.severity),
+              el('span', { className: 'sec-row-main' },
+                el('span', { className: 'sec-mono', textContent: `${e.source} · ${e.event_type}` }),
+                el('small', { textContent: e.process ? `${e.process.comm || e.process.exe} (pid ${e.process.pid}, start ${e.process.start_time})` : '' }),
+                secEvidence(e.evidence)))),
+            actionsFor(detailIncident.rule_id || detailIncident.ruleId).length ? el('div', { className: 'row-btns' },
+              el('small', { textContent: 'Containment (each opens an approval card):' }),
+              actionsFor(detailIncident.rule_id || detailIncident.ruleId).map((id) => btn(catalog.get(id)?.label || id, () => act(`security_action:${detailIncident.id}:${id}`), { k: `sec-act-${id}` }))) : el('p', { className: 'why wrap', textContent: 'This finding has no typed target to contain, so no action is offered.' })) : null)];
+    }
+
+    if (tab === 'approvals') {
+      return [tabs,
+        group('Approval Center', 'One card per action, single use, 120 seconds. Closing this window, a target change, or the timeout cancels it without running anything.', null,
+          approvals.length ? approvals.map((a) => {
+            const armed = ui.secArm === a.id;
+            const confirm = a.confirmRequired;
+            return el('div', { className: 'sec-card sec-approval' },
+              el('div', { className: 'sec-row-main' },
+                el('span', { className: 'sec-mono', textContent: catalog.get(a.actionId)?.label || a.actionId }),
+                el('small', { textContent: a.impact || '' }),
+                el('small', { className: 'sec-when', textContent: `target ${a.target?.kind || '?'} · ${a.target?.path || a.target?.exe || a.target?.remote || a.target?.pid || ''} · expires in ${secLeft(a.expiresAt)}s` }),
+                a.reason ? el('small', { textContent: `why: ${a.reason}` }) : null),
+              el('div', { className: 'row-btns' },
+                confirm && !armed ? btn('Review', () => { ui.secArm = a.id; render(null, false); }, { k: `sec-arm-${a.id}` })
+                  : btn(confirm ? 'Confirm — cannot be undone' : 'Approve once', () => act(`security_approve:${a.id}`), { kind: 'primary', k: `sec-approve-${a.id}` }),
+                link('Deny', () => act(`security_deny:${a.id}`), { k: `sec-deny-${a.id}`, danger: true })));
+          }) : secEmpty('No approvals waiting. Nothing can run without one of these cards, so this is the safe state.'),
+          el('p', { className: 'why wrap', textContent: 'The proof that authorizes an action never leaves the daemon: this page only carries the approval id.' }))];
+    }
+
+    if (tab === 'sensors') {
+      return [tabs,
+        group('Sensor health', 'Live means it reported in the last minute; degraded means it stopped; unavailable means it is not installed and JARVIS does not pretend it is.', null,
+          (c.sensors || []).map((x) => el('div', { className: 'setting' },
+            el('span', {}, x.label, el('small', { textContent: x.detail || '' })),
+            el('span', { className: 'row-btns' }, stateTag(x.state), el('small', { textContent: `last ${secAgo(x.lastEventAt)}${x.dropped ? ` · ${x.dropped} shed` : ''}` })))),
+          (c.plannedActions || []).length ? el('p', { className: 'why wrap', textContent: `Planned, not faked: ${(c.plannedActions || []).map((p) => p.id).join(', ')} wait on their own adapters.` }) : null)];
+    }
+
+    // audit
+    return [tabs,
+      group('Audit history', 'Every approval, execution and rollback, with what it touched. Reversible actions keep their rollback here.', null,
+        (c.records || []).length ? (c.records || []).map((r) => el('div', { className: 'sec-row' },
+          el('span', { className: 'sec-when', textContent: secAgo(r.ts) }),
+          el('span', { className: 'sec-row-main' },
+            el('span', { className: 'sec-mono', textContent: `${r.actionId} · ${r.result}${r.rolledBack ? ' · rolled back' : ''}` }),
+            el('small', { textContent: r.detail || '' })),
+          el('span', { className: 'row-btns' }, r.canRollback ? btn('Roll back', () => act(`security_rollback:${r.id}`), { k: `sec-rollback-${r.id}` }) : el('small', { textContent: r.rolledBack ? 'undone' : 'irreversible' })))) : secEmpty('No actions have run.'),
+        (c.audit || []).map((a) => el('div', { className: 'sec-row' },
+          el('span', { className: 'sec-when', textContent: secAgo(a.ts) }),
+          el('span', { className: 'sec-row-main' },
+            el('span', { className: 'sec-mono', textContent: `${a.actor} · ${a.action} · ${a.result}` }),
+            el('small', { textContent: `${a.target || ''}${a.detail ? ` — ${a.detail}` : ''}` })))))];
+  }
+
+  const PANES = { home, memory, security: securityPage, model: modelPage, appearance: appearancePage, voice: voicePage, behavior: behaviorPage, connections: connectionsPage, about: aboutPage, whatsnew: whatsNewPage };
   // focusKey: what to focus after (a data-k, or an element id); otherwise whatever had focus keeps it.
   function render(focusKey, animate = false, refocus = true) {
     if (!state) return;
@@ -1629,11 +1895,12 @@
   });
   window.__panelOpen = (fromBottom = false) => {
     body.classList.remove('shut', 'shutting', 'opening');
+    wakeLoop();
     // The Roamie switches on with the panel, and waves if it's been a while.
     makeAvatar();
     if (avatar) { avatar.kit.vanish(null, true); setTimeout(() => { avatar.appear(); if (Date.now() - seen.opened > 10 * 60e3) setTimeout(() => avatar.act('wave'), 500); seen.opened = Date.now(); }, REDUCED.matches ? 0 : 120); }
     body.classList.toggle('from-bottom', !!fromBottom);
-    if (REDUCED.matches) return render(null, false);
+    if (REDUCED.matches || window.Roamie?.ecoMode) return render(null, false);
     void body.offsetWidth;
     body.classList.add('opening');
     render(null, true);
@@ -1662,7 +1929,12 @@
     if (m.kind === 'state') {
       const first = !state; state = m.state;
       // The saved theme, applied on the panel's own tiles (theme.js validates it; a bad one leaves the last good one).
+      if (typeof m.state.ecoMode === 'boolean') {
+        if (window.Roamie) window.Roamie.ecoMode = m.state.ecoMode;
+        document.documentElement.classList.toggle('eco', m.state.ecoMode);
+      }
       if (m.state.theme) window.Roamie?.theme?.apply(m.state.theme, { silent: true });
+      syncPanelTheme();
       if (ui.arm && !document.querySelector(`[data-k="${CSS.escape(ui.arm)}"]`)) ui.arm = null;
       render(null, first);
       if (m.state.tab) show(m.state.tab, true); // opened for a reason (asked with nothing signed in: the Model page)
@@ -1693,23 +1965,12 @@
   // before this script has run).
   window.__panelOpen();
 
-  // Sync the panel's surface colors to the shared theme palette (same tokens live-call.js uses:
-  // --acc, --mid, --text, --dim, --line-hot, --glass, --edge). Applied once at boot and live on theme change.
+  // Sync the panel's surface colors to the shared theme palette across :root and #frame so every element harmonizes.
   const syncPanelTheme = () => {
     const pal = window.Roamie?.theme?.palette;
-    if (!pal || !body) return;
-    body.style.setProperty('--acc', pal.ACC);
-    body.style.setProperty('--accent', pal.ACC);
-    body.style.setProperty('--mid', pal.MID);
-    body.style.setProperty('--line-hi', pal.MID);
-    body.style.setProperty('--text', pal.TEXT);
-    body.style.setProperty('--ink', pal.TEXT);
-    body.style.setProperty('--dim', pal.DIM);
-    body.style.setProperty('--ink-3', pal.DIM);
-    body.style.setProperty('--line-hot', pal.HOT || pal.ACC);
-    body.style.setProperty('--glass', pal.GLASS);
-    body.style.setProperty('--deep', pal.DEEP);
-    body.style.setProperty('--edge', pal.EDGE);
+    if (!pal) return;
+    window.Roamie?.theme?.applyToRoot?.(document.documentElement, pal);
+    if (body) window.Roamie?.theme?.applyToRoot?.(body, pal);
   };
   syncPanelTheme();
   window.Roamie?.theme?.on?.(syncPanelTheme);
@@ -1821,6 +2082,110 @@
       engine: { ok: false, reason: 'engine', message: "VoiceStudio's voice engine isn't ready (CosyVoice): not installed. Pick or install an engine in VoiceStudio, then press Check again." },
     };
     if (q.has('studio')) Object.assign(s, { tts: 'voicestudio', studio: STUDIO[q.get('studio')] ?? STUDIO.on });
+    // ?tab=security: the Security Center with sample data (two incidents, one approval card, one rollback-able action,
+    // one executed block). Read-only preview: the buttons say what they would ask the daemon for.
+    const secEvent = (id, ts, source, type, severity, extra = {}) => ({ id, ts, source, type, severity, process: null, network: null, evidence: null, ...extra });
+    const secSensor = (id, label, state, detail, lastEventAt, dropped = 0) => ({ id, label, state, detail, lastEventAt, dropped });
+    const secIncident = (id, ruleId, title, summary, severity, confidence, count, ageMs, analysis = null) => ({
+      id, ruleId, title, summary, severity, confidence, status: 'open', count, firstTs: at - ageMs, lastTs: at - ageMs / 7, analysis });
+    const sampleDetail = {
+      incidentId: 'inc_fim_1',
+      incident: {
+        id: 'inc_fim_1', rule_id: 'fim.key', title: 'authorized_keys changed',
+        summary: '~/.ssh/authorized_keys was modified by an editor (pid 39880), three minutes after a sudo session started.',
+        severity: 'medium', confidence: 66, status: 'open', count: 1, evidence_ids: ['ev_1', 'ev_2'],
+        analysis: { summary: 'A key was added to authorized_keys by a local editor. That is either you enrolling another machine or someone granting themselves access; nothing here proves which.', severity: 'medium', confidence: 0.66, uncertainties: ['No command line was available.', 'The editor could be yours or one started by something else.'], recommended_actions: [{ action_id: 'quarantine_file', why: 'Moves the file aside intact; restorable from Audit History.' }], model: 'claude-haiku-5-5' },
+      },
+      evidence: [
+        { timestamp: at - 9 * 60e3, source: 'fim', event_type: 'file.modified', severity: 'medium', process: { pid: 39880, comm: 'kate', exe: '/usr/bin/kate', start_time: 908123 },
+          evidence: { path: '/home/shadow/.ssh/authorized_keys', sha256: '3f9c…', mode: '0600', size: 742 } },
+        { timestamp: at - 12 * 60e3, source: 'journal', event_type: 'auth.sudo', severity: 'info', process: { pid: 39870, comm: 'sudo', exe: '/usr/bin/sudo', start_time: 907980 },
+          evidence: { line: 'shadow : TTY=pts/1 ; PWD=/home/shadow ; USER=root ; COMMAND=/usr/bin/dnf upgrade' } },
+      ],
+    };
+    s.security = {
+      strictPrivacyMode: true, guardianOn: true, alerts: [],
+      lastAudit: {
+        score: 78, status: 'warn', checkedAt: at - 4 * 60e3,
+        summary: 'Firewall on. SSH is reachable from every interface; two key files are group-readable.',
+        findings: [
+          { severity: 'medium', title: 'sshd listens on 0.0.0.0:22', detail: 'Reachable from every interface. Restrict it if you do not need remote login.' },
+          { severity: 'low', title: '~/.ssh/id_ed25519 is group-readable', detail: 'chmod 600 keeps other accounts on this computer out of it.' },
+          { severity: 'info', title: 'DNS uses the provider default', detail: 'systemd-resolved takes the DHCP resolvers; no encrypted DNS is configured.' },
+        ],
+      },
+      center: {
+        ok: true, canInstall: false, socket: '/run/user/1000/ai.jarvis.v2/security/guardian.sock',
+        daemon: {
+          version: '0.1.0', state: 'live', uptimeMs: 3 * 3600e3 + 12 * 60e3, rssKb: 41_200, dbBytes: 1_540_096,
+          policy: 'active', dropped: 3, lastScanAt: at - 8e3,
+          counts: { events: 812, incidents_open: 2, approvals_pending: 1, actions: 3 },
+        },
+        sensors: [
+          secSensor('socket', 'Sockets and listeners', 'live', 'ss -tunap: exposed listeners, risky ports, outbound connections', at - 8e3),
+          secSensor('proc', 'Processes', 'live', 'procfs scan for tunnel and sniffer tools (nc, socat, nmap, chisel, ngrok)', at - 8e3, 2),
+          secSensor('fim', 'Key files', 'live', 'hashes ~/.ssh, ~/.gg, ~/.gnupg, autostart and /etc/sudoers (60 s, 32 MiB budget)', at - 46e3),
+          secSensor('journal', 'Authentication log', 'live', 'journalctl: sudo, pkexec, polkit, sshd, logind (read-only)', at - 31e3),
+          secSensor('opensnitch', 'OpenSnitch', 'unavailable', 'not running — JARVIS does not install it and does not claim it', 0),
+          secSensor('falco', 'Falco', 'unavailable', 'not running — its events would arrive through /v1/ingest', 0),
+          secSensor('wazuh', 'Wazuh agent', 'unavailable', 'not running', 0),
+          secSensor('crowdsec', 'CrowdSec', 'unavailable', 'not running', 0),
+        ],
+        actionsCatalog: [
+          { id: 'suspend_process', label: 'Suspend process', confirm: false, privileged: false },
+          { id: 'resume_process', label: 'Resume process', confirm: false, privileged: false },
+          { id: 'terminate_process', label: 'End process', confirm: true, privileged: false },
+          { id: 'quarantine_file', label: 'Quarantine file', confirm: false, privileged: false },
+          { id: 'restore_file', label: 'Restore file', confirm: false, privileged: false },
+          { id: 'scan_file', label: 'Scan file', confirm: false, privileged: false },
+          { id: 'block_connection', label: 'Block connection', confirm: false, privileged: true },
+        ],
+        plannedActions: [{ id: 'allow_connection_once' }, { id: 'block_application' }],
+        incidents: [
+          secIncident('inc_net_1', 'network.outbound_suspicious', 'Connection to a known C2 port',
+            'curl (pid 40211) opened 203.0.113.9:4444 while no browser or editor was in front. That port belongs to common C2 frameworks.', 'high', 72, 2, 14 * 60e3),
+          secIncident('inc_fim_1', 'fim.key', 'authorized_keys changed',
+            '~/.ssh/authorized_keys was modified by an editor (pid 39880), three minutes after a sudo session started.', 'medium', 66, 1, 9 * 60e3, sampleDetail.incident.analysis),
+        ],
+        approvals: [{
+          id: 'apr_1', actionId: 'block_connection',
+          impact: 'Drops traffic to 203.0.113.9:4444 with a temporary nftables rule. Removable in one click.',
+          expiresAt: at + 74e3, createdAt: at - 40e3, target: { kind: 'connection', remote: '203.0.113.9', port: 4444 },
+          confirmRequired: false, reason: 'Connection to a known C2 port',
+        }],
+        events: [
+          secEvent('ev_1', at - 8e3, 'socket', 'listener.open', 'medium', { network: { proto: 'tcp', local: '0.0.0.0:8080', remote: '', port: 8080 }, evidence: { address: '0.0.0.0:8080', exposure: 'all interfaces' } }),
+          secEvent('ev_2', at - 9e3, 'fim', 'file.modified', 'medium', { process: { pid: 39880, comm: 'kate', exe: '/usr/bin/kate', start_time: 908123 }, evidence: { path: '/home/shadow/.ssh/authorized_keys', mode: '0600', sha256: '3f9c…' } }),
+          secEvent('ev_3', at - 31e3, 'journal', 'auth.sudo', 'info', { process: { pid: 39870, comm: 'sudo', exe: '/usr/bin/sudo', start_time: 907980 }, evidence: { line: 'shadow : TTY=pts/1 ; USER=root ; COMMAND=/usr/bin/dnf upgrade' } }),
+          secEvent('ev_4', at - 2 * 60e3, 'socket', 'network.outbound_suspicious', 'high', { process: { pid: 40211, comm: 'curl', exe: '/usr/bin/curl', start_time: 908455 }, network: { proto: 'tcp', local: '192.168.1.24:51222', remote: '203.0.113.9:4444', port: 4444 } }),
+          secEvent('ev_5', at - 6 * 60e3, 'proc', 'process.watchtool', 'info', { process: { pid: 40190, comm: 'nc', exe: '/usr/bin/nc', start_time: 908401 }, evidence: { argv: 'nc -lvnp 9001' } }),
+        ],
+        audit: [
+          { id: 'au_4', ts: at - 40e3, actor: 'user', action: 'approval.requested', target: 'connection 203.0.113.9:4444', result: 'pending', detail: 'block_connection' },
+          { id: 'au_3', ts: at - 2 * 60e3, actor: 'rule', action: 'incident.opened', target: 'network.outbound_suspicious', result: 'ok', detail: 'pid 40211 curl' },
+          { id: 'au_2', ts: at - 8 * 60e3, actor: 'daemon', action: 'policy.set', target: 'containment mode', result: 'active', detail: '' },
+          { id: 'au_1', ts: at - 3 * 3600e3, actor: 'daemon', action: 'service.start', target: 'jarvis-securityd', result: 'ok', detail: 'systemd --user' },
+        ],
+        records: [
+          { id: 'rec_2', ts: at - 26 * 60e3, actionId: 'block_connection', result: 'executed', detail: 'inet jarvis_guardian: drop ip daddr 203.0.113.9 tcp dport 4444', target: { kind: 'connection', remote: '203.0.113.9', port: 4444 }, canRollback: true, rolledBack: false },
+          { id: 'rec_1', ts: at - 52 * 60e3, actionId: 'quarantine_file', result: 'executed', detail: 'moved to quarantine/2026-12-08/authorized_keys.bak', target: { kind: 'file', path: '/home/shadow/.ssh/authorized_keys' }, canRollback: false, rolledBack: true },
+          { id: 'rec_0', ts: at - 71 * 60e3, actionId: 'terminate_process', result: 'executed', detail: 'signal 15 to pid 40190 (nc)', target: { kind: 'process', pid: 40190, start_time: 908401, exe: '/usr/bin/nc' }, canRollback: false, rolledBack: false },
+        ],
+        network: {
+          takenAt: at - 9e3, processes: 214,
+          listeners: [
+            { proto: 'tcp', state: 'LISTEN', local: '0.0.0.0:22', peer: '', process: 'sshd', pid: 1188 },
+            { proto: 'tcp', state: 'LISTEN', local: '127.0.0.1:631', peer: '', process: 'cupsd', pid: 1420 },
+            { proto: 'tcp', state: 'LISTEN', local: '0.0.0.0:8080', peer: '', process: 'python3', pid: 39881 },
+          ],
+          connections: [
+            { proto: 'tcp', local: '192.168.1.24:51222', peer: '203.0.113.9:4444', process: 'curl (pid 40211)' },
+            { proto: 'tcp', local: '192.168.1.24:49880', peer: '140.82.121.4:443', process: 'git (pid 39770)' },
+          ],
+        },
+        detail: null,
+      },
+    };
     // The Arabic picker appears where the service has voices to pick (Gemini's, VoiceStudio's saved ones).
     if (s.tts === 'gemini') Object.assign(s.arabic, { voices: s.geminiVoices, note: 'Gemini speaks Standard Arabic and picks the language from the text.' });
     if (s.tts === 'voicestudio') Object.assign(s.arabic, { voices: s.studio?.voices ?? [], note: 'OmniVoice lists Standard Arabic.' });
@@ -1852,6 +2217,14 @@
       // A key picked or cleared replaces a refused one, so the row unlocks (the sidekick clears its error the same way).
       if (id.startsWith('talkkey:')) { s.voice.talkKey = id.slice(8); s.voice.talkError = ''; Object.assign(s.voice, talkNow()); setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (id.startsWith('look:')) { s.look = id.slice(5); s.name = s.looks.find(([v]) => v === s.look)?.[1] ?? s.name; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
+      // Security: opening an incident shows the same detail card the sidecar sends (sample evidence, read-only).
+      if (id === 'security_detail:' || id === 'security_detail') { s.security.center.detail = null; setTimeout(() => window.__panel({ kind: 'state', state: s }), 60); }
+      if (id.startsWith('security_detail:')) {
+        const incidentId = id.slice('security_detail:'.length);
+        s.security.center.detail = { ...sampleDetail, incidentId, incident: { ...sampleDetail.incident, id: incidentId } };
+        ui.secTab = 'inbox';
+        setTimeout(() => window.__panel({ kind: 'state', state: s }), 60);
+      }
       // Hearing: the sidecar keeps the on-device model when Gemini has no key, and saving a key turns Gemini on.
       if (id === 'hearing:gemini' || id === 'hearing:local') {
         if (id === 'hearing:local' || s.hearing.key) s.hearing.provider = id.slice(8);

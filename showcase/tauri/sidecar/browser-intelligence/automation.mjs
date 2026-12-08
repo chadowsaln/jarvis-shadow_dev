@@ -6,13 +6,19 @@ import path from 'node:path';
 import os from 'node:os';
 
 export const CANDIDATE_BROWSERS = Object.freeze([
+  process.env.JARVIS_CHROMIUM,
   '/usr/bin/chromium-browser',
   '/usr/bin/chromium',
   '/usr/bin/google-chrome',
   '/usr/bin/google-chrome-stable',
   '/usr/bin/brave-browser',
+  '/usr/bin/brave-browser-stable',
+  '/usr/bin/brave-browser-beta',
+  '/usr/bin/brave-browser-nightly',
+  '/usr/bin/microsoft-edge',
+  '/usr/bin/vivaldi',
   '/snap/bin/chromium',
-]);
+].filter(Boolean));
 
 export function findBrowserExecutable() {
   for (const bin of CANDIDATE_BROWSERS) {

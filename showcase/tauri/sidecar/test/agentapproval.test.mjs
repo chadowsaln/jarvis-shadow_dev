@@ -378,13 +378,13 @@ const press = (request, decision, now = Date.now()) => answerFor(request, decisi
   const readOnlyApps = apps ? ['find_app', 'list_apps', 'running_apps', 'system_status'] : [];
   const readOnlyMemory = ['memory_list', 'memory_search', 'memory_semantic_search'];
   const mutatingApps = apps ? ['launch_app'] : [];
-  const mutatingMemory = ['memory_delete', 'memory_save', 'memory_update'];
+  const mutatingMemory = ['memory_delete', 'memory_save', 'memory_update', 'skill_save'];
   // Exa research spends money per run, so it is observe-level but asks before every run.
   const observeAsk = [...(apps ? ['screen_capture', 'screen_ocr'] : []), 'browser_read_respan_authenticated', 'exa_research'];
   const readOnly = [...readOnlyFile, ...readOnlyApps, ...readOnlyBrowser, ...readOnlyMemory], mutating = [...mutatingFile, ...mutatingApps, ...mutatingMemory];
   // Batch 1: the reviewed set is the whole tool list. Every tool here declares its level, so nothing is dropped -
   // a tool the chat can see must be one the executor can authorise, and a missing line here is a regression.
-  const desktop = ['draw', 'make_plan', 'morse_practice', 'open', 'plan_steps', 'pomodoro', 'security_audit_system', 'security_check_url', 'security_scan_secrets', 'see_photo', 'set_appearance', 'show_list', 'skill_list', 'take_screenshot', 'web_fetch', 'web_search'];
+  const desktop = ['draw', 'make_plan', 'morse_practice', 'open', 'plan_steps', 'pomodoro', 'security_audit_system', 'security_check_url', 'security_network_audit', 'security_scan_secrets', 'see_photo', 'set_appearance', 'show_list', 'skill_list', 'take_screenshot', 'web_fetch', 'web_search'];
   const memoryWrites = ['remember_commitment', 'update_commitment', 'forget_fact'];
   const shell = ['run_command', 'run_diagnostic', 'list_commitments'];
   const nativeHands = process.platform === 'darwin' || process.env.ROAMIES_HANDS ? ['act_in_app', 'list_windows', 'read_window'] : [];
@@ -392,7 +392,7 @@ const press = (request, decision, now = Date.now()) => answerFor(request, decisi
   // Batch 2-5: the desktop adapter tools. Reading windows/monitors/clipboard observes; clicking, typing, dragging,
   // scrolling and window control are actions within the default grant; quitting an app, deleting files, killing processes
   // or running skills are sensitive and ask.
-  const readOnlyDesktop = ['clipboard_read', 'monitors', 'process_list', 'scheduled_tasks_list', 'screen_look', 'window_list'];
+  const readOnlyDesktop = ['clipboard_read', 'monitors', 'proactive_suggestions', 'process_list', 'scheduled_tasks_list', 'screen_look', 'window_list'];
   const trustedDesktop = ['cancel_scheduled_task', 'clipboard_write', 'desktop_click', 'desktop_drag', 'desktop_key', 'desktop_type', 'execute_plan', 'schedule_task', 'volume_control', 'window_control'];
   const assistDesktop = ['desktop_scroll'];
   const sensitiveDesktop = ['app_quit', 'delete_file', 'process_kill', 'skill_run'];

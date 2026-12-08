@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <title>JARVIS V2</title>
 <link rel="stylesheet" href="../onboarding/onboarding.css">
-<link rel="stylesheet" href="panel.css?v=8">
+<link rel="stylesheet" href="panel.css?v=10">
 </head>
 <body>
 <div class="frame shut" id="frame">
@@ -34,6 +34,7 @@
     <ul class="nav">
       <li><button class="px navi" type="button" id="nav-home" data-page="home" aria-controls="pane-home" aria-current="page">Home<span class="dot" aria-hidden="true"></span></button></li>
       <li><button class="px navi" type="button" id="nav-memory" data-page="memory" aria-controls="pane-memory">Memory<span class="dot" aria-hidden="true"></span></button></li>
+      <li><button class="px navi" type="button" id="nav-security" data-page="security" aria-controls="pane-security">Security<span class="dot" aria-hidden="true"></span></button></li>
     </ul>
     <p class="side-label" id="side-settings">Settings</p>
     <ul class="nav" aria-labelledby="side-settings">
@@ -49,6 +50,7 @@
   <main class="body">
     <section class="pane" id="pane-home" aria-labelledby="nav-home"></section>
     <section class="pane" id="pane-memory" aria-labelledby="nav-memory" hidden></section>
+    <section class="pane" id="pane-security" aria-labelledby="nav-security" hidden></section>
     <section class="pane" id="pane-model" aria-labelledby="nav-model" hidden></section>
     <section class="pane" id="pane-appearance" aria-labelledby="nav-appearance" hidden></section>
     <section class="pane" id="pane-voice" aria-labelledby="nav-voice" hidden></section>
@@ -73,6 +75,6 @@
 <script src="../roamies/hybrid3d.js?v=7"></script>
 <script src="../roamies/hybrid.js?v=7"></script>
 <script src="../roamies/10-dither.js?v=6"></script>
-<script src="panel.js?v=17"></script>
+<script src="panel.js?v=19"></script>
 </body>
 </html>

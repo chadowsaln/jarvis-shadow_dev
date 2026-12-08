@@ -13,6 +13,8 @@
   if (Roamie.agentHome) Roamie.agentHome.send = send;
   // Live Screen Call HUD (live-call.js): Mute, Pause Screen, End Call go to the sidecar.
   if (Roamie.liveCall) Roamie.liveCall.send = send;
+  // Voice Control HUD (voice-hud.js): mode toggles, Undo, and Esc dismiss go to the sidecar.
+  if (Roamie.voiceHud) Roamie.voiceHud.send = send;
   window.__roamieClick = (x, y) => Roamie.ink?.click(x, y);
 
   window.__roamieSafe = (s) => Roamie.setSafe?.(s);
@@ -51,7 +53,7 @@
     cursor = [x, y];
     Roamie.ink?.ptr(x, y);
     Roamie.askBar?.ptr(x, y);
-    const h = Roamie.ptr(x, y, t) || !!Roamie.liveCallHit?.(x, y);
+    const h = Roamie.ptr(x, y, t) || !!Roamie.liveCallHit?.(x, y) || !!Roamie.voiceHudHit?.(x, y);
     setHot(h && !handsBusy && !Roamie.game);
   };
   // macOS: a fullscreen game is in front (fullscreen.rs). It holds the cursor, so every click is its own and the
@@ -75,6 +77,7 @@
       if (bar) grown(bar);
       const live = Roamie.liveCallRect?.();
       if (live) grown(live);
+      for (const r of Roamie.voiceHudRects?.() ?? []) grown(r);
       for (const r of Roamie.homeRects?.() ?? []) grown(r);
       // Sampled a little past the canvas: hit areas can reach beyond what's drawn.
       const box = Roamie.hitBox();
@@ -85,10 +88,20 @@
       sent = key; sentAt = now;
       invoke('set_hit_rects', { rects }).catch(() => { sent = ''; });
     };
-    refreshHitRects = () => pushHitRects(true);
-    setInterval(() => pushHitRects(false), 120);
+    let hitAt = 0;
+    const tickHitRects = () => {
+      if (document.hidden) return;
+      const now = performance.now();
+      const gap = Roamie.ecoMode ? 400 : 220;
+      if (now - hitAt < gap) return;
+      hitAt = now;
+      pushHitRects(false);
+    };
+    refreshHitRects = () => { hitAt = performance.now(); pushHitRects(true); };
+    setInterval(tickHitRects, 200);
   }
   if (Roamie.liveCall) Roamie.liveCall.onLayoutChange = refreshHitRects;
+  if (Roamie.voiceHud) Roamie.voiceHud.onLayoutChange = refreshHitRects;
 
   let agent = null;
   const getAgent = () => (agent ??= Roamie.tiles?.find((t) => t.creature?.agent)?.creature.agent ?? null);
@@ -465,6 +478,11 @@
     if (m.kind === 'speech') { Roamie.voiceOut?.handle(m); return; } // plays on, even while it changes screens
     if (held) { held.q.push(m); return; }
     if (m.kind === 'sound') { if (Roamie.sfx) Roamie.sfx.enabled = m.on; return; }
+    if (m.kind === 'eco') {
+      Roamie.ecoMode = !!m.on;
+      document.documentElement.classList.toggle('eco', !!m.on);
+      return;
+    }
     // The AI provider's own state (the shell keeps its lifecycle separate): offline only when there is no model at all.
     if (m.kind === 'provider') { Roamie.orb?.event({ type: 'provider', status: m.status, offline: !!m.offline }); return; }
     if (m.kind === 'size') { for (const t of Roamie.tiles ?? []) t.creature.setForm?.(m.size); return; }
@@ -492,6 +510,10 @@
       } else if (m.type === 'error') {
         Roamie.orb?.event({ type: 'failure', reason: m.message });
       }
+      return;
+    }
+    if (m.kind === 'voice_mode' || m.kind === 'voice_overlay' || m.kind === 'voice_toast') {
+      Roamie.voiceHud?.onMessage(m);
       return;
     }
     if (!getAgent()) return;
@@ -527,7 +549,7 @@
     else if (m.kind === 'ask') openAsk(m);
     else if (m.kind === 'cancel_ask') { if (ask?.id === m.id) { ask.id = null; finishAsk(null); } }
     else if (m.kind === 'agent') onAgent(m.e);
-    else if (m.kind === 'voice') onVoice(m);
+    else if (m.kind === 'voice') { Roamie.voiceHud?.onMessage(m); onVoice(m); }
     else if (m.kind === 'list') Roamie.ink?.reminders(m);
   };
 
@@ -538,9 +560,10 @@
   // way out once the Roamie has gone). Cards left on screen have their own close button and don't hold Esc. The
   // reminders card does while it shows (it goes by itself in a few seconds).
   // A voice turn counts too: on macOS the sidekick steps away while the mic is on and until the answer shows.
-  const up = () => !!(getAgent()?.visible || ask || Roamie.panel?.isOpen || Roamie.ink?.playing || Roamie.ink?.loose || Roamie.ink?.reminding || hearing || waveTurn || Roamie.voiceOut?.playing() || Roamie.liveCall?.isActive);
+  const up = () => !!(getAgent()?.visible || ask || Roamie.panel?.isOpen || Roamie.ink?.playing || Roamie.ink?.loose || Roamie.ink?.reminding || hearing || waveTurn || Roamie.voiceOut?.playing() || Roamie.liveCall?.isActive || Roamie.voiceHud?.hasOverlay);
   function onEsc() {
     dropAutoListen();
+    if (Roamie.voiceHud?.onEsc()) return;
     const a = getAgent();
     if (!a || !up()) return;
     if (ask) { finishAsk(null); return; }

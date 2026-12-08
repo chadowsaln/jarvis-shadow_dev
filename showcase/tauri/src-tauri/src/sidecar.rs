@@ -73,7 +73,8 @@ pub(crate) fn spawn_sidecar(app: &AppHandle) {
     let stderr = log_stdio("sidekick.log");
     let mut cmd = Command::new(node);
     hide_console(&mut cmd);
-    cmd.arg(&script)
+    cmd.arg("--max-old-space-size=384")
+        .arg(&script)
         .env("ROAMIES_VERSION", app.package_info().version.to_string())
         .env("ROAMIES_HANDS", helper_binary("roamies-hands").map(|p| p.to_string_lossy().into_owned()).unwrap_or_default())
         .stdin(Stdio::piped())
@@ -88,6 +89,9 @@ pub(crate) fn spawn_sidecar(app: &AppHandle) {
         // Node comes from the system: without this, inside an AppImage it loads the bundled libraries and dies.
         crate::linux::host_env(&mut cmd);
         cmd.env("ROAMIES_SESSION", crate::linux::session().name()).env("ROAMIES_LAUNCH", crate::linux::launch_command());
+        if crate::linux::session() == crate::linux::Session::Wayland && crate::linux::portal_global_shortcuts_available() {
+            cmd.env("ROAMIES_PORTAL_SHORTCUTS", "1");
+        }
         // Input through the desktop portal (libei): the helper that needs no root and no ydotoold.
         if let Some(input) = helper_binary("roamies-input") {
             cmd.env("ROAMIES_INPUT", input);
@@ -96,11 +100,19 @@ pub(crate) fn spawn_sidecar(app: &AppHandle) {
         if let Some(screen) = helper_binary("roamies-screen") {
             cmd.env("ROAMIES_SCREEN", screen);
         }
+        // Security Guardian: the observer daemon is a systemd --user service, not a child of the app. The sidecar
+        // gets its path only to install or start that unit from the Security Center (never to supervise it).
+        if let Some(sec) = helper_binary("jarvis-securityd") {
+            cmd.env("ROAMIES_SECURITYD", sec);
+        }
         for (k, v) in [("DBUS_SESSION_BUS_ADDRESS", std::env::var("DBUS_SESSION_BUS_ADDRESS").ok()),
                        ("XDG_RUNTIME_DIR", std::env::var("XDG_RUNTIME_DIR").ok()),
                        ("YDOTOOL_SOCKET", std::env::var("YDOTOOL_SOCKET").ok()),
                        ("DISPLAY", std::env::var("DISPLAY").ok()),
-                       ("WAYLAND_DISPLAY", std::env::var("WAYLAND_DISPLAY").ok())] {
+                       ("WAYLAND_DISPLAY", std::env::var("WAYLAND_DISPLAY").ok()),
+                       ("XDG_CURRENT_DESKTOP", std::env::var("XDG_CURRENT_DESKTOP").ok()),
+                       ("KDE_FULL_SESSION", std::env::var("KDE_FULL_SESSION").ok()),
+                       ("DESKTOP_SESSION", std::env::var("DESKTOP_SESSION").ok())] {
             if let Some(val) = v { cmd.env(k, val); }
         }
     }

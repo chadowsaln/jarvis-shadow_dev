@@ -4,19 +4,34 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 
+const DEFAULT_SEMANTIC_DIR = () => {
+  const dataDir = process.env.JARVIS_DATA_DIR || process.env.ROAMIES_DATA_DIR;
+  return dataDir
+    ? path.join(dataDir, 'semantic')
+    : path.join(os.homedir(), '.local', 'share', 'jarvis-v2', 'semantic');
+};
+
 export class SemanticMemory {
   constructor(opts = {}) {
-    this.memoryDir = opts.memoryDir || path.join(os.homedir(), '.local', 'share', 'jarvis-v2', 'semantic');
+    this.memoryDir = opts.memoryDir || DEFAULT_SEMANTIC_DIR();
     this.entitiesFile = path.join(this.memoryDir, 'entities.json');
     this.relationsFile = path.join(this.memoryDir, 'relations.json');
     this.entities = new Map();
     this.relations = [];
     this.embeddingFn = opts.embeddingFn || null;
+    this.loaded = false;
   }
 
   async initialize() {
-    await fs.mkdir(this.memoryDir, { recursive: true });
-    await this.load();
+    if (this.loaded) return this;
+    try {
+      await fs.mkdir(this.memoryDir, { recursive: true, mode: 0o700 });
+      await this.load();
+    } catch {
+      // Read-only sandbox fallback
+    }
+    this.loaded = true;
+    return this;
   }
 
   async load() {
@@ -41,10 +56,14 @@ export class SemanticMemory {
 
   async save() {
     const entitiesObj = Object.fromEntries(this.entities);
-    await Promise.all([
-      fs.writeFile(this.entitiesFile, JSON.stringify(entitiesObj, null, 2)),
-      fs.writeFile(this.relationsFile, JSON.stringify(this.relations, null, 2)),
-    ]);
+    try {
+      await Promise.all([
+        fs.writeFile(this.entitiesFile, JSON.stringify(entitiesObj, null, 2), { mode: 0o600 }),
+        fs.writeFile(this.relationsFile, JSON.stringify(this.relations, null, 2), { mode: 0o600 }),
+      ]);
+    } catch {
+      // Best-effort persistence in read-only environments
+    }
   }
 
   // Entity operations
@@ -271,8 +290,9 @@ export class SemanticMemory {
 }
 
 let defaultSemantic = null;
-export function getSemanticMemory(opts = {}) {
-  if (!defaultSemantic) defaultSemantic = new SemanticMemory(opts);
+export function getSemanticMemory(opts) {
+  if (opts instanceof SemanticMemory) return opts;
+  if (!defaultSemantic) defaultSemantic = new SemanticMemory(opts || {});
   return defaultSemantic;
 }
 

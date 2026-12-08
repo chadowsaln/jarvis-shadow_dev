@@ -4,9 +4,16 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 
+const DEFAULT_EPISODIC_DIR = () => {
+  const dataDir = process.env.JARVIS_DATA_DIR || process.env.ROAMIES_DATA_DIR;
+  return dataDir
+    ? path.join(dataDir, 'memory')
+    : path.join(os.homedir(), '.local', 'share', 'jarvis-v2', 'memory');
+};
+
 export class EpisodicMemory {
   constructor(opts = {}) {
-    this.memoryDir = opts.memoryDir || path.join(os.homedir(), '.local', 'share', 'jarvis-v2', 'memory');
+    this.memoryDir = opts.memoryDir || DEFAULT_EPISODIC_DIR();
     this.indexFile = path.join(this.memoryDir, 'index.json');
     this.vectorsDir = path.join(this.memoryDir, 'vectors');
     this.compressedDir = path.join(this.memoryDir, 'compressed');
@@ -14,13 +21,21 @@ export class EpisodicMemory {
     this.embeddingFn = opts.embeddingFn || null; // Function to generate embeddings
     this.maxEntries = opts.maxEntries || 10000;
     this.compressionThreshold = opts.compressionThreshold || 1000; // Compress entries older than this many
+    this.loaded = false;
   }
 
   async initialize() {
-    await fs.mkdir(this.memoryDir, { recursive: true });
-    await fs.mkdir(this.vectorsDir, { recursive: true });
-    await fs.mkdir(this.compressedDir, { recursive: true });
-    await this.loadIndex();
+    if (this.loaded) return this;
+    try {
+      await fs.mkdir(this.memoryDir, { recursive: true, mode: 0o700 });
+      await fs.mkdir(this.vectorsDir, { recursive: true, mode: 0o700 });
+      await fs.mkdir(this.compressedDir, { recursive: true, mode: 0o700 });
+      await this.loadIndex();
+    } catch {
+      // Read-only sandbox fallback: keep memory in RAM
+    }
+    this.loaded = true;
+    return this;
   }
 
   async loadIndex() {
@@ -35,7 +50,11 @@ export class EpisodicMemory {
   }
 
   async saveIndex() {
-    await fs.writeFile(this.indexFile, JSON.stringify(this.index, null, 2));
+    try {
+      await fs.writeFile(this.indexFile, JSON.stringify(this.index, null, 2), { mode: 0o600 });
+    } catch {
+      // Best-effort persistence in read-only environments
+    }
   }
 
   // Store a new memory episode
@@ -253,8 +272,9 @@ export class EpisodicMemory {
 }
 
 let defaultMemory = null;
-export function getEpisodicMemory(opts = {}) {
-  if (!defaultMemory) defaultMemory = new EpisodicMemory(opts);
+export function getEpisodicMemory(opts) {
+  if (opts instanceof EpisodicMemory) return opts;
+  if (!defaultMemory) defaultMemory = new EpisodicMemory(opts || {});
   return defaultMemory;
 }
 

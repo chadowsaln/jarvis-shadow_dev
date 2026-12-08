@@ -1310,6 +1310,11 @@
       case 'state': {
         const first = !state;
         state = msg;
+        if (msg.theme) window.Roamie?.theme?.apply?.(msg.theme);
+        if (typeof msg.ecoMode === 'boolean') {
+          window.Roamie.ecoMode = msg.ecoMode;
+          document.documentElement.classList.toggle('eco', msg.ecoMode);
+        }
         if (Roamie.sfx) Roamie.sfx.enabled = msg.sound !== false;
         if (first) { sidekick.setLook?.(msg.look); sidekick.setForm?.(msg.size); }
         if (at('welcome')) look.render();

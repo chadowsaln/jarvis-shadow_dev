@@ -1,158 +1,227 @@
-// Skill Registry (V2.4): Registration, discovery, and validation of skills.
+// Skill Registry (V2.4): Internal registry for declarative task macros and workflow skills.
+// Supports Zod manifest validation, trigger matching, disk persistence, and parameter-substituted execution.
+// Arbitrary JS module loading (`import()`) is blocked by default per P0 security policy.
 import fs from 'node:fs/promises';
-import path from 'node:path';
+import { existsSync, mkdirSync } from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
+import { validateSkillManifest } from './manifest.mjs';
+
+export { validateSkillManifest };
+
+export const DEFAULT_SKILLS_DIR = () => {
+  if (process.env.JARVIS_SKILLS_DIR) return process.env.JARVIS_SKILLS_DIR;
+  if (process.env.ROAMIES_SKILLS_DIR) return process.env.ROAMIES_SKILLS_DIR;
+  const dataDir = process.env.JARVIS_DATA_DIR || process.env.ROAMIES_DATA_DIR;
+  return dataDir ? path.join(dataDir, 'skills') : path.join(os.homedir(), '.gg', 'skills');
+};
 
 export class SkillRegistry {
   constructor(opts = {}) {
     this.skills = new Map();
-    this.skillDir = opts.skillDir || path.join(os.homedir(), '.local', 'share', 'jarvis-v2', 'skills');
+    this.dir = opts.dir || opts.skillDir || DEFAULT_SKILLS_DIR();
+    this.skillDir = this.dir;
+    this.allowModuleManifests = Boolean(opts.allowModuleManifests);
     this.loaded = false;
   }
 
   async initialize() {
-    await fs.mkdir(this.skillDir, { recursive: true });
-    await this.discoverSkills();
+    if (this.loaded) return this;
+    try {
+      if (!existsSync(this.dir)) {
+        mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+      }
+      await this.discoverSkills();
+    } catch {
+      // Ignore init errors in read-only sandboxes
+    }
     this.loaded = true;
+    return this;
+  }
+
+  // Compatibility alias used by tools.mjs (`reg.init()`) and tests.
+  async init() {
+    return this.initialize();
   }
 
   async discoverSkills() {
+    if (!existsSync(this.dir)) return [];
+    const loaded = [];
     try {
-      const entries = await fs.readdir(this.skillDir, { withFileTypes: true });
+      const entries = await fs.readdir(this.dir, { withFileTypes: true });
       for (const entry of entries) {
-        if (entry.isDirectory()) {
-          await this.loadSkill(entry.name);
+        if (entry.isFile() && entry.name.endsWith('.json')) {
+          const ok = await this.loadDeclarativeFile(path.join(this.dir, entry.name));
+          if (ok) loaded.push(ok);
+        } else if (entry.isDirectory()) {
+          const ok = await this.loadSkillDirectory(entry.name);
+          if (ok) loaded.push(ok);
         }
       }
     } catch {
-      // Directory might not exist yet
+      // Directory might not exist or be unreadable
     }
+    return loaded;
+  }
+
+  async loadFromDisk() {
+    return this.discoverSkills();
+  }
+
+  async loadDeclarativeFile(filePath) {
+    try {
+      const text = await fs.readFile(filePath, 'utf8');
+      const raw = JSON.parse(text);
+      const v = this.validateManifest(raw);
+      if (!v.ok) return null;
+      const skill = {
+        ...v.manifest,
+        path: filePath,
+        loaded: true,
+      };
+      this.skills.set(skill.id, skill);
+      return skill;
+    } catch {
+      return null;
+    }
+  }
+
+  async loadSkillDirectory(dirName) {
+    const skillPath = path.join(this.dir, dirName);
+    const manifestPath = path.join(skillPath, 'skill.json');
+    if (!existsSync(manifestPath)) return null;
+    return this.loadDeclarativeFile(manifestPath);
   }
 
   async loadSkill(skillName) {
-    const skillPath = path.join(this.skillDir, skillName);
-    const manifestPath = path.join(skillPath, 'skill.json');
-
-    try {
-      const manifestContent = await fs.readFile(manifestPath, 'utf8');
-      const manifest = JSON.parse(manifestContent);
-
-      const validated = this.validateManifest(manifest, skillName);
-      if (!validated.valid) {
-        console.warn(`Skill ${skillName} validation failed: ${validated.errors.join(', ')}`);
-        return false;
-      }
-
-      // Load the main module
-      const mainPath = path.join(skillPath, manifest.main || 'index.mjs');
-      let skillModule;
-      try {
-        skillModule = await import(`file://${mainPath}`);
-      } catch (error) {
-        console.warn(`Failed to load skill module ${skillName}: ${error.message}`);
-        return false;
-      }
-
-      const skill = {
-        name: skillName,
-        manifest: validated.manifest,
-        module: skillModule,
-        path: skillPath,
-        loaded: true,
-      };
-
-      this.skills.set(skillName, skill);
-      return true;
-    } catch (error) {
-      console.warn(`Failed to load skill ${skillName}: ${error.message}`);
-      return false;
+    const fileCandidate = path.join(this.dir, `${skillName}.json`);
+    if (existsSync(fileCandidate)) {
+      return Boolean(await this.loadDeclarativeFile(fileCandidate));
     }
+    return Boolean(await this.loadSkillDirectory(skillName));
   }
 
-  validateManifest(manifest, skillName) {
-    const errors = [];
-
-    if (!manifest.name) errors.push('Missing "name" field');
-    if (!manifest.version) errors.push('Missing "version" field');
-    if (!manifest.description) errors.push('Missing "description" field');
-    if (!manifest.main) errors.push('Missing "main" field');
-    if (!manifest.tools || !Array.isArray(manifest.tools)) {
-      errors.push('Missing or invalid "tools" array');
-    }
-
-    if (errors.length > 0) {
-      return { valid: false, errors };
-    }
-
-    // Validate each tool definition
-    for (const tool of manifest.tools) {
-      if (!tool.name) errors.push('Tool missing "name"');
-      if (!tool.description) errors.push(`Tool ${tool.name} missing "description"`);
-      if (!tool.parameters) errors.push(`Tool ${tool.name} missing "parameters"`);
-      if (!tool.execute) errors.push(`Tool ${tool.name} missing "execute" function reference`);
-    }
-
-    return { valid: errors.length === 0, manifest, errors };
+  validateManifest(manifest) {
+    return validateSkillManifest(manifest, { allowModuleManifests: this.allowModuleManifests });
   }
 
-  register(skill) {
-    if (this.skills.has(skill.name)) {
-      throw new Error(`Skill ${skill.name} already registered`);
+  register(manifest) {
+    const v = this.validateManifest(manifest);
+    if (!v.ok) {
+      throw new Error(`Invalid skill manifest: ${v.errors.join(', ')}`);
     }
-    this.skills.set(skill.name, { ...skill, loaded: true });
+    const skill = {
+      ...v.manifest,
+      registeredAt: manifest.registeredAt || Date.now(),
+      loaded: true,
+    };
+    this.skills.set(skill.id, skill);
     return skill;
   }
 
-  unregister(skillName) {
-    return this.skills.delete(skillName);
+  unregister(id) {
+    return this.skills.delete(id);
   }
 
-  get(skillName) {
-    return this.skills.get(skillName) || null;
+  delete(id) {
+    return this.unregister(id);
+  }
+
+  get(id) {
+    return this.skills.get(id) || null;
   }
 
   list() {
-    return Array.from(this.skills.values()).map(s => ({
+    return Array.from(this.skills.values()).map((s) => ({
+      id: s.id,
       name: s.name,
-      version: s.manifest?.version,
-      description: s.manifest?.description,
-      tools: s.manifest?.tools?.map(t => t.name) || [],
-      loaded: s.loaded,
+      version: s.version || '1.0.0',
+      description: s.description || '',
+      triggers: s.triggers || [],
+      parameters: s.parameters || {},
+      steps: s.steps || [],
+      permission: s.permission || null,
+      loaded: Boolean(s.loaded),
     }));
   }
 
-  getToolDefinitions() {
-    const tools = [];
+  findMatching(query) {
+    const q = String(query || '').toLowerCase().trim();
+    if (!q) return [];
+    const matches = [];
     for (const skill of this.skills.values()) {
-      if (skill.manifest?.tools) {
-        for (const tool of skill.manifest.tools) {
-          tools.push({
-            ...tool,
-            skill: skill.name,
-          });
-        }
+      let score = 0;
+      if (String(skill.id || '').toLowerCase() === q) score += 10;
+      if (String(skill.name || '').toLowerCase().includes(q)) score += 5;
+      if (String(skill.description || '').toLowerCase().includes(q)) score += 2;
+      for (const t of skill.triggers || []) {
+        const tl = String(t).toLowerCase();
+        if (tl === q) score += 8;
+        else if (tl.includes(q) || q.includes(tl)) score += 4;
       }
+      if (score > 0) matches.push({ skill, score });
     }
-    return tools;
+    matches.sort((a, b) => b.score - a.score);
+    return matches.map((m) => m.skill);
   }
 
-  async executeTool(skillName, toolName, args, context = {}) {
-    const skill = this.skills.get(skillName);
-    if (!skill) throw new Error(`Skill ${skillName} not found`);
-    if (!skill.module?.[toolName]) throw new Error(`Tool ${toolName} not found in skill ${skillName}`);
-
-    return skill.module[toolName](args, context);
+  async saveToDisk(id) {
+    const skill = this.get(id);
+    if (!skill) throw new Error(`Skill ${id} not found.`);
+    if (!existsSync(this.dir)) mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+    const file = path.join(this.dir, `${id}.json`);
+    const { loaded: _loaded, path: _path, ...serializable } = skill;
+    await fs.writeFile(file, JSON.stringify(serializable, null, 2), { encoding: 'utf8', mode: 0o600 });
+    return file;
   }
 
-  async reload(skillName) {
-    this.skills.delete(skillName);
-    return this.loadSkill(skillName);
+  substituteArgs(args, params = {}, stepContext = {}) {
+    if (args == null) return args;
+    if (typeof args === 'string') {
+      return args.replace(/\$\{([^}]+)\}/g, (_, key) => {
+        const trimmed = key.trim();
+        if (Object.prototype.hasOwnProperty.call(params, trimmed) && params[trimmed] != null) {
+          return String(params[trimmed]);
+        }
+        if (Object.prototype.hasOwnProperty.call(stepContext, trimmed) && stepContext[trimmed] != null) {
+          const val = stepContext[trimmed];
+          return typeof val === 'string' ? val : JSON.stringify(val);
+        }
+        return `\${${trimmed}}`;
+      });
+    }
+    if (Array.isArray(args)) {
+      return args.map((item) => this.substituteArgs(item, params, stepContext));
+    }
+    if (typeof args === 'object') {
+      const res = {};
+      for (const [k, v] of Object.entries(args)) {
+        res[k] = this.substituteArgs(v, params, stepContext);
+      }
+      return res;
+    }
+    return args;
+  }
+
+  /**
+   * Direct declarative execution helper (delegates to SkillExecutor when wired, or runs steps via `runTool`).
+   */
+  async executeSkill(id, params = {}, { runTool, verifyCondition, signal } = {}) {
+    const { SkillExecutor } = await import('./executor.mjs');
+    const executor = new SkillExecutor({ registry: this });
+    return executor.executeDeclarative(id, params, { runTool, verifyCondition, signal });
+  }
+
+  async reload(id) {
+    this.skills.delete(id);
+    return this.loadSkill(id);
   }
 }
 
 let defaultRegistry = null;
-export function getSkillRegistry(opts = {}) {
-  if (!defaultRegistry) defaultRegistry = new SkillRegistry(opts);
+export function getSkillRegistry(opts) {
+  if (opts instanceof SkillRegistry) return opts;
+  if (!defaultRegistry) defaultRegistry = new SkillRegistry(opts || {});
   return defaultRegistry;
 }
 

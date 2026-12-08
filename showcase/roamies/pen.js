@@ -6,8 +6,16 @@
 (() => {
   const R = window.Roamie;
   if (!R || typeof document === 'undefined') return;
-  // The pen's colours and size, the same as ink.js and voice/ink.swift.
-  const ACC = '#78ffe2', EDGE = 'rgba(3,39,34,0.6)', RADIUS = 2.8;
+  // The pen's colours follow the active theme palette dynamically.
+  const RADIUS = 2.8;
+  const penColors = () => {
+    const pal = R.theme?.palette;
+    return {
+      acc: pal?.ACC || '#78ffe2',
+      edge: pal?.EDGE || 'rgba(3,39,34,0.6)',
+      glow: R.theme?.css ? R.theme.css(pal?.ACC || '#78ffe2', 0.75) : 'rgba(120,255,226,0.75)',
+    };
+  };
   const reducedMQ = matchMedia('(prefers-reduced-motion: reduce)');
   const loc = (x, y) => [x - (R.origin?.x ?? 0), y - (R.origin?.y ?? 0)];
   let cv = null, ctx = null, raf = 0, cur = null;
@@ -55,12 +63,13 @@
         const k = (t - s.pulseAt) / 320;
         if (k < 1) { glow = 6 + 10 * (k < 0.5 ? k * 2 : 2 - k * 2); moving = true; } else s.pulseAt = null;
       }
+      const { acc, edge, glow: glowCol } = penColors();
       ctx.globalAlpha = a;
       path(s.pts);
       ctx.shadowBlur = 0;
-      ctx.strokeStyle = EDGE; ctx.lineWidth = RADIUS * 2 + 2.5; ctx.stroke();
-      ctx.shadowColor = 'rgba(120,255,226,0.75)'; ctx.shadowBlur = glow;
-      ctx.strokeStyle = ACC; ctx.lineWidth = RADIUS * 2; ctx.stroke();
+      ctx.strokeStyle = edge; ctx.lineWidth = RADIUS * 2 + 2.5; ctx.stroke();
+      ctx.shadowColor = glowCol; ctx.shadowBlur = glow;
+      ctx.strokeStyle = acc; ctx.lineWidth = RADIUS * 2; ctx.stroke();
     }
     ctx.globalAlpha = 1; ctx.shadowBlur = 0;
     raf = moving ? requestAnimationFrame(paint) : 0;

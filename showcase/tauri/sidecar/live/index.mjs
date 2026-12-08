@@ -60,8 +60,8 @@ async function defaultGetActiveWindow({ askShell } = {}) {
       const driver = await sharedAtspiDriver();
       try {
         const wins = await driver.getWindowList();
-        const front = (wins || []).find((w) => (w.states || []).includes('STATE_ACTIVE') || (w.states || []).includes('active'));
-        if (front) {
+        const front = (wins || []).find((w) => w.active || (w.states || []).includes('STATE_ACTIVE') || (w.states || []).includes('active'));
+        if (front && (front.appName || front.app || front.title || front.name)) {
           return { app: String(front.appName || front.app || ''), title: String(front.title || front.name || '') };
         }
       } catch (error) {
@@ -69,12 +69,22 @@ async function defaultGetActiveWindow({ askShell } = {}) {
         throw error;
       }
     } catch {
+      // Fall through to compositor D-Bus / X11 fallbacks below.
+    }
+    try {
+      const { getDBusIntegration } = await import('../computer-control/dbus-integration.mjs');
+      const dbusInt = await getDBusIntegration();
+      const active = await dbusInt.getActiveWindow();
+      if (active && (active.app || active.title)) {
+        return { app: String(active.app || ''), title: String(active.title || '') };
+      }
+    } catch {
       // Fall through to shell X11 fallback below.
     }
     if (askShell) {
       try {
         const res = await askShell({ type: 'live_active_window' }, 1500);
-        if (res?.ok) return { app: String(res.app || ''), title: String(res.title || '') };
+        if (res?.ok && (res.app || res.title)) return { app: String(res.app || ''), title: String(res.title || '') };
       } catch {
         // Ignore; privacy guard fails open unless strictPrivacyMode is set.
       }

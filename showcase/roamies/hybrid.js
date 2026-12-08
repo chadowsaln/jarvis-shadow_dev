@@ -38,10 +38,11 @@
     const frame = R.orbState?.fromFrame({ mode: st.mode, tooling: st.tooling, speaking: st.voice != null && st.voice > 0, sleepy: st.sleepy }, now) ?? 'idle';
     const seen = R.orb?.name?.() ?? 'idle';
     const state = R.orbState?.strongest?.(frame, seen) ?? frame;
-    e.resize(size, size, Math.min(1.5, env.dpr || 1));
+    const eco = !!R.ecoMode;
+    e.resize(size, size, eco ? 1 : Math.min(1.5, env.dpr || 1));
     const drew = e.render({
       t: st.t ?? 0, level: Math.max(st.level ?? 0, R.orb?.level?.() ?? 0), state, theme, now,
-      fps: env.reduced ? 24 : 60,
+      fps: eco ? 20 : (env.reduced ? 24 : 60),
     });
     if (!drew) return false;
     const x = view.x, y = view.y;
@@ -51,8 +52,8 @@
     ctx.scale(1, -1);
     ctx.drawImage(e.canvas, -HOOKS * r, -HOOKS * r, 2 * HOOKS * r, 2 * HOOKS * r);
     ctx.restore();
-    // Bloom: the same frame again, wider and faint, added on top (a cheap glow that follows the theme's intensity).
-    const glow = clamp(theme?.glowIntensity ?? 0.85, 0, 2);
+    // Bloom: the same frame again, wider and faint, added on top (skipped in Eco Mode to halve GPU overdraw).
+    const glow = eco ? 0 : clamp(theme?.glowIntensity ?? 0.85, 0, 2);
     if (glow > 0.05) {
       ctx.save();
       ctx.globalCompositeOperation = 'lighter';

@@ -210,6 +210,19 @@ console.log('safety tests: passed');
     assert.ok(!isRiskyClick(l), `"${l}" is a normal click`);
   console.log('multilingual risky click tests: passed');
 }
+// Arabic buttons that delete, pay, send, publish or sign out need a yes too (hamza and no-hamza spellings alike).
+{
+  const { isRiskyClick, riskyKind } = await import('../safety.mjs');
+  for (const l of ['حذف الحساب', 'احذف', 'امسح الكل', 'إزالة', 'ازالة التطبيق', 'ادفع الآن', 'تأكيد الدفع', 'شراء', 'اشتري الآن', 'اشتر الآن',
+    'إرسال', 'ارسال الرسالة', 'أرسل', 'ارسل', 'نشر', 'انشر المنشور', 'إلغاء الاشتراك', 'الغاء الاشتراك', 'إلغاء التثبيت', 'تسجيل الخروج', 'تسجيل خروج',
+    'إفراغ سلة المهملات', 'إعادة تعيين كلمة المرور', 'اعادة ضبط المصنع', 'تعطيل الحساب', 'إغلاق الحساب', 'تحويل الأموال', 'سحب الأموال', 'فرمتة القرص'])
+    assert.ok(isRiskyClick(l), `"${l}" needs a yes`);
+  for (const l of ['الإعدادات', 'الملف الشخصي', 'التالي', 'سجل المشتريات', 'المدفوعات', 'اسم المرسل', 'الاشتراكات', 'منشورات', 'المحذوفات', 'فتح', 'بحث', 'منازل'])
+    assert.ok(!isRiskyClick(l), `"${l}" is a normal click`);
+  assert.equal(riskyKind('حذف الحساب'), 'حذف', 'the kind of an Arabic risky click is its own word');
+  assert.equal(riskyKind('تسجيل الخروج'), 'تسجيل الخروج');
+  console.log('arabic risky click tests: passed');
+}
 // Redirects joined with & (2>&1, &>file) are part of the command, not a background job.
 assert.deepEqual(splitCommand('ls 2>&1 | head').map((p) => p.text), ['ls 2>&1', 'head'], '2>&1 stays one part');
 assert.equal(classifyCommand('ls -la /tmp/x 2>&1 | head -50', HOME).level, SAFE, '2>&1 on a read-only command');
@@ -430,6 +443,11 @@ assert.equal(checkLinuxInputTarget('kleopatra').level, BLOCK);
 assert.equal(checkLinuxInputTarget('authenticator').level, BLOCK);
 assert.equal(checkLinuxInputTarget('footage').level, SAFE);
 assert.equal(checkLinuxInputTarget('gedit').level, SAFE);
+// KDE Plasma: the drop-down terminal, the wallet, ssh/gpg passphrase prompts and the polkit admin dialog.
+for (const app of ['yakuake', 'kwalletmanager', 'kwalletmanager5', 'ksshaskpass', 'pinentry-qt', 'pinentry', 'polkit-kde-authentication-agent-1', 'org.kde.polkit-kde-authentication-agent-1'])
+  assert.equal(checkLinuxInputTarget(app).level, BLOCK, `${app} is off-limits`);
+for (const app of ['dolphin', 'kate', 'okular', 'kwrite', 'spectacle'])
+  assert.equal(checkLinuxInputTarget(app).level, SAFE, `${app} is an ordinary KDE app`);
 console.log('linux hands-off tests: passed');
 
 // Live Screen Call privacy & redaction rules (Phase 4)
@@ -475,6 +493,17 @@ assert.equal(redacted.pcm, '[6 bytes]');
 assert.equal(redacted.url.includes('AIzaSecret123'), false);
 assert.equal(redacted.nested.link.includes('TOPSECRET'), false);
 assert.ok(rawEv.url.includes('AIzaSecret123'), 'redactLiveEvent must not mutate input');
+const redactedSecrets = redactLiveEvent({
+  secretKey: 'my-secret-value',
+  userPassword: 'pw123',
+  openRouterApiKey: 'or-key',
+  prompt: 'Authorization: sk-1234567890abcdefghijklmnop and ghp_1234567890abcdefghij1234',
+});
+assert.equal(redactedSecrets.secretKey, '[redacted]');
+assert.equal(redactedSecrets.userPassword, '[redacted]');
+assert.equal(redactedSecrets.openRouterApiKey, '[redacted]');
+assert.equal(redactedSecrets.prompt.includes('sk-1234567890'), false);
+assert.equal(redactedSecrets.prompt.includes('ghp_1234567890'), false);
 console.log('live screen safety & redaction tests: passed');
 
 // Verification command safety

@@ -639,14 +639,20 @@
     };
     const frame = (now) => {
       // Everyone gone: nothing to draw, so the canvas is cleared once and only the bookkeeping (timers,
-      // closing bubbles) ticks, ten times a second, off the display clock. A host message wakes it at once.
+      // closing bubbles) ticks, off the display clock. A host message wakes it at once.
+      const eco = !!R.ecoMode;
+      const goneGap = eco ? 250 : 100;
       const gone = list.length > 0 && list.every((o) => o.c.gone && !o.c.mover.dragging);
-      if (gone && blank && now - last < 100) { nap = setTimeout(() => { nap = 0; requestAnimationFrame(frame); }, 100 - (now - last)); return; }
-      // On a 120 Hz screen only a moving cursor being followed (or a drag) needs every frame; the rest runs at 60.
+      if (gone && blank && now - last < goneGap) { nap = setTimeout(() => { nap = 0; requestAnimationFrame(frame); }, goneGap - (now - last)); return; }
+      // On a 120 Hz screen only a moving cursor being followed (or a drag) needs every frame; the rest runs at 60 (or 24 in Eco Mode).
       const fast = list.some((o) => o.c.mover.dragging || (o.c.mover.drive && now - pointer.last < 150));
+      if (eco && !gone && !fast && now - last < (sleepy ? 80 : 42)) {
+        nap = setTimeout(() => { nap = 0; requestAnimationFrame(frame); }, (sleepy ? 80 : 42) - (now - last));
+        return;
+      }
       skip = !gone && !skip && now - last < 12 && !fast;
       if (skip) { requestAnimationFrame(frame); return; }
-      const dt = Math.min(gone ? 0.25 : 1 / 30, (now - last) / 1000);
+      const dt = Math.min(gone ? 0.25 : eco ? 1 / 20 : 1 / 30, (now - last) / 1000);
       last = now;
       replay(now, dt);
       const idle = (now - pointer.last) / 1000;
@@ -672,7 +678,7 @@
         }
         c.update(dt, env);
       }
-      if (gone) { nap = setTimeout(() => { nap = 0; requestAnimationFrame(frame); }, 100); return; }
+      if (gone) { nap = setTimeout(() => { nap = 0; requestAnimationFrame(frame); }, goneGap); return; }
       const order = [...list].sort((a, b) => a.c.mover.y - b.c.mover.y);
       let U = null, sig = '';
       for (const o of order) {

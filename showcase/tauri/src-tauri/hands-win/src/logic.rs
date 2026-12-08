@@ -312,6 +312,11 @@ fn risky_words() -> Vec<String> {
 const RISKY_CJK: &[&str] = &[
     "删除", "刪除", "移除", "清空", "支付", "付款", "购买", "購買", "发送", "發送", "退出登录", "登出", "注销", "削除", "消去", "支払", "購入", "送信", "ログアウト", "退会",
     "삭제", "결제", "구매", "전송", "보내기", "로그아웃",
+    // Arabic: matched anywhere in the label, like the CJK words (prefixes such as ال and و attach to the word).
+    "حذف", "امسح", "إزالة", "ازالة", "دفع", "شراء", "اشتري", "اشتر الآن", "إرسال", "ارسال", "أرسل", "ارسل", "نشر", "إلغاء الاشتراك",
+    "الغاء الاشتراك", "إلغاء التثبيت", "الغاء التثبيت", "تسجيل الخروج", "تسجيل خروج", "إفراغ سلة المهملات", "افراغ سلة المهملات",
+    "تفريغ سلة المهملات", "إعادة تعيين", "اعادة تعيين", "إعادة ضبط", "اعادة ضبط", "تعطيل الحساب", "إغلاق الحساب", "اغلاق الحساب",
+    "تحويل الأموال", "سحب الأموال", "فرمتة",
 ];
 
 pub fn risky(s: &str) -> bool {
@@ -784,6 +789,8 @@ pub fn self_test() -> Vec<(&'static str, bool)> {
         ("each wait after a click counts", react_waits(&["click_at", "wait", "click_at", "wait", "take_screenshot"]) == vec![1, 3]),
         ("risky labels need a yes", risky("Delete account") && risky("Place your order") && risky("Cancel my subscription") && risky("Löschen") && risky("削除する")),
         ("everyday labels don't", !risky("Save") && !risky("Undelete") && !risky("Sender name") && !risky("Cancel") && !risky("Payment details")),
+        ("arabic risky labels need a yes", risky("حذف الحساب") && risky("تسجيل الخروج") && risky("ادفع الآن") && risky("إرسال")),
+        ("arabic everyday labels don't", !risky("الإعدادات") && !risky("سجل المشتريات") && !risky("اسم المرسل") && !risky("الاشتراكات")),
         ("cmd is Ctrl on Windows", parse_combo("cmd+a") == Some((MOD_CTRL, 0x41)) && parse_combo("Cmd + S") == Some((MOD_CTRL, 0x53))),
         ("named and symbol keys", parse_combo("return") == Some((0, 0x0D)) && parse_combo("shift+tab") == Some((MOD_SHIFT, 0x09)) && parse_combo("*") == Some((MOD_SHIFT, 0x38)) && parse_combo("+") == Some((MOD_SHIFT, 0xBB))),
         ("cmd++ zooms in, ctrl+end goes to the end", parse_combo("cmd++") == Some((MOD_CTRL | MOD_SHIFT, 0xBB)) && parse_combo("ctrl+end") == Some((MOD_CTRL, 0x23))),
