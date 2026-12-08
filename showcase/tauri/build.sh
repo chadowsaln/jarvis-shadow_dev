@@ -47,6 +47,18 @@ if [ "$(uname)" = "Darwin" ] && [ -z "${APPLE_SIGNING_IDENTITY:-}" ]; then
   APPLE_SIGNING_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -1)"
   export APPLE_SIGNING_IDENTITY="${APPLE_SIGNING_IDENTITY:--}"
 fi
+# Linux AppImage (linuxdeploy) compatibility on Fedora/Arch/modern glibc distros:
+# skip linuxdeploy's outdated strip, locate lib64/libexec GStreamer dirs, and include ~/.local/bin (patchelf).
+if [ "$(uname)" = "Linux" ]; then
+  export PATH="$HOME/.local/bin:$PATH"
+  export NO_STRIP="${NO_STRIP:-true}"
+  if [ -z "${GSTREAMER_PLUGINS_DIR:-}" ] && [ ! -d /usr/lib/gstreamer-1.0 ] && [ -d /usr/lib64/gstreamer-1.0 ]; then
+    export GSTREAMER_PLUGINS_DIR="/usr/lib64/gstreamer-1.0"
+  fi
+  if [ -z "${GSTREAMER_HELPERS_DIR:-}" ] && [ ! -d /usr/lib/gstreamer-1.0 ] && [ -d /usr/libexec/gstreamer-1.0 ]; then
+    export GSTREAMER_HELPERS_DIR="/usr/libexec/gstreamer-1.0"
+  fi
+fi
 # ./build.sh release --target <triple> builds for one target (used by the release workflow).
 # Release bundles go through the Tauri CLI (`cargo tauri build`). If it is not installed yet, install it once with
 # `cargo install tauri-cli --version "^2"` (or add `tauri-cli = "=2.12.5"` under [dev-dependencies] in Cargo.toml).
