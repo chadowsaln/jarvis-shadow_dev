@@ -23,6 +23,7 @@ import { getSkillRegistry } from './skills/registry.mjs';
 import { getBrowserAutomation } from './browser-intelligence/automation.mjs';
 import { getBrowserIntelligence, getPlaywrightAdapter, getBrowserSessionManager } from './browser-intelligence/index.mjs';
 import { getProactiveScheduler } from './proactive/scheduler.mjs';
+import { auditSystemSecurity, scanPathForSecrets, checkUrlSafety } from './security/index.mjs';
 
 const HOME = os.homedir();
 export const expand = (p) => path.resolve(String(p).replace(/^~(?=$|\/|\\)/, HOME));
@@ -2704,6 +2705,34 @@ A drawing stays until the user clears it or the window changes; your next drawin
       parameters: z.object({}),
       permission: { level: 'observe', requiresApproval: false, description: 'Show the list on screen' },
       execute: async () => { showList(); return 'The list is on screen.'; },
+    },
+    {
+      name: 'security_audit_system',
+      description: 'Run a read-only local defensive security posture audit on this computer (listening network ports, sensitive ~/.ssh/~/.gg/~/.gnupg file permissions, firewall state, and autostart entries). Never reads secret file contents.',
+      parameters: z.object({}),
+      permission: { level: 'observe', requiresApproval: false, description: 'Audit local system security posture (read-only)' },
+      execute: async () => {
+        const res = await auditSystemSecurity({ home: HOME });
+        return JSON.stringify({ score: res.score, status: res.status, summary: res.summary, findings: res.findings, checkedAt: res.checkedAt }, null, 2);
+      },
+    },
+    {
+      name: 'security_scan_secrets',
+      description: 'Scan an allowed local text file for accidentally exposed API keys, tokens, or private keys. Returns masked findings only (never prints raw secrets).',
+      parameters: z.object({ path: z.string().min(1).describe('Path to a file inside your allowed folders') }),
+      permission: { level: 'observe', requiresApproval: false, description: 'Scan an allowed file for leaked secrets (masked output)' },
+      execute: async ({ path: target }) => {
+        const resolved = expand(target);
+        const res = await scanPathForSecrets(resolved, HOME);
+        return JSON.stringify(res, null, 2);
+      },
+    },
+    {
+      name: 'security_check_url',
+      description: 'Inspect a URL for defensive security risks (dangerous schemes like javascript:/file:, IP-literal hosts, punycode/IDN homograph spoofing, @ credential traps, or blocked destinations).',
+      parameters: z.object({ url: z.string().min(1).describe('URL to inspect') }),
+      permission: { level: 'observe', requiresApproval: false, description: 'Check a URL for phishing or scheme security risks' },
+      execute: async ({ url }) => JSON.stringify(checkUrlSafety(url), null, 2),
     },
     {
       name: 'memory_save',

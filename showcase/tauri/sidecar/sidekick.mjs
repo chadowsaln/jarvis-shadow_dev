@@ -44,6 +44,7 @@ import { SpeechText, CueFilter, VOICE_CUES, endsWithQuestion } from './speech.mj
 import { createSpeaker } from './speaker.mjs';
 import { createLinuxPlayer } from './player-linux.mjs';
 import { createLiveCallController } from './live/index.mjs';
+import { createSecurityGuardian } from './security/index.mjs';
 import { arabicSupport } from './lang.mjs';
 import { DEFAULT_VOICE, FISH_CHOICES } from './fish.mjs';
 import { GEMINI_CHOICES, GEMINI_DEFAULT_VOICE, GEMINI_LIVE_MODEL, GEMINI_LOOK_VOICES, GEMINI_VOICES } from './gemini.mjs';
@@ -980,12 +981,28 @@ liveController = createLiveCallController({
     panel();
   },
   allowDesktopControl: () => !!config.allowActions && DESKTOP_OK,
+  getStrictPrivacy: () => config.strictPrivacyMode !== false,
   onActiveChange: (active) => {
     if (active) { speech.stop(); linuxPlayer?.stop(); }
     menu();
+    panel();
   },
   log: (kind, data) => logLine(kind, data),
 });
+
+// ---------- personal security guardian ----------
+const securityAlerts = [];
+const securityGuardian = createSecurityGuardian({
+  pollMs: 60_000,
+  onAlert: (alert) => {
+    securityAlerts.unshift(alert);
+    if (securityAlerts.length > 20) securityAlerts.length = 20;
+    logLine('security_alert', alert);
+    panelNote(`Security alert: ${alert.type} (${Array.isArray(alert.detail) ? alert.detail.length : 1} item)`, true);
+    panel();
+  },
+});
+if (config.securityGuardian !== false) securityGuardian.start();
 
 // The step trail: plan_steps names the parts; a part marked "now" ticks off when the other tool calls of that
 // turn succeed, or shows the first error (in plain words) when one fails. No extra round trips for progress.
@@ -2362,6 +2379,15 @@ function panelState() {
       active: !!liveController?.isActive(),
       screenCount: liveController?.getState?.()?.screenCount ?? 0,
     },
+    security: {
+      strictPrivacyMode: config.strictPrivacyMode !== false,
+      guardianOn: config.securityGuardian !== false,
+      lastAudit: (() => {
+        const s = securityGuardian.getStatus();
+        return s ? { score: s.score, status: s.status, summary: s.summary || `${(s.findings || []).length} findings`, findings: (s.findings || []).slice(0, 8), checkedAt: s.checkedAt } : null;
+      })(),
+      alerts: securityAlerts.slice(0, 5),
+    },
     login: login.supported ? { on: login.on } : null,
     update: { available: update.available, installing: update.installing, checking: update.checking, result: update.result, done: update.done },
     intro: !!intro,
@@ -2682,6 +2708,29 @@ async function onMenu(id, via) {
   else if (id === 'live_call') {
     if (liveController?.isActive()) liveController.stop().catch((e) => console.error('live_call_stop', e));
     else liveController?.start({ video: true, audio: true }).catch((e) => console.error('live_call_start', e));
+  }
+  else if (id === 'strict_privacy') {
+    config.strictPrivacyMode = config.strictPrivacyMode === false;
+    saveConfig();
+    panel();
+    panelNote(config.strictPrivacyMode ? 'Strict Screen Privacy enabled (fails closed on protected or unknown windows).' : 'Strict Screen Privacy turned off.');
+  }
+  else if (id === 'security_guardian') {
+    config.securityGuardian = config.securityGuardian === false;
+    saveConfig();
+    if (config.securityGuardian) securityGuardian.start();
+    else securityGuardian.stop();
+    panel();
+    panelNote(config.securityGuardian ? 'Security Guardian is active and monitoring this device.' : 'Security Guardian paused.');
+  }
+  else if (id === 'security_audit') {
+    securityGuardian.runAudit().then((res) => {
+      logLine('security_audit', { score: res.score, status: res.status, count: res.findings.length });
+      panel();
+      panelNote(`Security audit complete: ${res.score}/100 (${res.status.toUpperCase()}) — ${res.findings.length} finding${res.findings.length === 1 ? '' : 's'}.`, res.status === 'risk');
+    }).catch((e) => {
+      panelNote(`Security audit failed: ${e?.message || e}`, true);
+    });
   }
   else if (id === 'actions') {
     config.allowActions = !config.allowActions; agents.setAllow(config.allowActions); saveConfig(); menu(); // live section picks this up

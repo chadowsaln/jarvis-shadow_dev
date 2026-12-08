@@ -147,6 +147,11 @@ export class GeminiVoice {
   end() {
     if (this.state !== 'open') return;
     this.state = 'ending';
+    // If every sent sentence already got a turnComplete before end() was called, finish immediately.
+    if (this.heard && this.finished > 0 && this.finished >= this.said) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
     this.drain();
   }
 
@@ -301,6 +306,11 @@ export class GeminiLiveVoice {
   end() {
     if (this.state !== 'open') return;
     this.state = 'ending';
+    // If every sent sentence already got a turnComplete before end() was called, finish immediately.
+    if (this.heard && this.finished > 0 && this.finished >= this.said) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
     this.drain();
   }
 
@@ -349,7 +359,24 @@ export class GeminiLiveVoice {
       this.arm('Gemini Live stopped sending audio');
       this.onAudio?.(pcm);
     }
-    if (c.turnComplete) { this.finished++; this.drain(); }
+    if (c.generationComplete && this.state === 'ending' && this.heard) {
+      // Gemini 3.8 Live may coalesce back-to-back sentences into one generated response and
+      // signal generationComplete before/with a single turnComplete; disarm the mid-audio stall
+      // timer once audio has finished generating so a short close pause does not raise a false error.
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    if (c.turnComplete) {
+      this.finished++;
+      // If the reply is already ending and audio was delivered, a turnComplete closes out any
+      // coalesced turns sent to the same live session (prevents spurious 10s "stopped sending audio").
+      if (this.state === 'ending' && this.heard) this.finished = Math.max(this.finished, this.said);
+      if (this.finished >= this.said && this.state === 'open') {
+        clearTimeout(this.timer);
+        this.timer = null;
+      }
+      this.drain();
+    }
   }
 
   // One sentence read back is a turn: with every sentence read, an ended reply is over. A reply that produced no audio

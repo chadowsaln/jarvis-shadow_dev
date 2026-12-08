@@ -197,4 +197,27 @@ assert.equal(GEMINI_PITCH, 1, 'native 24 kHz pitch for natural J.A.R.V.I.S. bari
   assert.equal(got.ended, 1);
   assert.equal(got.errors.length, 0);
 }
+{ // Regression: coalesced multi-sentence turns or generationComplete must not trigger a spurious "stopped sending audio" error.
+  class FakeWS2 {
+    static last;
+    constructor(url) { this.url = url; this.sent = []; this.readyState = 1; FakeWS2.last = this; }
+    send(s) { this.sent.push(JSON.parse(s)); }
+    close() { this.readyState = 3; }
+  }
+  const got = { audio: [], ended: 0, errors: [] };
+  const live = new GeminiLiveVoice({
+    key: 'AIza-test', voice: 'Charon', WebSocketImpl: FakeWS2, openTimeout: 25, audioTimeout: 25,
+    onAudio: (a) => got.audio.push([...a]), onEnd: () => got.ended++, onError: (e) => got.errors.push(e),
+  }).open();
+  const ws = FakeWS2.last;
+  ws.onopen();
+  await ws.onmessage({ data: JSON.stringify({ setupComplete: {} }) });
+  live.say('Sentence one.');
+  live.say('Sentence two.');
+  live.end();
+  await ws.onmessage({ data: JSON.stringify({ serverContent: { modelTurn: { parts: [{ inlineData: { data: b64([3, 4]) } }] }, generationComplete: true, turnComplete: true } }) });
+  await tick(60);
+  assert.equal(got.ended, 1);
+  assert.equal(got.errors.length, 0, 'coalesced turnComplete must end cleanly without audio timeout');
+}
 console.log('gemini tests passed');

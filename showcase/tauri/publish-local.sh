@@ -92,14 +92,14 @@ gh release upload "$TAG" /tmp/jarvis-feed/latest.json --clobber
 gh release edit "$TAG" --draft=false
 
 echo "=== Updating updates branch ==="
-REPO=$(git config --get remote.origin.url | sed -E 's#(https://github.com/|git@github.com:)##; s#\.git$##')
+ORIGIN_URL=$(git config --get remote.origin.url)
 cd /tmp/jarvis-feed
 git init -q -b updates
 git config user.name "Antigravity"
 git config user.email "antigravity@gemini"
 git add latest.json
 git commit -qm "Update feed: $TAG"
-git remote add origin "https://github.com/${REPO}.git"
+git remote add origin "$ORIGIN_URL"
 git push -f origin updates
 
 echo "=== Successfully published $TAG! Application will update automatically. ==="

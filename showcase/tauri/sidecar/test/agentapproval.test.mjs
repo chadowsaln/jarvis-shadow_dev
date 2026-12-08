@@ -384,7 +384,7 @@ const press = (request, decision, now = Date.now()) => answerFor(request, decisi
   const readOnly = [...readOnlyFile, ...readOnlyApps, ...readOnlyBrowser, ...readOnlyMemory], mutating = [...mutatingFile, ...mutatingApps, ...mutatingMemory];
   // Batch 1: the reviewed set is the whole tool list. Every tool here declares its level, so nothing is dropped -
   // a tool the chat can see must be one the executor can authorise, and a missing line here is a regression.
-  const desktop = ['draw', 'make_plan', 'morse_practice', 'open', 'plan_steps', 'pomodoro', 'see_photo', 'set_appearance', 'show_list', 'skill_list', 'take_screenshot', 'web_fetch', 'web_search'];
+  const desktop = ['draw', 'make_plan', 'morse_practice', 'open', 'plan_steps', 'pomodoro', 'security_audit_system', 'security_check_url', 'security_scan_secrets', 'see_photo', 'set_appearance', 'show_list', 'skill_list', 'take_screenshot', 'web_fetch', 'web_search'];
   const memoryWrites = ['remember_commitment', 'update_commitment', 'forget_fact'];
   const shell = ['run_command', 'run_diagnostic', 'list_commitments'];
   const nativeHands = process.platform === 'darwin' || process.env.ROAMIES_HANDS ? ['act_in_app', 'list_windows', 'read_window'] : [];

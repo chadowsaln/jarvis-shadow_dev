@@ -412,7 +412,22 @@
     const second = state.busy
       ? btn('Stop', () => act('stop'), { k: 'stop', kind: 'primary', aria: `Stop ${state.name}` })
       : btn('New chat', () => act('new'), { k: 'new', disabled: !state.canNew, aria: 'Start a new conversation' });
+    const lsActive = !!state.liveScreen?.active;
+    const liveCallBtn = btn(lsActive ? 'End Live Screen Call 🔴' : 'Live Screen Call', () => act('live_call', !lsActive), {
+      k: 'live-call',
+      kind: lsActive ? 'primary' : 'ghost',
+      aria: lsActive ? 'End Live Screen Call' : 'Start Live Screen Call',
+    });
+    const secAudit = state.security?.lastAudit;
+    const secLabel = secAudit ? `Security: ${secAudit.score}/100` : 'Security check';
+    const secBtn = btn(secLabel, () => act('security_audit'), {
+      k: 'security-audit-home',
+      aria: 'Run local system security audit',
+      title: secAudit ? `${secAudit.status.toUpperCase()} — ${secAudit.summary}` : 'Check open ports, firewall, and sensitive file permissions',
+    });
     const desk = [
+      liveCallBtn,
+      secBtn,
       btn('Show list', () => act('list', true), { k: 'list' }),
       mac ? null : btn(`Show ${state.name}`, () => act('show', true), { k: 'show' }),
       state.snap ?? mac ? btn('Ask about an area', () => act('snap', true), { k: 'snap' }) : null,
@@ -1236,8 +1251,20 @@
     const v = state.voice;
     const ls = state.liveScreen ?? { mode: 'all', active: false, screenCount: 0 };
     const lsMode = ls.mode === 'single' ? 'single' : 'all';
+    const sec = state.security ?? { strictPrivacyMode: true, guardianOn: true, lastAudit: null, alerts: [] };
+    const audit = sec.lastAudit;
     return [
-      group('Live Screen Call', 'Choose whether JARVIS sees all monitors together or a single screen during a live call.', null,
+      group('Live Screen Call', 'Start a real-time screen + voice call or choose which monitors JARVIS sees.', null,
+        el('div', { className: 'setting' },
+          el('span', {}, ls.active ? 'Live Screen Call is active 🔴' : 'Real-time Screen Vision & Voice',
+            el('small', { textContent: ls.active
+              ? 'JARVIS can currently see your shared screen and talk in real time'
+              : 'Share your screen with JARVIS over Gemini 3.8 Live with automatic privacy protection' })),
+          btn(ls.active ? 'End call' : 'Start Live Call', () => act('live_call', !ls.active), {
+            k: 'livescreen-toggle',
+            kind: ls.active ? 'ghost' : 'primary',
+            aria: ls.active ? 'End Live Screen Call' : 'Start Live Screen Call',
+          })),
         el('div', { className: 'setting' },
           el('span', {}, 'Screens to share',
             el('small', { textContent: lsMode === 'all'
@@ -1252,6 +1279,15 @@
           el('span', {}, 'Screen permission',
             el('small', { textContent: 'Reset the remembered screen picker so you can choose monitors again' })),
           link('Choose again', () => act('livescreen_reset'), { k: 'livescreen-reset', aria: 'Clear remembered Live Screen selection' }))),
+      group('Security Guardian', 'JARVIS protects your privacy, audits ports & key permissions, and fails closed on sensitive windows.', null,
+        toggle('Strict screen privacy (fail-closed)', 'Pause screen sharing automatically on password managers, incognito, .env/SSH keys, or window lookup errors', sec.strictPrivacyMode, () => act('strict_privacy'), 'strict-privacy'),
+        toggle('Background Security Guardian', 'Watch for newly opened public ports and weakened ~/.ssh or ~/.gg permissions', sec.guardianOn, () => act('security_guardian'), 'security-guardian'),
+        el('div', { className: 'setting' },
+          el('span', {}, audit ? `System security score: ${audit.score}/100 (${audit.status.toUpperCase()})` : 'System security audit',
+            el('small', { textContent: audit
+              ? (audit.findings?.length ? audit.findings.slice(0, 2).map((f) => `[${f.severity}] ${f.title}`).join(' · ') : 'No issues found — ports, firewall, and key permissions look good.')
+              : 'Check listening ports, firewall status, autostart items, and ~/.ssh / ~/.gg permissions' })),
+          btn('Run audit', () => act('security_audit'), { k: 'security-audit', kind: 'ghost', aria: 'Run local system security audit' }))),
       group('Permissions & startup', 'Choose what JARVIS V2 can do and when it starts.', null,
         toggle('Sound effects', 'Short cues for listening and actions', state.sound, () => act('sound'), 'sound'),
         toggle('Allow file edits and commands', 'Risky actions still ask first', state.actions, () => act('actions'), 'actions'),

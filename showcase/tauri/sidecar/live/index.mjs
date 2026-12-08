@@ -133,6 +133,7 @@ export function createLiveCallController({
   getScreenMode = () => 'all',
   onScreenModeChange = () => {},
   allowDesktopControl = () => false,
+  getStrictPrivacy = () => false,
   onActiveChange = () => {},
   log = () => {},
   // Injectable factories for unit/integration testing:
@@ -577,6 +578,7 @@ export function createLiveCallController({
         getActiveWindow: resolveWindow,
         screenStream,
         liveSession,
+        strictPrivacyMode: !!getStrictPrivacy(),
         userPausedRef: () => screenPaused,
         onPrivacyChange: ({ paused, reason }) => {
           privacyPaused = !!paused;

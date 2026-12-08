@@ -146,9 +146,30 @@ pub fn probe() -> Value {
     })
 }
 
+/// When running inside an AppImage (`APPIMAGE` or `APPDIR` set), AppRun exports `LD_LIBRARY_PATH`
+/// and GStreamer plugin paths pointing at the bundled AppDir. Scrub those before spawning the host's
+/// system `gst-launch-1.0` / `gst-inspect-1.0` so PipeWire (`pipewiresrc`) resolves cleanly against
+/// host libraries instead of failing inside the AppImage sandbox.
+fn scrub_appimage_env(cmd: &mut Command) {
+    if std::env::var_os("APPIMAGE").is_some() || std::env::var_os("APPDIR").is_some() {
+        for var in [
+            "LD_LIBRARY_PATH",
+            "GST_PLUGIN_SYSTEM_PATH",
+            "GST_PLUGIN_SYSTEM_PATH_1_0",
+            "GST_PLUGIN_PATH",
+            "GST_PLUGIN_PATH_1_0",
+            "GST_PLUGIN_SCANNER",
+            "GST_PLUGIN_SCANNER_1_0",
+        ] {
+            cmd.env_remove(var);
+        }
+    }
+}
+
 fn command_ok(program: &str, args: &[&str]) -> bool {
-    Command::new(program)
-        .args(args)
+    let mut cmd = Command::new(program);
+    scrub_appimage_env(&mut cmd);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -298,6 +319,7 @@ impl Capture {
             let args = pipeline_args_with_bounds(bound_w, bound_h, config.gst_rate(), config.quality, desc.node_id);
 
             let mut command = Command::new("gst-launch-1.0");
+            scrub_appimage_env(&mut command);
             command
                 .arg("-q")
                 .args(&args)
