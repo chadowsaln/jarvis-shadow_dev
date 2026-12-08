@@ -35,7 +35,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXkgMzE5QTRCMzJBN0NFRDM4OApSV1NJMDg2bk1rdWFNWXdhTEFmdUJwZlZiQWRlM0QxUkFSdDkvRXZockxEV0ZHck0veVJrTldkKwo=",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEFFRkI5RDdDQzQwMDAyNkQKUldSdEFnREVmSjM3cnUyajcralRHUGNKeFJqaUxxajNxQVRiNlgzTHBxOUlUQm5hT2gzdHk5VjYK",
       "endpoints": [
         "https://github.com/chadowsaln/jarvis-shadow_dev/releases/latest/download/latest.json",
         "https://raw.githubusercontent.com/chadowsaln/jarvis-shadow_dev/updates/latest.json"
