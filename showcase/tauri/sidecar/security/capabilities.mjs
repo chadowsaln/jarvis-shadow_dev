@@ -28,6 +28,16 @@ function clip(s, n = 200) {
   return t.length > n ? `${t.slice(0, n)}…` : t;
 }
 
+// Run one read-only command. Tests inject `execFileImpl`; otherwise the real execFile with an 8s timeout.
+async function runOnce(execFileImpl, cmd, args) {
+  let exec = execFileImpl;
+  if (!exec) {
+    const { execFile } = await import('node:child_process');
+    exec = (c, a) => new Promise((res, rej) => execFile(c, a, { timeout: 8000 }, (e, stdout, stderr) => e ? rej(e) : res({ stdout, stderr })));
+  }
+  return exec(cmd, args);
+}
+
 // ---------------------------------------------------------------------------
 // 1. Deep file-integrity snapshot (Wazuh FIM-style)
 // ---------------------------------------------------------------------------
@@ -285,13 +295,8 @@ export function bruteForceFindings(events = [], { now = Date.now(), windowMs = A
 
 /** Read recent journal auth failures through `journalctl` (read-only). Missing tool -> empty, never a crash. */
 export async function readAuthFailures({ execFileImpl, now = Date.now() } = {}) {
-  let exec = execFileImpl;
-  if (!exec) {
-    const { execFile } = await import('node:child_process');
-    exec = (cmd, args) => new Promise((res, rej) => execFile(cmd, args, { timeout: 8000 }, (e, stdout, stderr) => e ? rej(e) : res({ stdout, stderr })));
-  }
   try {
-    const r = await exec('journalctl', ['--no-pager', '-o', 'short-iso', '--since', '-1h', '-n', '800']);
+    const r = await runOnce(execFileImpl, 'journalctl', ['--no-pager', '-o', 'short-iso', '--since', '-1h', '-n', '800']);
     const lines = String(r?.stdout || '').split('\n');
     // Keep the original timestamps: parse `2026-12-11T05:56:38+03:00` prefixes when present.
     const events = [];
@@ -400,14 +405,9 @@ export function connectionFindings(connections = [], { manyDestThreshold = 25 } 
 
 /** Read `ss` once (with -p first, then without) and group by process. Read-only. */
 export async function auditApplicationConnections({ execFileImpl } = {}) {
-  let exec = execFileImpl;
-  if (!exec) {
-    const { execFile } = await import('node:child_process');
-    exec = (cmd, args) => new Promise((res, rej) => execFile(cmd, args, { timeout: 8000 }, (e, stdout, stderr) => e ? rej(e) : res({ stdout, stderr })));
-  }
   let out = '';
-  try { out = String((await exec('ss', ['-tunp'])).stdout || ''); }
-  catch { try { out = String((await exec('ss', ['-tun'])).stdout || ''); } catch { out = ''; } }
+  try { out = String((await runOnce(execFileImpl, 'ss', ['-tunp'])).stdout || ''); }
+  catch { try { out = String((await runOnce(execFileImpl, 'ss', ['-tun'])).stdout || ''); } catch { out = ''; } }
   const connections = parseConnections(out).filter((c) => c.state === 'ESTAB');
   const byProcess = groupConnectionsByProcess(connections);
   const findings = connectionFindings(connections);

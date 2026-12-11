@@ -53,6 +53,15 @@ function convertSchema(s, depth = 0) {
   return out;
 }
 
+function declarationFor(t, params) {
+  return {
+    name: t.name,
+    description: LIVE_DESCRIPTION_OVERRIDES[t.name] ?? clip(t.description || '', 600),
+    behavior: 'NON_BLOCKING',
+    parameters: convertSchema(params || { type: 'object', properties: {} }),
+  };
+}
+
 // A Zod schema is not JSON Schema: its fields live on .def/.shape, so passing one raw to the Live API
 // gives the model an empty parameter list and every structured call (canvas, model, map) is refused
 // or never tried. @kenkaiiii/gg-ai turns a tool into JSON Schema; this turns that into Gemini's dialect.
@@ -65,27 +74,15 @@ export async function toGeminiLiveDeclarationsAsync(tools = [], allowDesktopCont
     if (resolveToolSchema && params && typeof params === 'object' && (params._def || params._zod || typeof params.parse === 'function')) {
       try { params = resolveToolSchema(t) || params; } catch { /* keep the raw schema; convertSchema still bounds it */ }
     }
-    return {
-      name: t.name,
-      description: LIVE_DESCRIPTION_OVERRIDES[t.name] ?? clip(t.description || '', 600),
-      behavior: 'NON_BLOCKING',
-      parameters: convertSchema(params || { type: 'object', properties: {} }),
-    };
+    return declarationFor(t, params);
   });
 }
 
 export function toGeminiLiveDeclarations(tools = [], allowDesktopControl = false) {
   const allowed = new Set(LIVE_CALL_TOOL_ALLOWLIST(allowDesktopControl));
-  return (tools || [])
-    .filter((t) => allowed.has(t?.name))
-    .map((t) => ({
-      name: t.name,
-      // Bound the declaration size: Live Call sends every declaration on the WebSocket setup frame,
-      // and the draw tool's full description is very long (it gets a complete short one above).
-      description: LIVE_DESCRIPTION_OVERRIDES[t.name] ?? clip(t.description || '', 600),
-      behavior: 'NON_BLOCKING',
-      parameters: convertSchema(t.parameters || { type: 'object', properties: {} }),
-    }));
+  // Bound the declaration size: Live Call sends every declaration on the WebSocket setup frame,
+  // and the draw tool's full description is very long (it gets a complete short one above).
+  return (tools || []).filter((t) => allowed.has(t?.name)).map((t) => declarationFor(t, t.parameters));
 }
 
 export function createLiveToolBridge({

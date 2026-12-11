@@ -1,7 +1,7 @@
 import { checkUrl, checkRead } from '../safety.mjs';
 import { readSshdConfig, checkSshHardening, readGateway } from './hardening.mjs';
 import {
-  snapshotWatchedFiles, findingsFromSnapshot,
+  snapshotWatchedFiles, findingsFromSnapshot, scoreFindings,
   auditRuntimeBehaviour, auditBruteForce, auditApplicationConnections,
 } from './capabilities.mjs';
 
@@ -497,11 +497,7 @@ export async function auditNetworkSecurity({ execFileImpl, fsImpl } = {}) {
   const { findings: kf, sysctl } = await checkKernelNetworkHardening(fs);
   const { findings: df, dns } = await checkDnsAndMac(exec, fs);
   findings.push(...dedupeById([...pf, ...ff, ...kf, ...df.filter((f) => f.category === 'network')]));
-  // A critical finding counts like a high one: it is worse, not milder.
-  const high = findings.filter((f) => f.severity === 'high' || f.severity === 'critical').length;
-  const med = findings.filter((f) => f.severity === 'medium').length;
-  const score = Math.max(0, 100 - high * 20 - med * 10 - (findings.length - high - med) * 3);
-  const status = score >= 80 ? 'secure' : (score >= 50 ? 'warn' : 'risk');
+  const { score, status } = scoreFindings(findings);
   return {
     score,
     status,
@@ -546,7 +542,7 @@ export async function auditWifiSecurity({ execFileImpl } = {}) {
     const bssid = t.slice(2, 8).join(':').toUpperCase();
     const security = (t[8] || '').trim() || 'Open';
     const signal = Number(t[9]) || null;
-    return { active, ssid, bssid, security, signal, raw: line };
+    return { active, ssid, bssid, security, signal };
   };
 
   const aps = [];
@@ -600,10 +596,7 @@ export async function auditWifiSecurity({ execFileImpl } = {}) {
     }
   }
 
-  const high = findings.filter((f) => f.severity === 'high' || f.severity === 'critical').length;
-  const med = findings.filter((f) => f.severity === 'medium').length;
-  const score = Math.max(0, 100 - high * 20 - med * 10 - (findings.length - high - med) * 3);
-  const status = score >= 80 ? 'secure' : (score >= 50 ? 'warn' : 'risk');
+  const { score, status } = scoreFindings(findings);
   return { score, status, summary: `${findings.length} WiFi finding${findings.length === 1 ? '' : 's'} · ${aps.length} AP${aps.length === 1 ? '' : 's'} in range`, findings, wifi, checkedAt: Date.now() };
 }
 
@@ -646,14 +639,14 @@ export async function auditSystemSecurity({ execFileImpl, fsImpl, home } = {}) {
   const h = home || process.env.HOME;
   const findings = [];
   const { findings: pf, listeners, established } = await checkPortsAndConnections(exec);
-  const { findings: sf } = { findings: await checkSensitivePaths(fs, h) };
+  const sf = await checkSensitivePaths(fs, h);
   const { findings: ff, state: firewall } = await checkFirewall(exec);
   const { findings: kf, sysctl } = await checkKernelNetworkHardening(fs);
   const { findings: mf, selinux, dns } = await checkDnsAndMac(exec, fs);
   const wifiResult = await auditWifiSecurity({ execFileImpl: exec });
   // sshd only matters while it listens; an unreadable config is not an insecure one.
   const sshConfig = await readSshdConfig({ fsImpl: fs }).catch(() => ({ values: {}, sources: {}, files: [] }));
-  const { findings: shf } = { findings: checkSshHardening(sshConfig.values, listeners, sshConfig.sources) };
+  const shf = checkSshHardening(sshConfig.values, listeners, sshConfig.sources);
   // A changed default gateway is how a rogue access point or a wrong DHCP answer takes the network over.
   const gateway = await readGateway(exec);
   // The four extra layers (capabilities.mjs), read-only and best-effort: a failed layer never fails the audit,
@@ -665,10 +658,7 @@ export async function auditSystemSecurity({ execFileImpl, fsImpl, home } = {}) {
   const bruteForce = await auditBruteForce({ execFileImpl: exec }).catch(() => null);
   const appConnections = await auditApplicationConnections({ execFileImpl: exec }).catch(() => null);
   findings.push(...dedupeById([...pf, ...sf, ...ff, ...kf, ...mf, ...shf, ...wifiResult.findings, ...fimFindings, ...(runtime?.findings || []), ...(bruteForce?.findings || []), ...(appConnections?.findings || [])]));
-  const high = findings.filter((f) => f.severity === 'high' || f.severity === 'critical').length;
-  const med = findings.filter((f) => f.severity === 'medium').length;
-  const score = Math.max(0, 100 - high * 20 - med * 10 - (findings.length - high - med) * 3);
-  const status = score >= 80 ? 'secure' : (score >= 50 ? 'warn' : 'risk');
+  const { score, status } = scoreFindings(findings);
   return {
     score,
     status,

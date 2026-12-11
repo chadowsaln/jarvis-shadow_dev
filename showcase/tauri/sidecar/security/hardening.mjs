@@ -78,34 +78,20 @@ function sshListening(listeners = []) {
 /** Findings for a reachable sshd whose config allows root, empty passwords or password-only login. `sources` maps
  *  each setting to the file that set it, so the fix edits that file and not one sshd never reads. */
 export function checkSshHardening(values = {}, listeners = [], sources = {}) {
-  const findings = [];
-  if (!sshListening(listeners)) return findings;
-  const root = values.permitrootlogin;
-  if (root === 'yes') {
-    findings.push({
-      id: 'ssh-root-login', category: 'ssh', severity: 'high',
-      title: 'SSH allows logging in as root',
-      detail: 'PermitRootLogin yes',
-      fix: sshFixCommand('ssh-root-login', sources),
-    });
-  }
-  if (values.permitemptypasswords === 'yes') {
-    findings.push({
-      id: 'ssh-empty-passwords', category: 'ssh', severity: 'critical',
-      title: 'SSH allows accounts with an empty password',
-      detail: 'PermitEmptyPasswords yes',
-      fix: sshFixCommand('ssh-empty-passwords', sources),
-    });
-  }
-  if (values.passwordauthentication === 'yes') {
-    findings.push({
-      id: 'ssh-password-auth', category: 'ssh', severity: 'medium',
-      title: 'SSH accepts passwords (brute force and guessing)',
-      detail: 'PasswordAuthentication yes',
-      fix: sshFixCommand('ssh-password-auth', sources),
-    });
-  }
-  return findings;
+  if (!sshListening(listeners)) return [];
+  const checks = [
+    ['ssh-root-login', 'PermitRootLogin', values.permitrootlogin === 'yes', 'high'],
+    ['ssh-empty-passwords', 'PermitEmptyPasswords', values.permitemptypasswords === 'yes', 'critical'],
+    ['ssh-password-auth', 'PasswordAuthentication', values.passwordauthentication === 'yes', 'medium'],
+  ];
+  return checks.filter(([, , on]) => on).map(([id, option, , severity]) => ({
+    id, category: 'ssh', severity,
+    title: option === 'PermitRootLogin' ? 'SSH allows logging in as root'
+      : option === 'PermitEmptyPasswords' ? 'SSH allows accounts with an empty password'
+      : 'SSH accepts passwords (brute force and guessing)',
+    detail: `${option} yes`,
+    fix: sshFixCommand(id, sources),
+  }));
 }
 
 /** The default gateway (the router this computer sends traffic through). A changed gateway is how a rogue access
@@ -182,8 +168,10 @@ export function buildHardeningPlan(report = {}) {
       needsRoot: !!command && /^\s*sudo\b/.test(command),
     });
   };
-  for (const group of AREAS) for (const f of findings) if (group.match(f)) add(f, group.area);
-  for (const f of findings) if (!steps.some((s) => s.id === f.id)) add(f, 'other');
+  const orderedFindings = AREAS.flatMap((g) => findings.filter((f) => g.match(f)));
+  const usedIds = new Set(orderedFindings.map((f) => f.id));
+  for (const f of orderedFindings) add(f, AREAS.find((g) => g.match(f)).area);
+  for (const f of findings) if (!usedIds.has(f.id)) add(f, 'other');
 
   // Kernel settings set with sysctl -w are gone after a reboot: one step keeps them.
   const kernel = steps.filter((s) => s.area === 'kernel' && s.commands.length);
