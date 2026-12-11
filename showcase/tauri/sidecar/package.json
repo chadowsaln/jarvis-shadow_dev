@@ -28,13 +28,13 @@
     "test:security-e2e": "node test/security-e2e.mjs"
   },
   "dependencies": {
-    "@anthropic-ai/claude-agent-sdk": "0.3.321",
+    "@anthropic-ai/claude-agent-sdk": "0.3.339",
     "@anthropic-ai/sdk": "1.20.0",
     "@kenkaiiii/gg-agent": "5.100.0",
     "@kenkaiiii/gg-ai": "5.100.0",
     "@kenkaiiii/gg-core": "5.100.0",
     "@kenkaiiii/ggcoder": "5.100.0",
-    "@opentelemetry/api": "1.9.0",
+    "@opentelemetry/api": "1.10.0",
     "@respan/respan": "2.5.0",
     "dbus-next": "^0.10.2",
     "pino": "^10.4.0",
