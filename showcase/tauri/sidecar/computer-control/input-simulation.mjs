@@ -64,7 +64,10 @@ async function glide(moveTo, x, y, durationMs, stepLimit) {
 
 // ---------------------------------------------------------------- ydotool
 
-const YDOTOOL_REMEDIATION = 'Run the ydotoold daemon for this user (systemctl --user enable --now ydotoold, or ydotoold &) and make sure the socket is in XDG_RUNTIME_DIR. On X11, install xdotool instead.';
+// What to do when no input method works at all, told in one place so every failure names the same three ways.
+const NO_BACKEND = 'If none of these work: build the JARVIS V2 input helper (./build.sh in showcase/tauri, or set ROAMIES_INPUT to it) for the desktop portal on Wayland, install xdotool on X11, or install and run ydotoold.';
+
+const YDOTOOL_REMEDIATION = `Run the ydotoold daemon for this user (systemctl --user enable --now ydotoold, or ydotoold &) and make sure the socket is in XDG_RUNTIME_DIR. On X11, install xdotool instead. ${NO_BACKEND}`;
 
 class YdotoolBackend {
   constructor() {
@@ -89,7 +92,7 @@ class YdotoolBackend {
     if (!IS_LINUX) {
       result = unavail('Input simulation is for Linux.', '');
     } else if (!(await hasCommand('ydotool'))) {
-      result = unavail('ydotool is not installed.', 'Install ydotool (dnf install ydotool / apt install ydotool), or use xdotool on X11.');
+      result = unavail('ydotool is not installed.', `Install ydotool (dnf install ydotool / apt install ydotool), or use xdotool on X11. ${NO_BACKEND}`);
     } else {
       let stat = null;
       try { stat = fs.statSync(this.socket); } catch { /* missing */ }
@@ -244,7 +247,7 @@ class XdotoolBackend {
     let result;
     if (!IS_LINUX) result = unavail('Input simulation is for Linux.', '');
     else if (!process.env.DISPLAY) result = unavail('There is no X display (DISPLAY is not set), so xdotool cannot send input.', 'On Wayland install and run ydotoold, or use an X11 session.');
-    else if (!(await hasCommand('xdotool'))) result = unavail('xdotool is not installed.', 'Install xdotool (dnf install xdotool / apt install xdotool).');
+    else if (!(await hasCommand('xdotool'))) result = unavail('xdotool is not installed.', `Install xdotool (dnf install xdotool / apt install xdotool). ${NO_BACKEND}`);
     else result = { ok: true, backend: 'xdotool', display: process.env.DISPLAY };
     this._probe = result;
     this._probeAt = Date.now();
@@ -346,5 +349,7 @@ export async function selectInputBackend() {
 let instance = null;
 /** Synchronous constructor kept for callers that only need the ydotool object. */
 export function createInputSimulator() { return new YdotoolBackend(); }
+/** The backend for this session. When nothing works, the ydotool object still comes back and its calls raise
+ *  the full "no input method" message, so a tool fails with advice instead of a crash. */
 export async function getInputSimulator() { if (!instance) instance = await selectInputBackend(); return instance || new YdotoolBackend(); }
 export { YdotoolBackend, XdotoolBackend };

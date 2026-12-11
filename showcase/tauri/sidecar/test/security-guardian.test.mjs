@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {
   auditSystemSecurity,
   auditNetworkSecurity,
+  auditWifiSecurity,
   hardenLocalDataDir,
   scanTextForSecrets,
   checkUrlSafety,
@@ -118,6 +119,188 @@ assert.equal(alerts.length, 0);
 await g.runAudit({ execFileImpl: execRisky, fsImpl: fsRisky });
 assert.ok(alerts.some((a) => a.type === 'new-listener'));
 assert.ok(alerts.some((a) => a.type === 'new-finding'));
-assert.ok(alerts.some((a) => a.type === 'firewall-disabled'));
+// The risky mock cannot answer firewall-cmd at all, which reads as "unknown", not "off": no false alarm.
+assert.equal(alerts.some((a) => a.type === 'firewall-disabled'), false);
 g.stop();
+// A busy socket is the same socket: the queue counters move, the listener does not. Raw-line comparison reported
+// the browser's mDNS socket as a new listener every poll.
+{
+  const header = 'Netid State Recv-Q Send-Q Local Address:Port Peer Address:Port\n';
+  const base = header + 'tcp LISTEN 0 128 127.0.0.1:22 0.0.0.0:*\nudp UNCONN 0      0      224.0.0.251:5353   0.0.0.0:*    users:(("brave",pid=9870,fd=265))\n';
+  const busy = header + 'tcp LISTEN 0 128 127.0.0.1:22 0.0.0.0:*\nudp UNCONN 0      3      224.0.0.251:5353   0.0.0.0:*    users:(("brave",pid=9870,fd=265))\n';
+  const withSs = (out) => async (cmd, args = []) => (cmd === 'ss' ? { stdout: out } : execOk(cmd, args));
+  const quiet = [];
+  const g2 = createSecurityGuardian({ onAlert: (a) => quiet.push(a), execFileImpl: withSs(base), fsImpl: fsMock, home: '/tmp/x', pollMs: 100000 });
+  await g2.runAudit();
+  await g2.runAudit({ execFileImpl: withSs(busy) });
+  assert.equal(quiet.filter((a) => a.type === 'new-listener').length, 0, 'a busy socket is not a new listener');
+  g2.stop();
+}
+
+// A firewall state the audit could not read is not a disabled firewall (firewalld was running when the log said
+// "Firewall became inactive"), and an ephemeral port is not a finding.
+{
+  const execNoFw = async () => { throw Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' }); };
+  const fwAlerts = [];
+  const g3 = createSecurityGuardian({ onAlert: (a) => fwAlerts.push(a), execFileImpl: execOk, fsImpl: fsMock, home: '/tmp/x', pollMs: 100000 });
+  await g3.runAudit();
+  const unreadable = await g3.runAudit({ execFileImpl: execNoFw, fsImpl: fsMock });
+  assert.ok(unreadable.findings.some((f) => f.id === 'firewall-unknown'));
+  assert.equal(fwAlerts.some((a) => a.type === 'firewall-disabled'), false, 'an unreadable state is not a dead firewall');
+  assert.equal(fwAlerts.some((a) => a.type === 'new-finding' && a.detail.includes('firewall-unknown')), false);
+  g3.stop();
+
+  const execEphemeral = async (cmd, args = []) => {
+    if (cmd === 'ss' && args.includes('established')) return { stdout: 'Netid Recv-Q Send-Q Local Address:Port Peer Address:Port\ntcp 0 0 192.168.1.5:51234 142.250.72.14:443\n' };
+    if (cmd === 'ss') return { stdout: 'tcp LISTEN 0 128 0.0.0.0:51603 0.0.0.0:* users:(("brave",pid=1,fd=9))\ntcp LISTEN 0 128 0.0.0.0:8080 0.0.0.0:*\n' };
+    return execOk(cmd, args);
+  };
+  const eph = await auditNetworkSecurity({ execFileImpl: execEphemeral, fsImpl: fsMock });
+  assert.equal(eph.findings.some((f) => f.id === 'port-51603'), false, 'an ephemeral listener is not a finding');
+  assert.ok(eph.findings.some((f) => f.id === 'port-8080'), 'a fixed port stays a finding');
+}
+
+// One listener per port, not per socket (IPv4 + IPv6 + two processes), and desktop discovery / KDE Connect
+// sockets are not exposure.
+{
+  const execDupes = async (cmd, args = []) => {
+    if (cmd === 'ss' && args.includes('established')) return { stdout: 'Netid Recv-Q Send-Q Local Address:Port Peer Address:Port\n' };
+    if (cmd === 'ss') {
+      return { stdout: [
+        'tcp LISTEN 0 4096 0.0.0.0:5355 0.0.0.0:*',
+        'tcp LISTEN 0 4096 [::]:5355 [::]:*',
+        'udp UNCONN 0 0 *:1716 *:* users:(("kdeconnectd",pid=1867,fd=15))',
+        'tcp LISTEN 0 128 0.0.0.0:9000 0.0.0.0:*',
+        'tcp LISTEN 0 128 [::]:9000 [::]:*',
+      ].join('\n') };
+    }
+    return execOk(cmd, args);
+  };
+  const dup = await auditNetworkSecurity({ execFileImpl: execDupes, fsImpl: fsMock });
+  assert.equal(dup.findings.filter((f) => f.id === 'port-9000').length, 1, 'one finding per port, not per socket');
+  assert.equal(dup.findings.some((f) => f.id === 'port-5355' || f.id === 'port-1716'), false, 'desktop discovery and KDE Connect are not findings');
+}
+
+// auditWifiSecurity detects open networks, evil twins, WEP, WPA1 and weak signal
+const execWifi = async (cmd) => ({ stdout: 'yes:HomeNet:AA:BB:CC:DD:EE:FF:WPA2:15\nno:HomeNet:11:22:33:44:55:66:Open:80\n' });
+const wr = await auditWifiSecurity({ execFileImpl: execWifi });
+assert.ok(wr.findings.some((f) => f.id === 'wifi-open-network' || f.id.startsWith('wifi-open-nearby-')));
+assert.ok(wr.findings.some((f) => f.id.startsWith('wifi-evil-twin-')));
+assert.ok(wr.findings.some((f) => f.id === 'wifi-weak-signal'));
+assert.equal(typeof wr.wifi.ssid, 'string');
+// ---------- hardening: sshd, the rest of the kernel settings, the gateway, and the plan ----------
+{
+  const { parseSshdConfig, parseSshdRules, sshFixCommand, checkSshHardening, buildHardeningPlan, planText } = await import('../security/hardening.mjs');
+
+  // sshd keeps the first value it obtains; comments never count.
+  const values = parseSshdConfig([
+    { name: 'drop.conf', text: 'PermitRootLogin no\n# PermitRootLogin yes\n' },
+    { name: 'main', text: 'PermitRootLogin yes\nPasswordAuthentication yes\nPermitEmptyPasswords yes\n' },
+  ]);
+  assert.equal(values.permitrootlogin, 'no', 'the first value wins');
+  assert.equal(values.passwordauthentication, 'yes');
+  const rules = parseSshdRules([
+    { name: '/etc/ssh/sshd_config.d/50-redhat.conf', text: 'PasswordAuthentication yes\n' },
+    { name: '/etc/ssh/sshd_config', text: '#PermitRootLogin yes\nPasswordAuthentication no\n' },
+  ]);
+  assert.equal(rules.sources.passwordauthentication, '/etc/ssh/sshd_config.d/50-redhat.conf', 'the winning value names its file');
+  assert.equal(rules.sources.permitrootlogin, undefined, 'a commented line sets nothing');
+
+  // A config on a machine that runs no sshd changes nothing: not a finding.
+  assert.deepEqual(checkSshHardening(values, ['tcp LISTEN 0 128 127.0.0.1:631 0.0.0.0:* users:(("cupsd",pid=9,fd=3))']), []);
+  const sshFindings = checkSshHardening(
+    { permitrootlogin: 'yes', permitemptypasswords: 'yes', passwordauthentication: 'yes' },
+    ['tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=7,fd=3))'],
+  );
+  assert.ok(sshFindings.some((f) => f.id === 'ssh-root-login'), 'root login over ssh is a finding');
+  assert.ok(sshFindings.some((f) => f.id === 'ssh-empty-passwords'), 'an empty ssh password is a critical finding');
+  assert.equal(sshFindings.find((f) => f.id === 'ssh-empty-passwords').severity, 'critical');
+
+  // The rest of the kernel network settings (spoofing, Smurf amplification, unseen martians).
+  const execSshd = async (cmd, args = []) => {
+    if (cmd === 'ss' && args.includes('established')) return { stdout: 'Netid Recv-Q Send-Q Local Address:Port Peer Address:Port\n' };
+    if (cmd === 'ss') return { stdout: 'tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=7,fd=3))\n' };
+    if (cmd === 'ip' && args.includes('default')) return { stdout: 'default via 192.168.1.1 dev wlan0 proto dhcp metric 600\n' };
+    return execOk(cmd, args);
+  };
+  const fsSshd = {
+    ...fsMock,
+    readdir: async (p) => (p === '/etc/ssh/sshd_config.d' ? ['50-redhat.conf'] : []),
+    readFile: async (p) => {
+      if (p === '/etc/ssh/sshd_config.d/50-redhat.conf') return 'PasswordAuthentication yes\n';
+      if (p === '/etc/ssh/sshd_config') return 'PermitRootLogin yes\n';
+      if (p.endsWith('accept_source_route')) return '1\n';
+      if (p.endsWith('icmp_echo_ignore_broadcasts')) return '0\n';
+      if (p.endsWith('log_martians')) return '0\n';
+      return fsMock.readFile(p);
+    },
+  };
+  const rSsh = await auditSystemSecurity({ execFileImpl: execSshd, fsImpl: fsSshd, home: '/tmp/x' });
+  assert.ok(rSsh.findings.some((f) => f.id === 'ssh-root-login'), 'the audit reads sshd through its drop-ins');
+  assert.ok(rSsh.findings.some((f) => f.id === 'ssh-password-auth'));
+
+  // The fix edits the file that set the value. A drop-in sets PasswordAuthentication, so a sed on sshd_config
+  // would change nothing; PermitRootLogin comes from the main file, so that fix stays there.
+  const sshPlan = buildHardeningPlan(rSsh);
+  const pwStep = sshPlan.steps.find((s) => s.id === 'ssh-password-auth');
+  assert.ok(pwStep.commands[0].includes('/etc/ssh/sshd_config.d/50-redhat.conf'), `the password fix targets the drop-in, got: ${pwStep.commands[0]}`);
+  assert.equal(pwStep.commands[0].split('/etc/ssh/sshd_config').length, 2, 'the main sshd_config stays out: the path appears only inside the drop-in path');
+  const rootStep = sshPlan.steps.find((s) => s.id === 'ssh-root-login');
+  assert.ok(rootStep.commands[0].endsWith("'/etc/ssh/sshd_config'"), `the root fix targets the main file, got: ${rootStep.commands[0]}`);
+  assert.ok(rootStep.commands[0].includes('PermitRootLogin prohibit-password'), 'the root fix sets the safe value');
+  assert.ok(pwStep.commands[0].includes('PasswordAuthentication no'), 'the password fix sets the safe value');
+  // No source known (a value that no file sets): the main file is the right place to add it.
+  assert.equal(sshFixCommand('ssh-password-auth'), "sudo sed -i -E 's/^[[:space:]]*PasswordAuthentication[[:space:]=].*/PasswordAuthentication no/I' '/etc/ssh/sshd_config'");
+  // A file name is quoted: a space or a quote in the name cannot change the command.
+  assert.ok(sshFixCommand('ssh-password-auth', { passwordauthentication: "/etc/ssh/sshd_config.d/50 a'b.conf" }).endsWith(`'/etc/ssh/sshd_config.d/50 a'\\''b.conf'`));
+  assert.equal(sshFixCommand('firewall-inactive'), null, 'only sshd findings get an sshd fix');
+  // The fix edits the live line only, so a comment above it keeps its text.
+  assert.ok(!sshFixCommand('ssh-password-auth', {}).includes('#*'), 'the sed does not match comments');
+  assert.ok(rSsh.findings.some((f) => f.id === 'net-accept-source-route'));
+  assert.ok(rSsh.findings.some((f) => f.id === 'net-icmp-broadcast'));
+  assert.ok(rSsh.findings.some((f) => f.id === 'net-log-martians'));
+  assert.deepEqual(rSsh.gateway, { ip: '192.168.1.1', dev: 'wlan0' }, 'the audit knows the router it talks through');
+
+  // The router changed: the guardian says so once (a rogue AP or a wrong DHCP answer looks like this).
+  {
+    const gwAlerts = [];
+    const gwOther = async (cmd, args = []) => (cmd === 'ip' ? { stdout: 'default via 192.168.1.9 dev wlan0\n' } : execSshd(cmd, args));
+    const g4 = createSecurityGuardian({ onAlert: (a) => gwAlerts.push(a), execFileImpl: execSshd, fsImpl: fsSshd, home: '/tmp/x', pollMs: 100000 });
+    await g4.runAudit();
+    assert.equal(gwAlerts.some((a) => a.type === 'gateway-changed'), false, 'the first audit sets the baseline');
+    await g4.runAudit({ execFileImpl: gwOther });
+    assert.ok(gwAlerts.some((a) => a.type === 'gateway-changed'), 'a new default gateway is an alert');
+    g4.stop();
+  }
+
+  // The plan: firewall first, the kernel settings kept after a reboot, nothing run, root marked.
+  const plan = buildHardeningPlan({
+    checkedAt: 1,
+    findings: [
+      { id: 'firewall-inactive', category: 'network', severity: 'high', title: 'firewalld is not running', fix: 'sudo systemctl enable --now firewalld' },
+      { id: 'firewall-unknown', category: 'network', unverified: true, severity: 'medium', title: 'Could not read the firewall state', fix: 'Check firewalld' },
+      { id: 'port-risky-6379', category: 'network', severity: 'high', title: 'High-risk service exposed on all interfaces: 6379', fix: 'Bind redis-server to 127.0.0.1 or block via firewalld' },
+      { id: 'net-syncookies', category: 'network', severity: 'medium', title: 'TCP SYN cookies disabled', fix: 'sudo sysctl -w net.ipv4.tcp_syncookies=1' },
+      { id: 'net-log-martians', category: 'network', severity: 'low', title: 'Martians not logged', fix: 'sudo sysctl -w net.ipv4.conf.all.log_martians=1' },
+      { id: 'perm-/tmp/x/.ssh', category: 'permissions', severity: 'medium', title: 'Sensitive dir world accessible', fix: 'chmod 700 /tmp/x/.ssh' },
+      { id: 'wifi-open-network', category: 'wifi', severity: 'critical', title: 'Open WiFi', fix: 'Disconnect and connect only to WPA2/WPA3 networks' },
+    ],
+  });
+  assert.equal(plan.steps[0].area, 'firewall', 'the firewall comes first');
+  assert.equal(plan.steps.some((s) => s.id === 'firewall-unknown'), false, 'an unreadable state is not a step');
+  assert.equal(plan.steps.find((s) => s.id === 'wifi-open-network').commands.length, 0, 'advice carries no command');
+  assert.equal(plan.steps.find((s) => s.id === 'wifi-open-network').advice, 'Disconnect and connect only to WPA2/WPA3 networks');
+  assert.ok(plan.steps.find((s) => s.id === 'perm-/tmp/x/.ssh').verify.startsWith('stat -c'), 'permissions steps say how to check');
+  assert.equal(plan.steps.find((s) => s.id === 'perm-/tmp/x/.ssh').needsRoot, false, 'chmod on your own folder needs no root');
+  assert.ok(plan.steps.some((s) => s.id === 'kernel-persist'), 'kernel settings are kept after a reboot');
+  assert.ok(plan.steps.filter((s) => s.id === 'kernel-persist')[0].commands[0].includes('/etc/sysctl.d/99-jarvis-hardening.conf'));
+  assert.ok(plan.steps.every((s) => !s.commands.some((c) => /\brm\s+-rf\b|\bmkfs\b|\bdd\b/.test(c))), 'no destructive command');
+  assert.ok(plan.steps.some((s) => s.needsRoot), 'root steps are marked');
+  assert.ok(plan.steps.every((s) => typeof s.title === 'string' && s.title.length > 0), 'every step says what it fixes');
+  const text = planText(plan);
+  assert.ok(text.includes('read-only') && text.includes('nothing changed'), 'the plan says it changes nothing');
+  assert.ok(text.includes('sudo sysctl -w net.ipv4.tcp_syncookies=1'), 'each step carries its exact command');
+  assert.ok(planText({ steps: [] }).includes('Nothing to harden'));
+}
+
 console.log('security-guardian tests: passed');

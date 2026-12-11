@@ -1,6 +1,6 @@
 // Unit tests for Async NON_BLOCKING AgentCore Tool Bridge (Phase 4).
 import assert from 'node:assert/strict';
-import { toGeminiLiveDeclarations, createLiveToolBridge } from '../live/tool-bridge.mjs';
+import { toGeminiLiveDeclarations, toGeminiLiveDeclarationsAsync, createLiveToolBridge, LIVE_DRAW_DESCRIPTION } from '../live/tool-bridge.mjs';
 import { createExecutor } from '../agentcore/executor.mjs';
 import { createPlan } from '../agentcore/planner.mjs';
 
@@ -75,6 +75,62 @@ const sampleTools = [
     realTools.map((t) => t.name),
     'desktop interaction tools are exposed when allowDesktopControl is true',
   );
+
+  // Regression: drawing must be available inside a live call (maps/diagrams/cards), not only
+  // turn-based chat. The declaration is intentionally bounded in size.
+  const drawTools = [
+    { name: 'draw', description: 'x'.repeat(5000), parameters: { type: 'object', properties: { beats: { type: 'array', description: 'y'.repeat(500), items: { type: 'object', properties: {} } } } } },
+    { name: 'see_photo', description: 'See a photo', parameters: { type: 'object', properties: { query: { type: 'string' } } } },
+  ];
+  const drawDecls = toGeminiLiveDeclarations(drawTools, false);
+  assert.deepEqual(drawDecls.map((d) => d.name), ['draw', 'see_photo']);
+  // Regression: clipping the real description at 600 characters cut it before canvas/shapes were ever mentioned,
+  // so a live call could not make shapes and behaved as if drawing were impossible.
+  assert.equal(drawDecls[0].description, LIVE_DRAW_DESCRIPTION, 'draw arrives with its own complete live description');
+  assert.ok(!drawDecls[0].description.includes('…'), 'the live draw description is not cut');
+  assert.ok(drawDecls[0].description.includes('canvas') && drawDecls[0].description.includes('area|line|dot|text'), 'a live call is told it can make shapes on a canvas');
+  assert.ok(drawDecls[0].description.includes('Never tell the user a drawing is not possible'), 'a live call never refuses a drawing');
+  assert.ok(drawDecls[0].parameters.properties.beats.description.length <= 121, 'property descriptions are bounded');
+  // Regression: the real draw tool's parameters are a Zod schema, not JSON Schema. Passing one raw to the Live API
+  // gives the model no beats/marks fields at all, so canvas and model calls are never made in a live call.
+  const { tools: realDrawTools } = await import('../tools.mjs').then(async (m) => {
+    const noop = async () => {};
+    return m.createTools({ allowActions: false, ui: () => {}, ask: async () => false, openUrl: noop, onCommitments: noop, showList: noop, fmtWhen: String, commitmentsText: () => '', userName: 'T' });
+  });
+  const realDraw = realDrawTools.find((t) => t.name === 'draw');
+  assert.ok(realDraw, 'the real draw tool exists');
+  // Raw (Zod) path really is empty, which is the bug this guards against.
+  const rawDecl = toGeminiLiveDeclarations([realDraw], false)[0];
+  assert.equal(Object.keys(rawDecl.parameters.properties || {}).length, 0, 'a raw Zod schema carries no JSON properties');
+  const liveDrawDecls = await toGeminiLiveDeclarationsAsync([realDraw], false);
+  assert.equal(liveDrawDecls.length, 1);
+  assert.deepEqual(Object.keys(liveDrawDecls[0].parameters.properties).sort(), ['beats', 'edit', 'target'], 'the live draw schema lists its real fields');
+  assert.ok(JSON.stringify(liveDrawDecls[0].parameters).includes('"canvas"'), 'the kind enum reaches the live model');
+  assert.ok(JSON.stringify(liveDrawDecls[0].parameters).includes('"shapes"'), 'canvas shapes reach the live model');
+
+  // Its own windows open during a call too (its screen only, nothing acted on for the user).
+  const ownWindows = [
+    { name: 'show_list', description: 'Show the list', parameters: { type: 'object', properties: {} } },
+    { name: 'list_commitments', description: 'Read commitments', parameters: { type: 'object', properties: {} } },
+    { name: 'plan_steps', description: 'Show the steps', parameters: { type: 'object', properties: {} } },
+    { name: 'set_appearance', description: 'Change the look', parameters: { type: 'object', properties: {} } },
+    { name: 'security_harden_plan', description: 'Plan hardening', parameters: { type: 'object', properties: {} } },
+  ];
+  assert.deepEqual(
+    toGeminiLiveDeclarations(ownWindows, false).map((d) => d.name),
+    ['show_list', 'list_commitments', 'plan_steps', 'set_appearance', 'security_harden_plan'],
+    'its own windows and the read-only hardening plan are available without the desktop-control flag',
+  );
+  // They were let into the call because they are safe on their own: no approval, its own screen only.
+  const { createTools } = await import('../tools.mjs');
+  const noop = async () => {};
+  const { tools: uiTools } = createTools({ allowActions: false, ui: () => {}, ask: async () => false, openUrl: noop, onCommitments: noop, showList: noop, fmtWhen: String, commitmentsText: () => '', userName: 'Test' });
+  for (const name of ['show_list', 'list_commitments', 'plan_steps', 'set_appearance', 'security_harden_plan']) {
+    const t = uiTools.find((x) => x.name === name);
+    assert.ok(t, `${name} is a real tool`);
+    assert.equal(t.permission.requiresApproval, false, `${name} never asks for approval`);
+    assert.ok(['observe', 'assist'].includes(t.permission.level), `${name} changes nothing of the user's (${t.permission.level})`);
+  }
 }
 
 // 2. AgentCore routing, truncation, unlisted tool rejection, approval denial, and cancellation
@@ -91,8 +147,8 @@ const sampleTools = [
   };
 
   const agentCore = {
-    async execute(name, args, { signal }) {
-      coreExecs.push({ name, args });
+    async execute(name, args, { signal, toolCallId }) {
+      coreExecs.push({ name, args, toolCallId });
       if (name === 'read_file' && args?.path === 'huge.txt') {
         return { ok: true, result: 'A'.repeat(200) };
       }
@@ -129,6 +185,8 @@ const sampleTools = [
   liveSession.onToolCall([{ id: 'c-read', name: 'read_file', args: { path: 'huge.txt' } }]);
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(coreExecs.length, 1);
+  // The call id is the drawing's id in the overlay, so a tool must receive it.
+  assert.equal(coreExecs[0].toolCallId, 'c-read', 'the live call id reaches the tool');
   assert.equal(sentResponses.at(-1).id, 'c-read');
   assert.equal(sentResponses.at(-1).response.ok, true);
   assert.equal(sentResponses.at(-1).response.result.length, 51, 'truncated to maxResultChars + ellipsis');

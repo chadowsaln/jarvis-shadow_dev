@@ -1,13 +1,15 @@
-// Optional live check of the two outside services, for a person with their own keys. Not part of `npm test`:
+// Optional live check of the outside services, for a person with their own keys. Not part of `npm test`:
 // `npm run test:services` (add --research to also run a paid Exa research run).
 //
-//   RESPAN_API_KEY=rsp-… EXA_API_KEY=… npm run test:services
+//   RESPAN_API_KEY=rsp-… EXA_API_KEY=… CAMELRUN_API_KEY=cr_live_… npm run test:services
 //
 // What it can and cannot prove: a flush that does not throw means the SDK built and sent a batch, not that Respan
 // stored it (check the dashboard). A search that returns results means the Exa key, network and quota all work.
-// Nothing here prints a key.
+// A camelRun session that answers twice means the tenant key, the cloud environment, the agent and a same-session
+// follow-up all work; it creates real (billed) runs at camelRun. Nothing here prints a key.
 import { initRespan, startRequestTrace, endRequestTrace, recordLlmTurn, recordToolCall, flushRespan, shutdownRespan, respanStatus } from '../respan.mjs';
 import { exaSearch, setExaKey } from '../exa.mjs';
+import { verifyCamelRun } from '../camelrun.mjs';
 
 const research = process.argv.includes('--research');
 const out = [];
@@ -15,8 +17,10 @@ const fail = (what, why) => { out.push(`✗ ${what}: ${why}`); return false; };
 
 const respanKey = String(process.env.RESPAN_API_KEY || '').trim();
 const exaKey = String(process.env.EXA_API_KEY || '').trim();
+const camelRunKey = String(process.env.CAMELRUN_API_KEY || '').trim();
 if (!respanKey) out.push('· Respan: skipped (no RESPAN_API_KEY)');
 if (!exaKey) out.push('· Exa: skipped (no EXA_API_KEY)');
+if (!camelRunKey) out.push('· camelRun: skipped (no CAMELRUN_API_KEY)');
 
 let ok = true;
 
@@ -53,6 +57,16 @@ if (exaKey) {
   setExaKey(null);
 }
 
+if (camelRunKey) {
+  // One cloud environment, one agent, one session: a test reply, then a follow-up in the same session.
+  try {
+    const r = await verifyCamelRun();
+    out.push(`✓ camelRun: session ${r.sessionId} replied "${r.firstReply}", then "${r.followUpReply}" to the follow-up in the same session`);
+  } catch (e) {
+    ok = fail('camelRun', e.message) && ok;
+  }
+}
+
 console.log(out.join('\n'));
-if (!respanKey && !exaKey) console.log('Nothing ran: set RESPAN_API_KEY and/or EXA_API_KEY.');
+if (!respanKey && !exaKey && !camelRunKey) console.log('Nothing ran: set RESPAN_API_KEY, EXA_API_KEY and/or CAMELRUN_API_KEY.');
 process.exit(ok ? 0 : 1);

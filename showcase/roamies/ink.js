@@ -1019,6 +1019,7 @@
     math: (m) => drawMath(m),
     geometry: (m) => drawGeometry(m),
     map: (m) => drawMap(m),
+    canvas: (m) => drawCanvas(m),
     quiz: (m) => drawQuiz(m),
     ticket: (m) => drawTicket(m),
     medal: (m) => drawMedal(m),
@@ -1697,6 +1698,61 @@
     for (const q of shaded) { if (inMap(q.c)) await tap(x + q.c[0], y + q.c[1]); q.born = now(); touch(0.5); await sleep(120); }
     for (const p of pins) { if (inMap(p.at)) await tap(x + p.at[0], y + p.at[1]); p.born = now(); sfx('blip'); touch(0.4); await sleep(90); }
     for (const q of routes) await trace(q.pts.map(([px, py]) => [px + x, py + y]), clamp(len(q.pts) / 500, 0.3, 0.9), (e) => (q.p = e));
+    touch(1);
+  }
+
+  // ---------------------------------------------------------------- canvas: a drawing the model lays out itself
+  // Anything the country outlines do not have: a game map (Erangel), an invented island, a floor plan. Shapes come as
+  // fractions of the drawing (0 to 1, x right, y down), so one set of numbers works at any card size, and the card can
+  // be resized without the picture coming apart. Areas are filled, lines are traced, dots land one by one.
+  async function drawCanvas(m) {
+    const PAD = 12, NF = `600 11px ${MONO}`, fallback = m.tone ?? 'accent';
+    const list = (m.shapes ?? []).filter((s) => (s.points ?? []).length);
+    const aspect = clamp(Number(m.aspect) || 1.35, 0.6, 2.4);
+    let aw = Math.min(470, scr()[2] - scr()[0] - 80), ah = Math.round(aw / aspect);
+    if (ah > 320) { ah = 320; aw = Math.max(200, Math.round(ah * aspect)); }
+    const w = aw + 2 * PAD, h = 26 + ah + PAD + 8;
+    const toPx = (p) => [PAD + clamp(p[0], 0, 1) * aw, PAD + clamp(p[1], 0, 1) * ah];
+    const shapes = list.map((s) => {
+      const pts = s.points.map(toPx);
+      if (s.do !== 'area') return { ...s, pts, p: 0, born: null };
+      const path = new Path2D();
+      handPath(catmull(pts, true), 1.4).forEach(([px, py], k) => (k ? path.lineTo(px, py) : path.moveTo(px, py)));
+      path.closePath();
+      return { ...s, pts, path };
+    });
+    const ink = (s) => hue(s, fallback);
+    const c = await card(m, w, h, function (b, l, t, x, y, age) {
+      const u = reduced() ? 1 : clamp(age / 0.4, 0, 1), ox = x + PAD, oy = y + PAD;
+      if (u < 1) touch(0.1);
+      b.save(); b.beginPath(); b.rect(ox, oy, aw, ah); b.clip();
+      b.fillStyle = rgba(DEEP, 0.6); b.fillRect(ox, oy, aw, ah);
+      for (const s of shapes) {
+        if (s.do !== 'area') continue;
+        b.save(); b.globalAlpha *= u; b.translate(ox, oy);
+        b.fillStyle = rgba(ink(s), 0.32); b.fill(s.path, 'evenodd');
+        b.strokeStyle = rgba(ink(s), 0.95); b.lineWidth = 1.6; b.lineJoin = 'round'; b.stroke(s.path);
+        b.restore();
+      }
+      for (const [i, s] of shapes.entries()) {
+        if (s.do === 'line') pen(b, l, this, placed(this, `l${i}`, s.pts, ox, oy), s.p, ink(s), { key: `l${i}`, w: s.width ?? 2.2 });
+        if (s.do === 'dot') {
+          if (s.born == null) continue;
+          const [px, py] = s.pts[0], a = reduced() ? 1 : clamp((t - s.born) / 0.25, 0, 1);
+          b.save(); b.globalAlpha *= a;
+          b.fillStyle = INKDARK; b.fillRect(ox + px - 5, oy + py - 5, 10, 10);
+          l.fillStyle = ink(s); l.fillRect(ox + px - 3, oy + py - 3, 6, 6);
+          b.restore();
+        }
+        if (s.do === 'text') typed(b, s.text, ox + s.pts[0][0], oy + s.pts[0][1], NF, TEXT, u, { rim: 3 });
+      }
+      b.restore();
+      b.strokeStyle = DEEP; b.lineWidth = 1; b.strokeRect(ox + 0.5, oy + 0.5, aw - 1, ah - 1);
+    }, { title: m.title || 'drawing' });
+    const [bx, by] = [markBox(c)[0] + 4 + PAD, markBox(c)[1] + 4 + 26 + PAD];
+    sfx('page'); await sleep(140);
+    for (const s of shapes) if (s.do === 'line') await trace(s.pts.map(([px, py]) => [bx + px, by + py]), clamp(s.pts.length / 400, 0.3, 0.9), (e) => (s.p = e));
+    for (const s of shapes) if (s.do === 'dot') { await tap(bx + s.pts[0][0], by + s.pts[0][1]); s.born = now(); sfx('blip'); touch(0.5); await sleep(90); }
     touch(1);
   }
 

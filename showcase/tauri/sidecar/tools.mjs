@@ -23,7 +23,7 @@ import { getSkillRegistry, getSkillExecutor } from './skills/index.mjs';
 import { getBrowserAutomation } from './browser-intelligence/automation.mjs';
 import { getBrowserIntelligence, getPlaywrightAdapter, getBrowserSessionManager } from './browser-intelligence/index.mjs';
 import { getProactiveScheduler, getProactiveAgent } from './proactive/index.mjs';
-import { auditSystemSecurity, auditNetworkSecurity, scanPathForSecrets, checkUrlSafety } from './security/index.mjs';
+import { auditSystemSecurity, auditNetworkSecurity, scanPathForSecrets, checkUrlSafety, buildHardeningPlan, planText, snapshotWatchedFiles, findingsFromSnapshot, auditRuntimeBehaviour, auditBruteForce, auditApplicationConnections } from './security/index.mjs';
 
 const HOME = os.homedir();
 export const expand = (p) => path.resolve(String(p).replace(/^~(?=$|\/|\\)/, HOME));
@@ -1160,7 +1160,8 @@ Explanations that a picture makes clearer go on cards beside the window (tie con
 photo (query: a thing with a Wikipedia page, or url; text = caption). To name its parts add labels [{text, x, y}], x and y as fractions of the picture from its top left (0 to 1): only after see_photo has shown you that same picture, never from memory.
 Numbers: bars (bars [{label, value, tone}], unit) compares amounts; graph (x_range, y_range, plots [{points, tone, label}], dots [{x, y, label}]) is for curves and change over time; timeline (events [{when, text}]) for dates. table (columns [headings], rows [[one cell per column]], up to ${LIMITS.columns} by ${LIMITS.rows}) compares things side by side: the first column names each row, cells stay short, and a cell of exactly "yes" or "no" is drawn as a tick or a cross.
 flow (nodes [{id, text, shape: box|round|diamond, tone}], links [{from, to, label, flow}] by node id, dir: down|right) for a process, cause and effect or a decision: round for a start or an end, diamond for a question, flow: true runs moving dots along a link (what travels: data, blood, current). Up to ${LIMITS.nodes} nodes, a few words each; it lays itself out.
-map (region: world, a continent, or country names with commas between; shade [{name, tone}] colours countries in; pins [{name, lat, lon}]; routes [{from, to}] between pins by name). Country outlines only, no streets: cities, states and very small countries have no outline, so mark them with pins. Without region it fits what is shaded and pinned.
+map (region: world, a continent, or country names with commas between; shade [{name, tone}] colours countries in; pins [{name, lat, lon}]; routes [{from, to}] between pins by name). Country outlines only, no streets: cities, states and very small countries have no outline, so mark them with pins. This is not a map engine: game maps (Erangel, Miramar), street maps and places that are not real countries have no outline here, so draw those with canvas instead of a map (never tell the user the drawing is not possible). Without region it fits what is shaded and pinned.
+canvas (shapes [{do: area|line|dot|text, points [[x, y], …], text, tone, color, intensity, width}], aspect, title) draws anything the country outlines do not have: a game map (Erangel, Miramar), an invented island or place, a floor plan, a sketch of your own. points are fractions of the drawing from its top left, 0 to 1 (x right, y down), so the same numbers work at any size and the card stays right if they resize it. area fills a closed shape (3 points or more, drawn in its color), line draws a stroke (2 or more, width sets its thickness, traced as it appears), dot marks a place (1 point, with a text shape beside it for its name), text writes words at its point. Give the whole picture in one canvas, in order: the sea or land areas first, then rivers and roads as lines, then towns as dots with names. A game map is a guess of its shape, so say it is an approximation.
 math (steps [{tex, note}]) writes worked maths one step at a time. tex: one line of LaTeX per step (\\frac{a}{b}, \\sqrt{x}, x^{2}, x_{1}, \\left( \\right), \\text{words}, Greek, \\times \\cdot \\pm \\le \\ne \\approx \\pi \\infty; no \\begin, & or \\\\ line breaks); note: a few plain words on what changed. geometry (vertices [{id, x, y}] in your own units with y up, lines [{from, to, label, dash}], angles [{at, from, to, label}] with at the corner, circles [{at, r, label}]) for triangles, circles and angles.
 molecule (smiles, label) for chemistry. model (parts [{shape: box|sphere|cylinder|cone|torus, at [x,y,z], size [x,y,z], rot [deg x,y,z], tone, color, label, motion, planet, land}] within about -1 to 1, title) for objects and machines, each part in its own color if it has one (a gold Sun beside a blue Earth). A sphere can be a planet: planet: true draws the world's real continents on that sphere in land (a hex, green by default) over its color, the sea, so the Earth is {shape: 'sphere', color: '#2f6fd0', planet: true}; the continents turn with it. motion {do: spin|orbit|slide|pulse, axis: x|y|z, around [x,y,z], to [x,y,z], secs} makes a part move to show how the thing works: slide goes from at to "to" and back (a piston), orbit circles the point "around" (a planet, a crank pin), spin turns it in place (a round part spinning on its own axis looks still, so spin a box or orbit one round it), pulse swells and shrinks (a heart).
 quiz (questions [{text, options: 2 to 4, answer: the right option word for word, explain}], up to ${LIMITS.questions}) for "test me": they answer by clicking and see right or wrong at once, and their score comes to you with their next message, so say a line and stop: never ask the questions in words too, or ask them for their answers or score.
@@ -2755,6 +2756,8 @@ A drawing stays until the user clears it or the window changes; your next drawin
         return JSON.stringify({
           score: res.score, status: res.status, summary: res.summary,
           firewall: res.firewall, selinux: res.selinux, dns: res.dns, sysctl: res.sysctl,
+          ssh: res.ssh, gateway: res.gateway,
+          fim: res.fim, runtime: res.runtime, bruteForce: res.bruteForce, appConnections: res.appConnections,
           establishedCount: res.establishedCount, findings: res.findings, checkedAt: res.checkedAt,
         }, null, 2);
       },
@@ -2770,6 +2773,17 @@ A drawing stays until the user clears it or the window changes; your next drawin
       },
     },
     {
+      name: 'security_harden_plan',
+      description: `Build a read-only network and system hardening plan for this computer: the firewall, the kernel network settings, sshd (only when it listens), private-key folder permissions and the WiFi you are on. Each step has the exact command that fixes it, how to prove it worked, and whether it needs root. Nothing is changed and no command is run: say the top two or three items in a few words, then show the plan on a card if they want it all. For the raw numbers use security_audit_system.`,
+      parameters: z.object({}),
+      permission: { level: 'observe', requiresApproval: false, description: 'Build a hardening plan (read-only)' },
+      execute: async () => {
+        const report = await auditSystemSecurity({ home: HOME });
+        const plan = buildHardeningPlan(report);
+        return planText(plan);
+      },
+    },
+    {
       name: 'security_scan_secrets',
       description: 'Scan an allowed local text file for accidentally exposed API keys, tokens, or private keys. Returns masked findings only (never prints raw secrets).',
       parameters: z.object({ path: z.string().min(1).describe('Path to a file inside your allowed folders') }),
@@ -2779,6 +2793,37 @@ A drawing stays until the user clears it or the window changes; your next drawin
         const res = await scanPathForSecrets(resolved, HOME);
         return JSON.stringify(res, null, 2);
       },
+    },
+    {
+      name: 'security_file_snapshot',
+      description: 'Take a read-only integrity snapshot of the watched folders (~/.ssh, ~/.gnupg, autostart, systemd user units, ~/.local/bin, wallet dirs, ~/.gg): every file with its mode, size and setuid/setgid/world-writable flags, plus findings for loose key permissions. Changes nothing.',
+      parameters: z.object({}),
+      permission: { level: 'observe', requiresApproval: false, description: 'Snapshot watched folders (read-only)' },
+      execute: async () => {
+        const snap = await snapshotWatchedFiles({ home: HOME });
+        return JSON.stringify({ files: snap.files, findings: findingsFromSnapshot(snap), checkedAt: snap.checkedAt }, null, 2);
+      },
+    },
+    {
+      name: 'security_runtime_audit',
+      description: 'Read-only runtime behaviour audit (procfs, no root): a shell started directly by the desktop, programs running from /tmp or the download cache, and possible crypto-miner processes. Changes nothing.',
+      parameters: z.object({}),
+      permission: { level: 'observe', requiresApproval: false, description: 'Audit running processes (read-only)' },
+      execute: async () => JSON.stringify(await auditRuntimeBehaviour(), null, 2),
+    },
+    {
+      name: 'security_bruteforce_audit',
+      description: 'Read-only brute-force audit: count failed logins in the system journal per source over the last hour. Sources over the threshold get one finding each with the exact firewalld ban command and its verify command. Nothing is banned here; say the top items in a few words.',
+      parameters: z.object({}),
+      permission: { level: 'observe', requiresApproval: false, description: 'Count failed logins per source (read-only)' },
+      execute: async () => JSON.stringify(await auditBruteForce(), null, 2),
+    },
+    {
+      name: 'security_app_connections',
+      description: 'List the established outbound connections grouped by application (read-only, like OpenSnitch without blocking): which program connects where. Flags connections to known command-and-control ports. Changes nothing and blocks nothing.',
+      parameters: z.object({}),
+      permission: { level: 'observe', requiresApproval: false, description: 'List connections by application (read-only)' },
+      execute: async () => JSON.stringify(await auditApplicationConnections(), null, 2),
     },
     {
       name: 'security_check_url',

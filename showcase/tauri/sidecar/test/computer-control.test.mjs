@@ -32,6 +32,7 @@ assert.equal(typeof probe.ok, 'boolean', 'the probe says whether input works her
 if (!probe.ok) {
   assert.ok(probe.reason, 'an unavailable backend explains why');
   assert.ok(probe.remediation, 'and what to do about it');
+  assert.match(probe.remediation, /JARVIS V2 input helper/, 'every one of them names the portal helper, the Wayland answer');
 }
 // The order is the policy: on Wayland the portal (libei) leads because XTest does not exist there,
 // then ydotool (needs ydotoold), then XWayland's xdotool. On X11 xdotool is cheapest.

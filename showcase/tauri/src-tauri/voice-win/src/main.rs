@@ -200,6 +200,13 @@ struct Voice {
     // hearing that happens elsewhere: Gemini's transcription). Off by default: the default is on-device only.
     take_audio: bool,
     take_wav: Option<String>,
+    // Mute the default output while a take records (the app's "Mute while JARVIS talks" setting): music or a
+    // video then doesn't drown out the speaker or end up in the transcript. Only what this helper muted is put
+    // back, and never a sink the user muted by hand. The two fn fields are how the tests replace pactl.
+    mute_output: bool,
+    output_muted: bool,
+    speaker_set: fn(bool) -> bool,
+    speaker_muted: fn() -> Option<bool>,
     // Live Screen Call continuous 16 kHz PCM streaming mode (mutually exclusive with turn-based dictation).
     streaming: bool,
     stream_chunk_ms: u32,
@@ -243,6 +250,10 @@ impl Voice {
             ink: ink::Ink::default(),
             take_audio: false,
             take_wav: None,
+            mute_output: false,
+            output_muted: false,
+            speaker_set: platform_speaker_set,
+            speaker_muted: platform_speaker_muted,
             streaming: false,
             stream_chunk_ms: audio::DEFAULT_STREAM_CHUNK_MS,
             tx,
@@ -481,6 +492,7 @@ impl Voice {
                     "name": info.used, "wanted": info.wanted,
                 }));
                 self.source = Some(s);
+                self.mute_output_for_take();
             }
             Err(e) => {
                 log(&format!("audio: {} ({})", e.detail, e.reason));
@@ -571,6 +583,39 @@ impl Voice {
 
     fn stop_audio(&mut self) {
         self.source = None;
+        self.unmute_output();
+    }
+
+    /// The app's speaker-mute setting. Turning it off puts back what a take muted.
+    fn set_mute_output(&mut self, on: bool) {
+        self.mute_output = on;
+        if !on {
+            self.unmute_output();
+        }
+    }
+
+    /// Silence the default output while this take records, when the setting is on. Says nothing happened when
+    /// the desktop has no pactl: listening still works, it is only quieter for the speaker.
+    fn mute_output_for_take(&mut self) {
+        // Already muted (by the user or a previous take): nothing to mute, and nothing of ours to put back.
+        if !self.mute_output || self.output_muted || (self.speaker_muted)() == Some(true) {
+            return;
+        }
+        if (self.speaker_set)(true) {
+            self.output_muted = true;
+            log("output muted while listening");
+        }
+    }
+
+    /// Put back output this helper muted, and only if it is still muted: the user may have unmuted it by hand.
+    fn unmute_output(&mut self) {
+        if !self.output_muted {
+            return;
+        }
+        self.output_muted = false;
+        if (self.speaker_muted)() != Some(false) && (self.speaker_set)(false) {
+            log("output restored");
+        }
     }
 
     // While listening: re-read the whole take now and then, for live text and pause detection.
@@ -796,6 +841,7 @@ impl Voice {
                 }
                 Some("mic") => self.set_mic(msg.get("name").and_then(Value::as_str).map(str::to_owned)),
                 Some("audio") => self.set_take_audio(msg.get("on").and_then(Value::as_bool) == Some(true)),
+                Some("mute") => self.set_mute_output(msg.get("on").and_then(Value::as_bool).unwrap_or(true)),
                 Some("stream_start") => self.stream_start(parse_stream_chunk_ms(&msg)),
                 Some("stream_stop") => self.stream_stop(),
                 Some("tts_speaking") => {
@@ -809,7 +855,7 @@ impl Voice {
                         self.idle_unload_secs = secs.max(0.0);
                     }
                 }
-                // Muting the speakers while listening is macOS-only for now.
+                // The chime (sound) is macOS-only for now; any other command is ignored rather than fatal.
                 _ => {}
             },
             Ev::StdinClosed => {
@@ -1021,6 +1067,53 @@ fn main() {
     }
 }
 
+/// Mute or unmute the default output. Linux goes through pactl, which PipeWire and PulseAudio both answer;
+/// other platforms have no equivalent wired up yet and report that nothing was done.
+fn platform_speaker_set(on: bool) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("pactl")
+            .args(["set-sink-mute", "@DEFAULT_SINK@", if on { "1" } else { "0" }])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = on;
+        false
+    }
+}
+
+/// Whether the default output is muted now: Some(true/false) when the desktop can tell, None when it cannot.
+fn platform_speaker_muted() -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        let out = std::process::Command::new("pactl")
+            .args(["get-sink-mute", "@DEFAULT_SINK@"])
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout).to_lowercase();
+        if text.contains("yes") {
+            Some(true)
+        } else if text.contains("no") {
+            Some(false)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1097,6 +1190,47 @@ mod tests {
         assert_eq!(v.mic.as_deref(), Some("Unknown Studio Mic"));
         v.handle(Ev::Cmd(json!({ "cmd": "mic", "name": "  " })));
         assert_eq!(v.mic, None, "blank means the system default");
+    }
+
+    // "Mute while JARVIS talks" now reaches this helper: the output is muted for the take and put back after it,
+    // and only output the helper muted is unmuted (a sink the user muted by hand stays muted).
+    #[test]
+    fn the_setting_mutes_the_output_for_the_take_and_restores_it() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        static NOW_MUTED: AtomicBool = AtomicBool::new(false);
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        static USER_MUTED: AtomicBool = AtomicBool::new(false);
+        fn set(on: bool) -> bool {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            NOW_MUTED.store(on, Ordering::SeqCst);
+            true
+        }
+        fn muted() -> Option<bool> {
+            Some(NOW_MUTED.load(Ordering::SeqCst) || USER_MUTED.load(Ordering::SeqCst))
+        }
+        let (mut v, _jobs, wav) = voice();
+        v.speaker_set = set;
+        v.speaker_muted = muted;
+        v.handle(Ev::Cmd(json!({ "cmd": "mute", "on": true })));
+        v.toggle();
+        assert!(NOW_MUTED.load(Ordering::SeqCst), "the output is muted while the take records");
+        v.cancel();
+        assert!(!NOW_MUTED.load(Ordering::SeqCst), "and put back when the take ends");
+        let calls = CALLS.load(Ordering::SeqCst);
+        // A sink the user muted by hand is never touched by the helper.
+        USER_MUTED.store(true, Ordering::SeqCst);
+        v.toggle();
+        v.cancel();
+        assert_eq!(CALLS.load(Ordering::SeqCst), calls, "a sink the user muted is never touched");
+        assert!(USER_MUTED.load(Ordering::SeqCst) && !NOW_MUTED.load(Ordering::SeqCst), "the user's own mute stays");
+        // The setting off means no muting at all.
+        USER_MUTED.store(false, Ordering::SeqCst);
+        v.handle(Ev::Cmd(json!({ "cmd": "mute", "on": false })));
+        let calls = CALLS.load(Ordering::SeqCst);
+        v.toggle();
+        v.cancel();
+        assert_eq!(CALLS.load(Ordering::SeqCst), calls, "nothing is muted when the setting is off");
+        let _ = std::fs::remove_file(wav);
     }
 
     // The take handed to a hearing service elsewhere: a base64 WAV, its silent ends trimmed.

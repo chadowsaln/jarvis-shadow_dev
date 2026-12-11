@@ -1,4 +1,9 @@
 import { checkUrl, checkRead } from '../safety.mjs';
+import { readSshdConfig, checkSshHardening, readGateway } from './hardening.mjs';
+import {
+  snapshotWatchedFiles, findingsFromSnapshot,
+  auditRuntimeBehaviour, auditBruteForce, auditApplicationConnections,
+} from './capabilities.mjs';
 
 const SECRET_PATTERNS = [
   { id: 'aws-access-key', re: /AKIA[0-9A-Z]{16}/g },
@@ -24,6 +29,35 @@ const RISKY_PUBLIC_PORTS = new Map([
 
 // Ports commonly associated with reverse shells / C2 / unexpected tunnels
 const SUSPICIOUS_OUTBOUND_PORTS = new Set([4444, 1337, 31337, 6667, 6697, 9001, 9050]);
+
+// Linux hands out its ephemeral ports from this range (ip_local_port_range). An app that binds one (a browser's
+// WebRTC socket, a dev server) is normal, and every restart picks a new one, so they are not worth a finding:
+// reporting them filled the list with "Listener on all interfaces: 51603" and pulled the score down for nothing.
+const EPHEMERAL_PORT_MIN = 32768;
+const EPHEMERAL_PORT_MAX = 60999;
+
+// Desktop services that are meant to be reachable on the local link: mDNS, LLMNR and SSDP discovery. They are part
+// of every desktop stack, so listing them as exposure only taught the user to ignore the page.
+const BENIGN_LISTEN_PORTS = new Set([22, 80, 443, 5353, 5355, 1900]);
+const BENIGN_LISTEN_RANGES = [[1714, 1764]]; // KDE Connect pairing / transfer sockets
+
+// The same listener shows up once per socket (IPv4, IPv6, two processes): count each finding once.
+function dedupeById(findings) {
+  const seen = new Set();
+  return findings.filter((f) => {
+    if (seen.has(f.id)) return false;
+    seen.add(f.id);
+    return true;
+  });
+}
+
+// One `ss` line without its two queue counters. Recv-Q/Send-Q change while a socket lives, so comparing raw lines
+// reported the same listener as "new" on every poll (the mDNS socket of a browser, every 3 minutes).
+function listenerKey(line) {
+  const cols = String(line ?? '').trim().split(/\s+/).filter(Boolean);
+  if (cols.length >= 4 && /^\d+$/.test(cols[2]) && /^\d+$/.test(cols[3])) cols.splice(2, 2);
+  return cols.join(' ');
+}
 
 function maskSecret(v) {
   if (typeof v !== 'string' || v.length <= 8) return '***';
@@ -159,12 +193,23 @@ async function checkSensitivePaths(fsImpl, home) {
   return findings;
 }
 
+// A slow D-Bus answer is not "no firewall": ask once more before believing it. Only a missing binary (ENOENT)
+// means firewalld is not installed here.
+async function firewallState(execFileImpl) {
+  try {
+    return await execFileImpl('firewall-cmd', ['--state']);
+  } catch (e) {
+    if (e?.code === 'ENOENT') throw e;
+    return execFileImpl('firewall-cmd', ['--state']);
+  }
+}
+
 async function checkFirewall(execFileImpl) {
   const findings = [];
   let state = { tool: 'none', active: false, zone: null, openPorts: [] };
   // Prefer firewalld on Fedora/RHEL/KDE, fall back to ufw
   try {
-    const r = await execFileImpl('firewall-cmd', ['--state']);
+    const r = await firewallState(execFileImpl);
     const out = (r.stdout || '').toString().trim();
     state.tool = 'firewalld';
     state.active = /running/i.test(out);
@@ -221,9 +266,12 @@ async function checkFirewall(execFileImpl) {
         id: 'firewall-unknown',
         category: 'network',
         severity: 'medium',
-        title: 'No firewall tool found or accessible',
-        detail: 'firewall-cmd/ufw unavailable',
-        fix: 'Enable firewalld or ufw',
+        // Not verified: a timeout or a refused read is not the same as a firewall that is off, so this never
+        // raises an alert (the guardian filters `unverified` findings out of its new-finding diff).
+        unverified: true,
+        title: 'Could not read the firewall state',
+        detail: 'firewall-cmd did not answer and ufw is not available',
+        fix: 'Check that firewalld is running: systemctl status firewalld',
       });
       return { findings, state };
     }
@@ -256,6 +304,30 @@ async function checkKernelNetworkHardening(fsImpl) {
       severity: 'low',
       title: 'ICMP redirects accepted (MITM routing risk)',
       fix: 'sudo sysctl -w net.ipv4.conf.all.accept_redirects=0',
+    },
+    {
+      path: '/proc/sys/net/ipv4/conf/all/accept_source_route',
+      ok: (v) => v === '0',
+      id: 'net-accept-source-route',
+      severity: 'medium',
+      title: 'Source-routed packets accepted (routing spoof risk)',
+      fix: 'sudo sysctl -w net.ipv4.conf.all.accept_source_route=0',
+    },
+    {
+      path: '/proc/sys/net/ipv4/icmp_echo_ignore_broadcasts',
+      ok: (v) => v === '1',
+      id: 'net-icmp-broadcast',
+      severity: 'low',
+      title: 'ICMP echo to broadcast addresses answered (Smurf amplification)',
+      fix: 'sudo sysctl -w net.ipv4.icmp_echo_ignore_broadcasts=1',
+    },
+    {
+      path: '/proc/sys/net/ipv4/conf/all/log_martians',
+      ok: (v) => v === '1',
+      id: 'net-log-martians',
+      severity: 'low',
+      title: 'Impossible source addresses are not logged (spoofed packets go unseen)',
+      fix: 'sudo sysctl -w net.ipv4.conf.all.log_martians=1',
     },
   ];
   const sysctl = {};
@@ -353,7 +425,11 @@ async function checkPortsAndConnections(execFileImpl) {
           detail: proc ? `${proc} — ${line.trim()}` : line.trim(),
           fix: `Bind ${proc || `port ${port}`} to 127.0.0.1 or block via firewalld`,
         });
-      } else if (![22, 80, 443, 5353].includes(port)) {
+      } else if (
+        !BENIGN_LISTEN_PORTS.has(port) &&
+        !BENIGN_LISTEN_RANGES.some(([a, b]) => port >= a && port <= b) &&
+        !(port >= EPHEMERAL_PORT_MIN && port <= EPHEMERAL_PORT_MAX)
+      ) {
         findings.push({
           id: `port-${port}`,
           category: 'network',
@@ -420,8 +496,9 @@ export async function auditNetworkSecurity({ execFileImpl, fsImpl } = {}) {
   const { findings: ff, state: firewall } = await checkFirewall(exec);
   const { findings: kf, sysctl } = await checkKernelNetworkHardening(fs);
   const { findings: df, dns } = await checkDnsAndMac(exec, fs);
-  findings.push(...pf, ...ff, ...kf, ...df.filter((f) => f.category === 'network'));
-  const high = findings.filter((f) => f.severity === 'high').length;
+  findings.push(...dedupeById([...pf, ...ff, ...kf, ...df.filter((f) => f.category === 'network')]));
+  // A critical finding counts like a high one: it is worse, not milder.
+  const high = findings.filter((f) => f.severity === 'high' || f.severity === 'critical').length;
   const med = findings.filter((f) => f.severity === 'medium').length;
   const score = Math.max(0, 100 - high * 20 - med * 10 - (findings.length - high - med) * 3);
   const status = score >= 80 ? 'secure' : (score >= 50 ? 'warn' : 'risk');
@@ -437,6 +514,97 @@ export async function auditNetworkSecurity({ execFileImpl, fsImpl } = {}) {
     establishedCount: established.length,
     checkedAt: Date.now(),
   };
+}
+
+/** Assess the WiFi we are connected to and the air around us: open/WEP networks, deprecated WPA1, evil-twin (duplicate SSID / different BSSID) rogue access points, and suspiciously weak signal. Returns a score/status/findings like the other audits. */
+export async function auditWifiSecurity({ execFileImpl } = {}) {
+  const exec = execFileImpl || defaultExec();
+  const findings = [];
+  let wifi = { connected: null, ssid: null, bssid: null, security: null, signal: null, nearby: [], evilTwins: [] };
+
+  // Collect visible access points (nmcli terse). Format we expect per line:
+  // ACTIVE:SSID:BSSID(6 octets):SECURITY:SIGNAL  -> joined by ':'
+  let lines = [];
+  try {
+    const r = await exec('nmcli', ['-t', '-f', 'ACTIVE,SSID,BSSID,SECURITY,SIGNAL', 'dev', 'wifi']);
+    lines = String(r?.stdout || '').split('\n').filter((l) => l.trim());
+  } catch {
+    try {
+      // Fallback: iw scan is harder to parse; accept a simpler pre-parsed form from mocks.
+      const r = await exec('iw', ['dev', 'wlan0', 'scan']);
+      lines = String(r?.stdout || '').split('\n').filter((l) => l.trim());
+    } catch {
+      lines = [];
+    }
+  }
+
+  const parseNmcli = (line) => {
+    const t = line.split(':');
+    if (t.length < 9) return null;
+    const active = t[0].trim().toLowerCase() === 'yes';
+    const ssid = t[1];
+    const bssid = t.slice(2, 8).join(':').toUpperCase();
+    const security = (t[8] || '').trim() || 'Open';
+    const signal = Number(t[9]) || null;
+    return { active, ssid, bssid, security, signal, raw: line };
+  };
+
+  const aps = [];
+  for (const l of lines) {
+    const p = parseNmcli(l);
+    if (p) aps.push(p);
+  }
+  wifi.nearby = aps.map((a) => ({ ssid: a.ssid, bssid: a.bssid, security: a.security, signal: a.signal }));
+
+  const connected = aps.find((a) => a.active) || (aps.length ? aps[0] : null);
+  if (connected) {
+    wifi.connected = true;
+    wifi.ssid = connected.ssid;
+    wifi.bssid = connected.bssid;
+    wifi.security = connected.security;
+    wifi.signal = connected.signal;
+
+    const sec = String(connected.security || '').toUpperCase();
+    if (!sec || sec === 'OPEN' || sec === '--' || sec.includes('NONE')) {
+      findings.push({ id: 'wifi-open-network', category: 'wifi', severity: 'critical', title: 'Connected to an open (unencrypted) WiFi network', detail: `SSID=${connected.ssid}`, fix: 'Disconnect and connect only to WPA2/WPA3 networks' });
+    } else if (sec.includes('WEP')) {
+      findings.push({ id: 'wifi-wep', category: 'wifi', severity: 'critical', title: 'Connected to a WEP-encrypted WiFi network (broken crypto)', detail: `SSID=${connected.ssid}`, fix: 'Use WPA2/WPA3 only' });
+    } else if (sec.includes('WPA') && !sec.includes('WPA2') && !sec.includes('WPA3')) {
+      findings.push({ id: 'wifi-wpa1', category: 'wifi', severity: 'high', title: 'Connected using deprecated WPA1', detail: `SSID=${connected.ssid} security=${connected.security}`, fix: 'Reconfigure AP and client for WPA2/WPA3' });
+    }
+    if (typeof connected.signal === 'number' && connected.signal > 0 && connected.signal < 25) {
+      findings.push({ id: 'wifi-weak-signal', category: 'wifi', severity: 'low', title: 'Very weak WiFi signal (possible jamming/deauth)', detail: `signal=${connected.signal}%`, fix: 'Move closer to AP or investigate interference' });
+    }
+  } else {
+    wifi.connected = false;
+  }
+
+  // Evil twin / rogue AP detection: same SSID, multiple distinct BSSIDs
+  const bySsid = new Map();
+  for (const a of aps) {
+    if (!bySsid.has(a.ssid)) bySsid.set(a.ssid, new Set());
+    bySsid.get(a.ssid).add(a.bssid);
+  }
+  for (const [ssid, bssids] of bySsid) {
+    if (bssids.size > 1) {
+      wifi.evilTwins.push({ ssid, bssids: [...bssids] });
+      findings.push({ id: `wifi-evil-twin-${ssid}`, category: 'wifi', severity: 'high', title: `Possible rogue/evil-twin access point for SSID "${ssid}"`, detail: `${bssids.size} distinct BSSIDs advertising the same SSID`, fix: 'Verify the legitimate BSSID and avoid auto-connecting; pin the BSSID in network settings' });
+    }
+  }
+
+  // Open networks in range (temptation / downgrade)
+  for (const a of aps) {
+    const sec = String(a.security || '').toUpperCase();
+    if ((!sec || sec === 'OPEN' || sec === '--' || sec.includes('NONE')) && !(connected && connected.bssid === a.bssid)) {
+      findings.push({ id: `wifi-open-nearby-${a.bssid}`, category: 'wifi', severity: 'medium', title: `Open WiFi network in range: ${a.ssid}`, detail: `BSSID=${a.bssid}`, fix: 'Do not auto-connect to open networks' });
+    }
+  }
+
+  const high = findings.filter((f) => f.severity === 'high' || f.severity === 'critical').length;
+  const med = findings.filter((f) => f.severity === 'medium').length;
+  const score = Math.max(0, 100 - high * 20 - med * 10 - (findings.length - high - med) * 3);
+  const status = score >= 80 ? 'secure' : (score >= 50 ? 'warn' : 'risk');
+  return { score, status, summary: `${findings.length} WiFi finding${findings.length === 1 ? '' : 's'} · ${aps.length} AP${aps.length === 1 ? '' : 's'} in range`, findings, wifi, checkedAt: Date.now() };
 }
 
 /** Hardens JARVIS's own local config/data directory (~/.gg) to owner-only permissions (0700 / 0600). */
@@ -482,31 +650,66 @@ export async function auditSystemSecurity({ execFileImpl, fsImpl, home } = {}) {
   const { findings: ff, state: firewall } = await checkFirewall(exec);
   const { findings: kf, sysctl } = await checkKernelNetworkHardening(fs);
   const { findings: mf, selinux, dns } = await checkDnsAndMac(exec, fs);
-  findings.push(...pf, ...sf, ...ff, ...kf, ...mf);
-  const high = findings.filter((f) => f.severity === 'high').length;
+  const wifiResult = await auditWifiSecurity({ execFileImpl: exec });
+  // sshd only matters while it listens; an unreadable config is not an insecure one.
+  const sshConfig = await readSshdConfig({ fsImpl: fs }).catch(() => ({ values: {}, sources: {}, files: [] }));
+  const { findings: shf } = { findings: checkSshHardening(sshConfig.values, listeners, sshConfig.sources) };
+  // A changed default gateway is how a rogue access point or a wrong DHCP answer takes the network over.
+  const gateway = await readGateway(exec);
+  // The four extra layers (capabilities.mjs), read-only and best-effort: a failed layer never fails the audit,
+  // it just contributes no findings (the honest shape is `null`, the same as an unreadable sshd config). The
+  // injected exec/fs from tests are honoured, so a mocked machine stays a mocked machine.
+  const fimSnapshot = await snapshotWatchedFiles({ home: h, fsImpl }).catch(() => null);
+  const fimFindings = fimSnapshot ? findingsFromSnapshot(fimSnapshot) : [];
+  const runtime = await auditRuntimeBehaviour({ fsImpl }).catch(() => null);
+  const bruteForce = await auditBruteForce({ execFileImpl: exec }).catch(() => null);
+  const appConnections = await auditApplicationConnections({ execFileImpl: exec }).catch(() => null);
+  findings.push(...dedupeById([...pf, ...sf, ...ff, ...kf, ...mf, ...shf, ...wifiResult.findings, ...fimFindings, ...(runtime?.findings || []), ...(bruteForce?.findings || []), ...(appConnections?.findings || [])]));
+  const high = findings.filter((f) => f.severity === 'high' || f.severity === 'critical').length;
   const med = findings.filter((f) => f.severity === 'medium').length;
   const score = Math.max(0, 100 - high * 20 - med * 10 - (findings.length - high - med) * 3);
   const status = score >= 80 ? 'secure' : (score >= 50 ? 'warn' : 'risk');
   return {
     score,
     status,
-    summary: `${findings.length} findings · FW:${firewall.active ? firewall.tool : 'off'} · SELinux:${selinux}`,
+    summary: `${findings.length} findings · FW:${firewall.active ? firewall.tool : 'off'} · SELinux:${selinux} · WiFi:${wifiResult.status}`,
     findings,
     firewall,
     selinux,
     dns,
     sysctl,
+    wifi: wifiResult,
+    ssh: { files: sshConfig.files, values: sshConfig.values },
+    gateway,
+    fim: fimSnapshot ? { fileCount: fimSnapshot.files.length, watched: fimSnapshot.watched, findings: fimFindings.length } : null,
+    runtime,
+    bruteForce,
+    appConnections,
     checkedAt: Date.now(),
     listeners,
     establishedCount: established.length,
   };
 }
 
-export function createSecurityGuardian({ onAlert = () => {}, pollMs = 180_000, execFileImpl, fsImpl, home } = {}) {
+export function createSecurityGuardian({ onAlert = () => {}, onDefense = () => {}, activeDefense = false, pollMs = 180_000, alertCooldownMs = 300_000, execFileImpl, fsImpl, home } = {}) {
   let baseline = null;
   let timer = null;
   let running = false;
   let status = { score: 100, status: 'secure', findings: [], summary: 'Not audited yet', checkedAt: Date.now() };
+  // The same alert reached the log and the panel three times in one tick when two audits ran together. Say each
+  // distinct alert once per cooldown window instead.
+  const recentAlerts = new Map();
+  function say(alert) {
+    const at = alert.checkedAt || Date.now();
+    const key = `${alert.type}|${JSON.stringify(alert.detail ?? null)}`;
+    const last = recentAlerts.get(key);
+    if (last != null && at - last < alertCooldownMs) return;
+    recentAlerts.set(key, at);
+    if (recentAlerts.size > 80) {
+      for (const [k, v] of recentAlerts) if (at - v >= alertCooldownMs) recentAlerts.delete(k);
+    }
+    onAlert(alert);
+  }
   async function runAudit(override = {}) {
     const r = await auditSystemSecurity({
       execFileImpl: override.execFileImpl || execFileImpl,
@@ -514,14 +717,26 @@ export function createSecurityGuardian({ onAlert = () => {}, pollMs = 180_000, e
       home: override.home || home,
     });
     if (baseline) {
-      const basePorts = new Set(baseline.listeners || []);
-      const newPorts = (r.listeners || []).filter((l) => !basePorts.has(l));
-      if (newPorts.length) onAlert({ type: 'new-listener', detail: newPorts, checkedAt: r.checkedAt });
+      const baseListeners = new Set((baseline.listeners || []).map(listenerKey));
+      const newPorts = [...new Set((r.listeners || []).map(listenerKey).filter((l) => !baseListeners.has(l)))];
+      if (newPorts.length) say({ type: 'new-listener', detail: newPorts.slice(0, 20), checkedAt: r.checkedAt });
       const baseIds = new Set((baseline.findings || []).map((f) => f.id));
-      const newFindings = r.findings.filter((f) => !baseIds.has(f.id));
-      if (newFindings.length) onAlert({ type: 'new-finding', detail: newFindings.map((f) => f.id), checkedAt: r.checkedAt });
-      if (baseline.firewall?.active && !r.firewall?.active) {
-        onAlert({ type: 'firewall-disabled', detail: ['Firewall became inactive'], checkedAt: r.checkedAt });
+      const newFindings = r.findings.filter((f) => !baseIds.has(f.id) && !f.unverified);
+      if (newFindings.length) say({ type: 'new-finding', detail: newFindings.map((f) => f.id), checkedAt: r.checkedAt });
+      // Only a firewall the audit could read, and read as off, is news. "unknown" is a failed read, not a change.
+      const firewallRead = r.firewall && r.firewall.tool && r.firewall.tool !== 'none';
+      if (baseline.firewall?.active && firewallRead && r.firewall.active === false) {
+        say({ type: 'firewall-disabled', detail: ['Firewall became inactive'], checkedAt: r.checkedAt });
+      }
+      // The router this computer talks through changed, and neither the old nor the new one is unknown.
+      const oldGw = baseline.gateway?.ip, newGw = r.gateway?.ip;
+      if (oldGw && newGw && oldGw !== newGw) {
+        say({ type: 'gateway-changed', detail: [`${oldGw} → ${newGw}`], checkedAt: r.checkedAt });
+      }
+      // Active defense (opt-in): only acts on newly-appeared high/critical findings, never silently.
+      if (activeDefense || override.activeDefense) {
+        const critical = newFindings.filter((f) => f.severity === 'high' || f.severity === 'critical');
+        if (critical.length) onDefense({ type: 'defense', findings: critical.map((f) => f.id), checkedAt: r.checkedAt });
       }
     } else {
       baseline = r;

@@ -55,11 +55,13 @@ assert.ok(!/"(oneOf|anyOf|allOf)"/.test(drawSchema), 'draw is one flat object sc
 // What the model reads is what the schema takes: every new card's fields are there, and the text has real backslashes.
 {
   const d = tools.find((t) => t.name === 'draw'), mark = resolveToolSchema(d).properties.beats.items.properties.marks.items.properties;
-  for (const f of ['nodes', 'links', 'columns', 'rows', 'bars', 'unit', 'labels', 'region', 'shade', 'pins', 'routes', 'steps', 'vertices', 'lines', 'angles', 'circles', 'questions']) assert.ok(mark[f], `a mark can have ${f}`);
-  for (const k of ['flow', 'table', 'bars', 'map', 'math', 'geometry', 'quiz']) assert.ok(mark.kind.enum.includes(k), `${k} is a kind of mark`);
+  for (const f of ['nodes', 'links', 'columns', 'rows', 'bars', 'unit', 'labels', 'region', 'shade', 'pins', 'routes', 'steps', 'vertices', 'lines', 'angles', 'circles', 'questions', 'shapes']) assert.ok(mark[f], `a mark can have ${f}`);
+  for (const k of ['flow', 'table', 'bars', 'map', 'canvas', 'math', 'geometry', 'quiz']) assert.ok(mark.kind.enum.includes(k), `${k} is a kind of mark`);
   assert.ok(mark.parts.items.properties.motion, 'a part can move');
   assert.ok(d.description.includes('\\frac{a}{b}, \\sqrt{x}') && d.description.includes('no \\begin, & or \\\\ line breaks'), 'the LaTeX in the description reaches the model with single backslashes');
   assert.ok(d.description.includes('At most 4 cards show at once (one more closes the oldest)'), 'the model knows only a few cards stay up');
+  assert.ok(d.description.includes('not a map engine') && d.description.includes('Erangel'), 'the model knows draw has no game or street maps');
+  assert.ok(d.description.includes('canvas (shapes') && d.description.includes('never tell the user the drawing is not possible'), 'a game map or invented place is drawn on a canvas, not refused');
   assert.ok(d.description.length < 9000, `the draw description stays a readable size (${d.description.length})`);
 }
 console.log('tool schema ok');

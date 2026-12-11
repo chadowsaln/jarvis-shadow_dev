@@ -373,11 +373,37 @@ console.log('shape radius tests: passed');
   assert.ok(resolveRegion({ region: 'Fiji' }).view[2] > 180, 'a country on the date line stays in one piece');
   assert.deepEqual(resolveRegion({ pins: [{ name: 'Lisbon', lat: 38.7, lon: -9.1 }] }).view, [-12.6, 35.2, -5.6, 42.2], 'a lone pin gets room round it');
   assert.match(one({ kind: 'map', region: 'Narnia' })[0], /region: no country outline for "narnia"[^\n]*Regions by name: world, africa, europe/);
+  // A game map is not a country: the message points at canvas, which draws it from the model's own shapes.
+  assert.match(one({ kind: 'map', region: 'Erangel' })[0], /Game maps \(Erangel, Miramar\) and invented places have no outline here: draw them with a canvas mark/, 'a game map is pointed at canvas');
+  // Regression (2026-12-11, live ask): the model dodged the region error by drawing region 'world' with invented
+  // lat/lon pins for Erangel towns, so the user saw the Earth map. A game town has no lat/lon: refuse and point at canvas.
+  assert.match(one({ kind: 'map', region: 'world', pins: [{ name: 'Pochinki', lon: 30, lat: 40 }, { name: 'School', lon: 35, lat: 45 }, { name: 'Military Base', lon: 25, lat: 35 }, { name: 'Georgopol', lon: 32, lat: 42 }] })[0], /pin "Pochinki" is a place on a game map.*Draw that place with a canvas mark instead.*never with a map/, 'game-map pins on a world map are refused');
+  assert.match(one({ kind: 'map', pins: [{ name: 'pochinki', lat: 0, lon: 0 }] })[0], /canvas mark instead/, 'case does not hide a game town');
+  assert.deepEqual(one({ kind: 'map', region: 'world', pins: [{ name: 'Lisbon', lat: 38.7, lon: -9.1 }] }), [], 'a real city pin on a world map is still fine');
   assert.match(one({ kind: 'map', shade: [{ name: 'Atlantis' }] })[0], /no country outline for "Atlantis"/);
   assert.match(one({ kind: 'map', region: 'world', pins: [{ name: 'X', lat: 120, lon: 0 }] })[0], /pin "X": lat must be between -90 and 90/);
   assert.match(one({ kind: 'map', region: 'world', pins: [{ name: 'A', lat: 0, lon: 0 }], routes: [{ from: 'A', to: 'B' }] })[0], /route 1: no pin is named "B" \(pins: "A"\)/);
   assert.match(one({ kind: 'map' })[0], /needs region, shade/);
   console.log('map tests: passed');
+
+  // canvas: anything the country outlines don't have, drawn from the model's own shapes in 0..1 fractions
+  fine({ kind: 'canvas', title: 'Erangel', shapes: [
+    { do: 'area', points: [[0.1, 0.2], [0.6, 0.1], [0.9, 0.5], [0.5, 0.9], [0.15, 0.7]], color: 'green' },
+    { do: 'line', points: [[0.3, 0.2], [0.4, 0.6], [0.7, 0.8]], color: 'blue', width: 2 },
+    { do: 'dot', points: [[0.45, 0.55]] },
+    { do: 'text', points: [[0.48, 0.56]], text: 'Pochinki' },
+  ] }, 'a drawn island');
+  assert.match(one({ kind: 'canvas' })[0], /needs shapes/);
+  assert.match(one({ kind: 'canvas', shapes: [{ do: 'area', points: [[0, 0], [1, 1]] }] })[0], /shape 1 \(area\): needs points .*3 to draw it/);
+  assert.match(one({ kind: 'canvas', shapes: [{ do: 'dot', points: [[120, 90]] }] })[0], /shape 1 \(dot\): point 1 lies outside the drawing/);
+  assert.match(one({ kind: 'canvas', shapes: [{ do: 'text', points: [[0.5, 0.5]] }] })[0], /shape 1 \(text\): needs text/);
+  assert.match(one({ kind: 'canvas', shapes: [{ do: 'dot', points: [[0.5, 0.5]], text: 'x' }] })[0], /text is only for a text shape/);
+  assert.ok(CARDS.includes('canvas'), 'canvas is a card');
+  // The colours of a canvas piece are normalized like every other piece.
+  const painted = { kind: 'canvas', shapes: [{ do: 'dot', points: [[0.5, 0.5]], color: 'green' }] };
+  assert.deepEqual(one(painted), [], 'a named colour fits');
+  assert.equal(painted.shapes[0].color, '#008000', 'the canvas piece colour reaches the overlay as a hex');
+  console.log('canvas tests: passed');
 
   // maths
   const flat = (n) => (n.t === 's' ? n.s : n.t === 'row' ? n.c.map(flat).join(' ') : n.t === 'frac' ? `(${flat(n.a)})/(${flat(n.b)})` : n.t === 'sqrt' ? `√${n.n ? `[${flat(n.n)}]` : ''}(${flat(n.a)})` : n.t === 'script' ? `${flat(n.a)}${n.sub ? `_(${flat(n.sub)})` : ''}${n.sup ? `^(${flat(n.sup)})` : ''}` : n.t === 'fence' ? `${n.l}${flat(n.a)}${n.r}` : n.t === 'text' ? `"${n.s}"` : n.t === 'over' ? `${n.m}(${flat(n.a)})` : n.t === 'box' ? `[${flat(n.a)}]` : '␣');

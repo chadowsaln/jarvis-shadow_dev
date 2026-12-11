@@ -144,9 +144,24 @@ const settle = () => new Promise((r) => setTimeout(r, 10));
   bridge.handleMicChunk({ pcm: 'echo-chunk', level: 0.25 });
   assert.equal(pushedAudio.length, 0, 'low-level echo must be suppressed when aec is none');
 
-  // Loud human barge-in (level >= 0.55) -> passes through
-  bridge.handleMicChunk({ pcm: 'barge-in-chunk', level: 0.72 });
-  assert.deepEqual(pushedAudio, ['barge-in-chunk']);
+  // One loud chunk is speaker echo, not a person: letting it through made Gemini interrupt the model and the
+  // player flush mid-word (the "sound stutters while the mic is open" report).
+  bridge.handleMicChunk({ pcm: 'echo-spike', level: 0.72 });
+  assert.equal(pushedAudio.length, 0, 'a single loud chunk must not barge in');
+
+  // A person keeps talking: after bargeInMs of loud chunks the mic goes through.
+  for (let i = 0; i < 6; i++) {
+    now += 40;
+    bridge.handleMicChunk({ pcm: `barge-${i}`, level: 0.72 });
+  }
+  assert.deepEqual(pushedAudio, ['barge-5'], 'sustained loud speech barges in after bargeInMs');
+
+  // A quiet chunk resets the run, so echo bursts with gaps never barge in.
+  pushedAudio.length = 0;
+  bridge.handleMicChunk({ pcm: 'gap', level: 0.05 });
+  now += 40;
+  bridge.handleMicChunk({ pcm: 'spike-again', level: 0.72 });
+  assert.equal(pushedAudio.length, 0, 'an echo burst with gaps never barges in');
 
   // Synchronous barge-in flush on handleInterrupted()
   bridge.handleInterrupted();
@@ -175,7 +190,7 @@ const settle = () => new Promise((r) => setTimeout(r, 10));
   bridge.handleModelAudio(loudPcm);
   assert.equal(bridge.modelSpeaking, true);
   bridge.modelTurnEnd();
-  now += 250;
+  now += 250 + 350; // 250ms drain grace + 350ms acoustic echo tail
   for (const s of scheduled) { if (!s.cleared) s.fn(); }
   assert.equal(bridge.modelSpeaking, false);
 
@@ -189,7 +204,7 @@ const settle = () => new Promise((r) => setTimeout(r, 10));
   now += 300; // only 300ms elapsed; speaker still has ~1.7s left to play
   bridge.handleMicChunk({ pcm: 'speaker-bleed', level: 0.50 });
   assert.equal(pushedAudio.length, 0, 'speaker echo must remain suppressed while buffered audio is still playing');
-  now += 2000;
+  now += 2100; // reach playback end + echo tail
   for (const s of scheduled) { if (!s.cleared) s.fn(); }
   assert.equal(bridge.modelSpeaking, false);
 

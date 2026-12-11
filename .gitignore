@@ -22,6 +22,11 @@ node_modules/
 showcase/tauri/sidecar/gateway/.venv/
 showcase/tauri/sidecar/gateway/gateway.toml
 
+# Local env files (real keys); .env.example stays tracked
+.env
+.env.local
+.env.*.local
+
 # OS / editor / logs
 .DS_Store
 *.log

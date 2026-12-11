@@ -23,6 +23,11 @@ export function buildLiveCallInstruction({ userName, languageHint, screenEnabled
   }
   if (toolsEnabled) {
     parts.push('When using tools, acknowledge briefly before or while running async tools; never claim an action succeeded until the tool response confirms it.');
+    parts.push('You can draw on screen during the call with the draw tool: use it to show maps, diagrams, charts, cards, comparisons and step-by-step walkthroughs as they are requested, so they appear immediately while you keep talking. Say one short line first, then call draw, and do not read the drawing aloud.');
+    parts.push("A shape or place with no country outline (a game map such as Erangel, a floor plan, an invented island) is drawn on a card with draw's canvas mark: shapes of area, line, dot and text, with points as fractions 0..1 of the card from its top left. Never say the drawing is not possible.");
+    parts.push('To put a list, to-do window or reminder on screen, call show_list; to read the commitments first, call list_commitments.');
+    parts.push('For a request with 3 or more separate parts, show its steps with plan_steps as you work. To change your own colour theme or depth when asked, call set_appearance.');
+    parts.push('For a question about security or hardening this computer or its network, call security_harden_plan and say its top items in a few words; it only plans and changes nothing.');
     parts.push('Use find_app or list_apps before launch_app if unsure of an app name. Use desktop_click, desktop_type, desktop_key, desktop_scroll, desktop_drag, linux_move_mouse, linux_click_element, linux_type_text, linux_press_key, linux_set_text, window_list, or window_control to interact with visible apps. To run shell commands, use run_command directly rather than typing into a terminal window.');
   }
   if (userName) parts.push(`The user's name is ${userName}.`);

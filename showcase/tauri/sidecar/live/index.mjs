@@ -14,7 +14,7 @@ import { LIVE_CALL_MODELS, buildLiveCallInstruction } from './live-protocol.mjs'
 import { createLiveAudioBridge, detectLinuxAec } from './audio-bridge.mjs';
 import { createLiveLinuxPlayer } from '../player-linux.mjs';
 import { createPrivacyGuard } from './privacy-guard.mjs';
-import { createLiveToolBridge } from './tool-bridge.mjs';
+import { createLiveToolBridge, toGeminiLiveDeclarationsAsync } from './tool-bridge.mjs';
 
 // The privacy guard polls every ~600 ms, so one shared AT-SPI/D-Bus connection is opened once and
 // reused. The adapter reconnects lazily if its bus died; a failed call drops it so the next tick
@@ -156,6 +156,7 @@ export function createLiveCallController({
   detectAecImpl = detectLinuxAec,
   createPrivacyGuardImpl = createPrivacyGuard,
   createToolBridgeImpl = createLiveToolBridge,
+  toGeminiLiveDeclarationsAsyncImpl = toGeminiLiveDeclarationsAsync,
   levelThrottleMs = 60,
 } = {}) {
   let state = 'idle'; // idle | starting | active | reconnecting | stopping | error
@@ -438,10 +439,7 @@ export function createLiveCallController({
       log: (msg, data) => log('live_tool', { msg, data }),
     });
 
-    const toolDeclarations =
-      (typeof toolBridge?.declarations === 'function' && toolBridge.declarations()) ||
-      (typeof toolBridge?.toGeminiLiveDeclarations === 'function' && toolBridge.toGeminiLiveDeclarations()) ||
-      [];
+    const toolDeclarations = await toGeminiLiveDeclarationsAsyncImpl(normalizedTools, desktopAllowed);
 
     if (audioEnabled) {
       player = createLivePlayerImpl({ rate: 24000, latencyMs: 40, log: (k, d) => log(k, d) });

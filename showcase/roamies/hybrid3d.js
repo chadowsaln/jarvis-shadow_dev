@@ -563,7 +563,8 @@ void main() {
 
     /**
      * Draws one frame into the canvas. level: 0..1 loudness, state: one of Roamie.orbState.STATES (or a number),
-     * theme: Roamie.theme.current, now: ms. Returns false when nothing was drawn (not ready, too soon, hidden).
+     * theme: Roamie.theme.current, now: ms. Returns false when there is no picture to show (not ready, animation
+     * off, context lost); true while the canvas holds a frame, even when the fps budget skipped redrawing it.
      */
     function render({ t = 0, dt = 1 / 60, level = 0, state = 'idle', theme, now = 0, fps = 60 } = {}) {
       if (!api.ok && !api.failed) init();
@@ -572,9 +573,12 @@ void main() {
       const th = theme || R.theme?.current || {};
       if (!th.animate && drewAny) return false;                 // animation off: the last frame stays
       // Frame-rate control: never more than the budget, and nothing at all when the page is hidden (the host's draw
-      // loop stops then anyway; this is the belt and braces).
+      // loop stops then anyway; this is the belt and braces). A frame the budget skips still reports true while the
+      // canvas holds the frame before it: the caller composites that picture again, and its 2D fallback stays off
+      // while WebGL is healthy. Reporting false here would blank the orb on every frame between two 3D ones, which
+      // at 24/30 fps over a 60 or 120 Hz screen reads as the creature flickering or vanishing.
       const budget = quality === 'high' ? 1000 / Math.max(24, Math.min(fps, 60)) : 1000 / 30;
-      if (now - lastDraw < budget) return false;
+      if (now - lastDraw < budget) return !!drewAny;
       const frameMs = lastDraw ? now - lastDraw : 16;
       lastDraw = now;
       // Auto quality: long frames step down, comfortable ones step back up slowly.

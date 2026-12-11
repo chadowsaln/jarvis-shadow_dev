@@ -28,11 +28,21 @@ export async function detectLinuxAec({ execFileImpl = execFile } = {}) {
   };
 }
 
+// A speaker echo can reach the mic above the barge-in level for one or two chunks (a consonant, a door slam).
+// Passing that straight to Gemini makes it "hear" a user who is not there, mark the turn interrupted, and the
+// player is flushed mid-word: the model's voice stutters while the mic is open. A person talking into the mic
+// keeps the level up for longer than this, so the guard waits for a run of loud chunks before it lets a
+// barge-in through.
+const BARGE_LEVEL = 0.62;
+const BARGE_IN_MS = 240;
+
 export function createLiveAudioBridge({
   session,
   player,
   screenStream = null,
   echoGuard = 'auto',
+  echoTailMs = 350,
+  bargeInMs = BARGE_IN_MS,
   onLevel = () => {},
   onWarning = () => {},
   log = () => {},
@@ -52,10 +62,16 @@ export function createLiveAudioBridge({
   let quietSince = now();
   let wasQuiet = true;
   let turnEndTimer = null;
+  let loudRunMs = 0;
+  let lastMicAt = 0;
+  let echoSkipped = 0;
 
   function handleMicChunk({ pcm, level }) {
     onLevel({ source: 'mic', level });
     const t = now();
+    // The gap since the previous chunk is the chunk length, unless the caller delivered two at one instant.
+    const micGap = lastMicAt ? t - lastMicAt : 40;
+    lastMicAt = t;
     // speech onset detection
     if (level > 0.18) {
       if (wasQuiet && t - quietSince > 800) {
@@ -70,9 +86,32 @@ export function createLiveAudioBridge({
       wasQuiet = true;
     }
 
-    // echo guard
-    if (aec === 'none' && echoGuard !== 'off' && modelSpeaking) {
-      if (level < 0.62) return; // suppress speaker echo while allowing clear human barge-in
+    // echo guard: while the model is speaking, or during the short acoustic tail after its last
+    // queued audio has played, keep quiet mic input out (speaker echo), and let a barge-in through only
+    // after the loud run lasts bargeInMs. Without the tail the model heard its own delayed output and cut
+    // the user off; without the run a single echo spike cut the model's own voice instead.
+    if (aec === 'none' && echoGuard !== 'off') {
+      const inTail = t < playbackEndAt + echoTailMs;
+      if (modelSpeaking || inTail) {
+        if (level < BARGE_LEVEL) {
+          loudRunMs = 0;
+          echoSkipped++;
+          return;
+        }
+        loudRunMs += Math.min(120, Math.max(20, micGap));
+        if (loudRunMs < bargeInMs) {
+          echoSkipped++;
+          return;
+        }
+        if (echoSkipped > 0) {
+          log('live_barge_in', { afterMs: Math.round(loudRunMs), echoSkipped });
+          echoSkipped = 0;
+        }
+      } else {
+        loudRunMs = 0;
+      }
+    } else {
+      loudRunMs = 0;
     }
     session?.pushAudio?.(pcm);
   }
@@ -101,6 +140,8 @@ export function createLiveAudioBridge({
   function handleInterrupted() {
     modelSpeaking = false;
     playbackEndAt = 0;
+    loudRunMs = 0;
+    echoSkipped = 0;
     if (turnEndTimer) { clearTimeoutImpl(turnEndTimer); turnEndTimer = null; }
     player?.flush?.();
   }
@@ -112,13 +153,15 @@ export function createLiveAudioBridge({
     turnEndTimer = setTimeoutImpl(() => {
       turnEndTimer = null;
       const t = now();
-      if (t - lastModelAudioAt >= 250 && t >= playbackEndAt) modelSpeaking = false;
-    }, delayMs);
+      if (t - lastModelAudioAt >= 250 && t >= playbackEndAt + echoTailMs) modelSpeaking = false;
+    }, delayMs + echoTailMs);
   }
 
   function stop() {
     modelSpeaking = false;
     playbackEndAt = 0;
+    loudRunMs = 0;
+    echoSkipped = 0;
     if (turnEndTimer) { clearTimeoutImpl(turnEndTimer); turnEndTimer = null; }
     player?.flush?.();
   }

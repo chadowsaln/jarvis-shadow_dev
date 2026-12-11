@@ -7,7 +7,7 @@ import { checkUrl } from './safety.mjs';
 import { COUNTRIES } from './countries.mjs';
 
 export const LIMITS = { beats: 12, marks: 40, points: 200, parts3d: 40, atoms: 120, photoBytes: 800_000, iconBytes: 64_000,
-  nodes: 16, links: 24, columns: 6, rows: 12, bars: 12, labels: 8, pins: 12, shade: 40, routes: 8, steps: 10, tex: 300, vertices: 16, questions: 6, cardsShown: 4 };
+  nodes: 16, links: 24, columns: 6, rows: 12, bars: 12, labels: 8, pins: 12, shade: 40, routes: 8, steps: 10, tex: 300, vertices: 16, questions: 6, cardsShown: 4, shapes: 60 };
 export const TONES = ['accent', 'teal', 'amber', 'coral', 'lilac', 'sky', 'lime', 'red', 'white'];
 // A free colour for one mark or one piece of a card. It wins over tone, so a drawing can show what things really
 // look like: a black cat, a green leaf, a blue Earth, a gold Sun. Written as a hex (#rgb, #rrggbb, the # optional,
@@ -72,7 +72,7 @@ const Strength = z.number().min(0).max(100);
 // Marks on the real screen (they need a place on it), actions in apps, and cards drawn on calm space.
 export const SCREEN = ['point', 'target', 'hover', 'ring', 'frame', 'underline', 'strike', 'check', 'cross', 'connect', 'trace', 'num', 'label', 'write', 'scroll', 'spotlight', 'highlight', 'line', 'curve', 'arrow', 'circle', 'rect'];
 export const ACTIONS = ['emote', 'sfx', 'type', 'copy', 'open', 'handoff', 'button'];
-export const CARDS = ['card', 'note', 'list', 'clip', 'sources', 'photo', 'graph', 'legend', 'timeline', 'molecule', 'model', 'flow', 'table', 'bars', 'map', 'math', 'geometry', 'quiz', 'ticket', 'medal'];
+export const CARDS = ['card', 'note', 'list', 'clip', 'sources', 'photo', 'graph', 'legend', 'timeline', 'molecule', 'model', 'flow', 'table', 'bars', 'map', 'canvas', 'math', 'geometry', 'quiz', 'ticket', 'medal'];
 export const KINDS = [...SCREEN, ...ACTIONS, ...CARDS];
 // Drawn from a list of points (screenshot pixels) instead of one place.
 const PATHS = new Set(['trace', 'line', 'curve', 'arrow']);
@@ -122,6 +122,14 @@ const Mark = z.object({
   unit: z.string().max(12).optional(),
   labels: z.array(z.object({ text: z.string().min(1).max(30), x: num, y: num })).max(LIMITS.labels).optional(),
   region: z.string().max(80).optional(),
+  // canvas: a drawing the model lays out itself, in fractions of the drawing (0 to 1, x right, y down).
+  shapes: z.array(z.object({
+    do: z.enum(['area', 'line', 'dot', 'text']),
+    points: z.array(pair).max(LIMITS.points).optional(),
+    text: z.string().min(1).max(40).optional(),
+    tone: z.enum(TONES).optional(), color: Color.optional(), intensity: Strength.optional(), width: num.optional(),
+  })).max(LIMITS.shapes).optional(),
+  aspect: num.optional(),
   shade: z.array(z.object({ name: z.string().min(1).max(50), tone: z.enum(TONES).optional(), color: Color.optional(), intensity: Strength.optional() })).max(LIMITS.shade).optional(),
   pins: z.array(z.object({ name: z.string().min(1).max(30), lat: num, lon: num })).max(LIMITS.pins).optional(),
   routes: z.array(z.object({ from: z.string().min(1).max(30), to: z.string().min(1).max(30), tone: z.enum(TONES).optional(), color: Color.optional(), intensity: Strength.optional() })).max(LIMITS.routes).optional(),
@@ -210,7 +218,7 @@ export function checkDraw(args) {
 }
 
 // Every place a mark can carry a colour: on itself, and on each piece of the card it draws.
-const colorSpots = (m) => [m, ...(m.parts ?? []), ...(m.nodes ?? []), ...(m.plots ?? []), ...(m.dots ?? []), ...(m.bars ?? []), ...(m.keys ?? []), ...(m.shade ?? []), ...(m.routes ?? []), ...(m.lines ?? []), ...(m.circles ?? [])];
+const colorSpots = (m) => [m, ...(m.parts ?? []), ...(m.nodes ?? []), ...(m.plots ?? []), ...(m.dots ?? []), ...(m.bars ?? []), ...(m.keys ?? []), ...(m.shade ?? []), ...(m.routes ?? []), ...(m.lines ?? []), ...(m.circles ?? []), ...(m.shapes ?? [])];
 
 const quoted = (list) => list.map((s) => `"${s}"`).join(', ');
 // Ids that must be there and be different: nodes of a flow, vertices of a figure.
@@ -254,10 +262,27 @@ const CHECKS = {
   },
   map(m) {
     const out = [], pins = m.pins ?? [];
+    // Regression (2026-12-11): asked for Erangel, the model drew region 'world' with invented lat/lon pins named
+    // Pochinki/School/Military Base/Georgopol, so the user got a world map. A game-map town is not a real place:
+    // refuse a map carrying one and send the model to canvas (its own area/dot/text shapes), where it belongs.
+    const gamePin = pins.map((p) => p.name).find((n) => GAME_PLACES.has(normName(n)));
+    if (gamePin) return [`pin "${gamePin}" is a place on a game map (Erangel, Miramar), not on Earth: there is no lat/lon for it, so a map here would show the whole world with invented pins. Draw that place with a canvas mark instead (shapes: area for the island, dot + text for each town), never with a map.`];
     if (!m.region && !m.shade?.length && !pins.length) return ['needs region, shade (countries to colour in) or pins.'];
     for (const p of pins) if (!(Math.abs(p.lat) <= 90 && Math.abs(p.lon) <= 180)) out.push(`pin "${p.name}": lat must be between -90 and 90 and lon between -180 and 180 (south and west are negative).`);
     (m.routes ?? []).forEach((r, k) => { for (const end of [r.from, r.to]) if (!pins.some((p) => p.name === end)) out.push(`route ${k + 1}: no pin is named "${end}"${pins.length ? ` (pins: ${quoted(pins.map((p) => p.name))})` : ' (routes run between pins: add pins with name, lat, lon)'}.`); });
     try { resolveRegion(m); } catch (e) { out.push(e.message); }
+    return out;
+  },
+  canvas(m) {
+    const sh = m.shapes ?? [], out = [];
+    if (!sh.length) return ['needs shapes (each {do: area|line|dot|text, points: [[x, y], …]}).'];
+    sh.forEach((s, k) => {
+      const who = `shape ${k + 1} (${s.do})`, pts = s.points ?? [], least = s.do === 'area' ? 3 : s.do === 'line' ? 2 : 1;
+      if (pts.length < least) out.push(`${who}: needs points ([x, y] pairs): ${least === 1 ? 'one for its place' : `${least} to draw it`}.`);
+      if (s.do === 'text' && !s.text) out.push(`${who}: needs text (the words to write).`);
+      if (s.do !== 'text' && s.text) out.push(`${who}: text is only for a text shape; write a name beside a dot with {do: 'text'} after it.`);
+      pts.forEach(([x, y], i) => { if (!(x >= 0 && x <= 1 && y >= 0 && y <= 1)) out.push(`${who}: point ${i + 1} lies outside the drawing: x and y are fractions from its top left (0 to 1), not pixels.`); });
+    });
     return out;
   },
   math(m) {
@@ -401,7 +426,7 @@ const quote = (s) => `“${String(s).replace(/\s+/g, ' ').slice(0, 40)}”`;
 /** What a mark is, in a few words, for the tool result: ring “Export”, card “Compound interest”. */
 export function partDesc(m) {
   const words = m.label ?? m.title ?? m.heading ?? m.at?.name ?? m.text ?? m.query ?? m.smiles ?? m.region ?? m.nodes?.[0]?.text ?? m.columns?.join(', ')
-    ?? m.bars?.[0]?.label ?? m.steps?.[0]?.tex ?? m.questions?.[0]?.text ?? m.shade?.[0]?.name ?? m.pins?.[0]?.name ?? m.vertices?.map((v) => v.id).join('') ?? '';
+    ?? m.bars?.[0]?.label ?? m.steps?.[0]?.tex ?? m.questions?.[0]?.text ?? m.shade?.[0]?.name ?? m.pins?.[0]?.name ?? m.shapes?.find((s) => s.text)?.text ?? m.vertices?.map((v) => v.id).join('') ?? '';
   return `${m.kind}${words ? ` ${quote(words)}` : ''}`;
 }
 /** How a quiz answered on screen went, for the model: the score and what was missed. m: the quiz mark as it was
@@ -678,6 +703,9 @@ const REGION_ALSO = { australasia: 'oceania', 'south east asia': 'southeast asia
 const normName = (s) => String(s).normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().split(' ').filter((w) => w && w !== 'the').join(' ');
 // Places often asked for by name that are part of a country here.
 const PART_OF = { england: 'United Kingdom', scotland: 'United Kingdom', wales: 'United Kingdom', 'northern ireland': 'United Kingdom', alaska: 'United States', hawaii: 'United States', tibet: 'China', siberia: 'Russia', sicily: 'Italy', corsica: 'France' };
+// Towns and landmarks of the PUBG maps (Erangel, Miramar, Sanhok, Vikendi): none of them is a place on Earth, so
+// none may be pinned by lat/lon on a country map. Checked with normName, so case and punctuation don't matter.
+const GAME_PLACES = new Set(['erangel', 'miramar', 'sanhok', 'vikendi', 'karakin', 'paramo', 'pochinki', 'school', 'military base', 'georgopol', 'georgopol crater', 'stalber', 'rozhok', 'mylta', 'primorsk', 'yasnaya polyana', 'gatka', 'puerto paraiso', 'el pozo', 'san martin', 'la cobreria', 'tierra bronca', 'pecado', 'chumacera', 'los leones', 'santa rosa', 'camp alpha', 'bootcamp', 'na pokok', 'pinar del rio', 'paradise resort', 'dino land']);
 const BY_NAME = new Map();
 COUNTRIES.forEach((c, i) => { for (const k of [normName(c.n), ...c.a]) BY_NAME.set(k, i); });
 function editDistance(a, b) {
@@ -693,7 +721,7 @@ export function findCountry(name) {
   const near = COUNTRIES.map((c) => { const n = normName(c.n); return [n.includes(key) || key.includes(n) ? 0 : editDistance(key, n), c.n]; })
     .filter(([d, n]) => key.length >= 3 && d <= Math.max(2, Math.floor(n.length / 3))).sort((a, b) => a[0] - b[0]).slice(0, 3).map(([, n]) => n);
   const whole = PART_OF[key];
-  throw new Error(`no country outline for "${String(name).slice(0, 40)}"${whole ? ` (it is part of ${whole}, which has one)` : near.length ? ` (nearest: ${near.join(', ')})` : ''}. Countries only, and the very small ones aren't outlined: mark a city, a state or a small country with a pin (name, lat, lon) instead.`);
+  throw new Error(`no country outline for "${String(name).slice(0, 40)}"${whole ? ` (it is part of ${whole}, which has one)` : near.length ? ` (nearest: ${near.join(', ')})` : ''}. Countries only, and the very small ones aren't outlined: mark a city, a state or a small country with a pin (name, lat, lon) instead. Game maps (Erangel, Miramar) and invented places have no outline here: draw them with a canvas mark (your own area, line, dot and text shapes) instead of a map.`);
 }
 /** What a map shows: { view: [west, south, east, north] in degrees (east can pass 180), shade: [{ i, name, tone, at }] }
  *  with i the country's index in the outlines. region: 'world', a continent or part of one, or country names (commas
