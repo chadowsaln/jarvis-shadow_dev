@@ -20,7 +20,7 @@
   const fileKind = (name, dir = false) => {
     const n = String(name ?? '');
     if (dir || n.endsWith('/')) return 'folder';
-    const m = /\\.([a-z0-9]+)$/i.exec(n);
+    const m = /\.([a-z0-9]+)$/i.exec(n);
     return (m && BY_EXT.get(m[1].toLowerCase())) || 'other';
   };
 
