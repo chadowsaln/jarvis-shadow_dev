@@ -1,8 +1,18 @@
 // Proactive Agent (V2.6): Analyzes context and suggests/performs proactive actions.
+import crypto from 'node:crypto';
 import { getEpisodicMemory } from '../memory/episodic.mjs';
 import { getSemanticMemory } from '../memory/semantic.mjs';
 import { getProactiveScheduler } from './scheduler.mjs';
 import { redactArgs, redactLiveEvent } from '../safety.mjs';
+
+const SECRET_KEY_RE = /(password|api_?key|token|secret|credential)/i;
+const SECRET_VALUE_RE = /^(sk-|AIza|ghp_)/;
+
+function isSecretLike(key, value) {
+  const k = String(key || '').toLowerCase();
+  const v = String(value || '');
+  return SECRET_KEY_RE.test(k) || SECRET_VALUE_RE.test(v);
+}
 
 export function isProactiveEnabled(env = process.env) {
   const flag = String(env?.JARVIS_PROACTIVE ?? env?.ROAMIES_PROACTIVE ?? '').trim().toLowerCase();
@@ -21,6 +31,11 @@ export class ProactiveAgent {
     this.onSuggestion = typeof opts.onSuggestion === 'function' ? opts.onSuggestion : null;
     this.recentTools = [];
     this.initialized = false;
+    // Approval-gated learned preferences: proposed preferences start as 'pending' and never
+    // alter behavior until explicitly approved. Secret-like values are rejected outright.
+    this.preferences = new Map(); // id -> { id, key, value, reason, source, status, createdAt, updatedAt }
+    // Suggestion acceptance/rejection tracking for backoff-based urgency.
+    this.suggestionFeedback = new Map(); // suggestionId -> { accepted: boolean, at: number }
   }
 
   async initialize() {
@@ -68,8 +83,11 @@ export class ProactiveAgent {
 
     // Sort by confidence and limit
     suggestions.sort((a, b) => b.confidence - a.confidence);
-    const minConfidence = context.minConfidence ?? 0;
-    const top = suggestions.filter((s) => s.confidence >= minConfidence).slice(0, this.maxSuggestions);
+    const stats = this.getFeedbackStats();
+    // When backoff is active (enough rejections), the raised effective threshold dominates so
+    // proactive urgency drops cleanly. Otherwise the caller-supplied minConfidence governs.
+    const floor = stats.backoffActive ? Math.max(context.minConfidence ?? 0, stats.effectiveThreshold) : (context.minConfidence ?? 0);
+    const top = suggestions.filter((s) => s.confidence >= floor).slice(0, this.maxSuggestions);
     return { suggestions: top, quiet: false };
   }
 
@@ -103,12 +121,13 @@ export class ProactiveAgent {
     // Find recurring tool sequences
     const sequences = this.findToolSequences(recent);
     for (const seq of sequences) {
-      if (seq.count > 3) {
+      if (seq.count >= 3) {
         suggestions.push({
           type: 'workflow',
           title: 'Recurring workflow detected',
           description: `You often run: ${seq.tools.join(' → ')}`,
           action: 'suggest_skill',
+          requiresApproval: true,
           confidence: Math.min(0.8, seq.count / 10),
           metadata: { tools: seq.tools, count: seq.count },
         });
@@ -283,6 +302,83 @@ export class ProactiveAgent {
       },
       tags: ['tool_usage', toolName],
     });
+  }
+
+  // --- Approval-gated learned preferences ---
+
+  proposePreference({ id, key, value, reason, source } = {}) {
+    if (!key) throw new Error('preference key is required');
+    if (isSecretLike(key, value)) {
+      return { ok: false, error: 'Refusing to store a secret-like preference (password/api_key/token).' };
+    }
+    const preferenceId = id || crypto.randomUUID();
+    const now = Date.now();
+    const preference = {
+      id: preferenceId,
+      key,
+      value,
+      reason: reason || '',
+      source: source || 'proactive_agent',
+      status: 'pending', // proposed; never active until explicitly approved
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.preferences.set(preferenceId, preference);
+    return { ok: true, preference };
+  }
+
+  approvePreference(id) {
+    const preference = this.preferences.get(id);
+    if (!preference) return { ok: false, error: 'Preference not found' };
+    preference.status = 'approved';
+    preference.updatedAt = Date.now();
+    return { ok: true, preference };
+  }
+
+  rejectPreference(id) {
+    const preference = this.preferences.get(id);
+    if (!preference) return { ok: false, error: 'Preference not found' };
+    preference.status = 'rejected';
+    preference.updatedAt = Date.now();
+    return { ok: true, preference };
+  }
+
+  listPendingPreferences() {
+    return Array.from(this.preferences.values()).filter((p) => p.status === 'pending');
+  }
+
+  getActivePreferences() {
+    return Array.from(this.preferences.values()).filter((p) => p.status === 'approved');
+  }
+
+  getAllPreferences() {
+    return Array.from(this.preferences.values());
+  }
+
+  // --- Suggestion acceptance/rejection tracking (backoff) ---
+
+  recordSuggestionFeedback(suggestionId, accepted) {
+    if (!suggestionId) throw new Error('suggestionId is required');
+    this.suggestionFeedback.set(String(suggestionId), { accepted: !!accepted, at: Date.now() });
+    return { ok: true };
+  }
+
+  getFeedbackStats() {
+    const entries = Array.from(this.suggestionFeedback.values());
+    const accepted = entries.filter((e) => e.accepted).length;
+    const rejected = entries.filter((e) => !e.accepted).length;
+    const total = entries.length;
+    const acceptanceRate = total ? accepted / total : 0;
+    const backoffActive = total >= 4 && acceptanceRate < 0.35;
+    // Raise the effective suggestion threshold when backoff is active so urgency drops cleanly.
+    const effectiveThreshold = backoffActive
+      ? Math.min(0.95, Number(this.suggestionThreshold || 0.7) + 0.1)
+      : Number(this.suggestionThreshold || 0.7);
+    return { accepted, rejected, total, acceptanceRate, backoffActive, effectiveThreshold };
+  }
+
+  getEffectiveThreshold() {
+    return this.getFeedbackStats().effectiveThreshold;
   }
 
   stop() {

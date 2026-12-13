@@ -7,6 +7,17 @@
   const G = R.glass;
   const BODY = `400 13px ${G.MONO}`, NOW = `500 13px ${G.MONO}`, SMALL = `400 11px ${G.MONO}`, HEAD = `500 10px ${G.MONO}`;
   const now = () => performance.now() / 1000;
+  const headerDots = (ctx, x, y) => {
+    for (let k = 0; k < 2; k++) {
+      ctx.save();
+      if (!k) { ctx.shadowColor = G.rgba(G.ACC, 0.75); ctx.shadowBlur = 6; }
+      ctx.fillStyle = k ? G.DEEP : G.ACC;
+      ctx.beginPath();
+      ctx.arc(x + 14.5 + k * 12, y + 13.5, 2.6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  };
 
   // ---------- a card beside the Sidekick: placed and sprung beside it, opening from its top-left corner ----------
   class Card {
@@ -70,7 +81,7 @@
       if (a > 0) {
         ctx.fillStyle = G.rgba(G.ACC, 0.06); ctx.fillRect(x + 2, y + 2, w - 4, 24);
         ctx.fillStyle = G.DEEP; ctx.fillRect(x + 2, y + 26, w - 4, 1);
-        [0, 1].forEach((k) => { ctx.fillStyle = k ? G.DEEP : G.ACC; ctx.fillRect(x + 12 + k * 12, y + 11, 5, 5); });
+        headerDots(ctx, x, y);
         G.typed(ctx, this.head, x + w / 2, y + 14, HEAD, G.DIM, a / 0.4, { anchor: 'middle' });
         const steps = this.steps ?? [], done = steps.filter((s) => s.state === 'ok' || s.state === 'bad').length;
         G.typed(ctx, `${done} of ${steps.length}`, x + w - 14, y + 14, HEAD, G.DIM, 1, { anchor: 'end' });
@@ -185,7 +196,7 @@
       if (a > 0) {
         ctx.fillStyle = G.rgba(G.ACC, 0.06); ctx.fillRect(x + 2, y + 2, w - 4, 24);
         ctx.fillStyle = G.DEEP; ctx.fillRect(x + 2, y + 26, w - 4, 1);
-        [0,1].forEach((k) => { ctx.fillStyle = k ? G.DEEP : G.ACC; ctx.fillRect(x + 12 + k * 12, y + 11, 5, 5); });
+        headerDots(ctx, x, y);
         G.typed(ctx, this.head, x + w / 2, y + 14, HEAD, G.DIM, a / 0.4, { anchor: 'middle' });
         ctx.save(); ctx.beginPath(); ctx.rect(x + 2, y + 27, w - 4, L.h - 29); ctx.clip();
         L.rows.forEach((r, n) => {
@@ -252,7 +263,7 @@
       if (a > 0) {
         ctx.fillStyle = G.rgba(G.ACC, 0.06); ctx.fillRect(x + 2, y + 2, w - 4, 24);
         ctx.fillStyle = G.DEEP; ctx.fillRect(x + 2, y + 26, w - 4, 1);
-        [0,1].forEach((k) => { ctx.fillStyle = k ? G.DEEP : G.ACC; ctx.fillRect(x + 12 + k * 12, y + 11, 5, 5); });
+        headerDots(ctx, x, y);
         G.typed(ctx, this.head, x + w / 2, y + 14, HEAD, G.DIM, a / 0.4, { anchor: 'middle' });
         const ix = x + 10, iy = y + 34, iw = w - 20, ih = L.imgH;
         ctx.save(); ctx.beginPath(); ctx.rect(ix, iy, iw, ih); ctx.clip();
@@ -371,7 +382,7 @@
       if (a > 0) {
         ctx.fillStyle = G.rgba(G.ACC, 0.06); ctx.fillRect(x + 2, y + 2, w - 4, 24);
         ctx.fillStyle = G.DEEP; ctx.fillRect(x + 2, y + 26, w - 4, 1);
-        [0,1].forEach((k) => { ctx.fillStyle = k ? G.DEEP : G.ACC; ctx.fillRect(x + 12 + k * 12, y + 11, 5, 5); });
+        headerDots(ctx, x, y);
         G.typed(ctx, this.head, x + w / 2, y + 14, HEAD, G.DIM, a / 0.4, { anchor: 'middle' });
         ctx.save(); ctx.beginPath(); ctx.rect(x + 2, y + 27, w - 4, L.h - 29); ctx.clip();
         L.rows.forEach((r, n) => {

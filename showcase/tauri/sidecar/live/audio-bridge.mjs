@@ -28,6 +28,33 @@ export async function detectLinuxAec({ execFileImpl = execFile } = {}) {
   };
 }
 
+/**
+ * Pick the best input source from `pactl list short sources` output.
+ * Prefers a PipeWire echo-cancel source (name contains 'echo-cancel' or 'aec').
+ * Falls back to any monitor source if no echo-cancel source exists.
+ * Returns { name, index, isEchoCancel } or null if no suitable source.
+ */
+export function selectPreferredInputSource(sourceLines) {
+  const lines = String(sourceLines ?? '').trim().split('\n').filter(Boolean);
+  let echoCancel = null;
+  let firstMonitor = null;
+  for (const line of lines) {
+    const parts = line.split(/\s+/);
+    if (parts.length < 2) continue;
+    const index = parts[0];
+    const name = parts[1];
+    const lname = name.toLowerCase();
+    if (/echo-cancel|aec/.test(lname)) {
+      echoCancel = { name, index, isEchoCancel: true };
+      break;
+    }
+    if (!firstMonitor && /\.monitor$/.test(lname)) {
+      firstMonitor = { name, index, isEchoCancel: false };
+    }
+  }
+  return echoCancel ?? firstMonitor ?? null;
+}
+
 // A speaker echo can reach the mic above the barge-in level for one or two chunks (a consonant, a door slam).
 // Passing that straight to Gemini makes it "hear" a user who is not there, mark the turn interrupted, and the
 // player is flushed mid-word: the model's voice stutters while the mic is open. A person talking into the mic
@@ -36,13 +63,30 @@ export async function detectLinuxAec({ execFileImpl = execFile } = {}) {
 const BARGE_LEVEL = 0.62;
 const BARGE_IN_MS = 240;
 
+/** Default tuning per AEC mode. */
+const AEC_TUNING = {
+  pipewire: { bargeInMs: 120, bargeThreshold: 0.55, echoTailMs: 150 },
+  headset:  { bargeInMs: 160, bargeThreshold: 0.58, echoTailMs: 200 },
+  none:     { bargeInMs: 240, bargeThreshold: 0.62, echoTailMs: 350 },
+};
+
+function applyAecTuning(aecMode, explicitOverrides = {}) {
+  const base = AEC_TUNING[aecMode] ?? AEC_TUNING.none;
+  return {
+    bargeInMs: explicitOverrides.bargeInMs ?? base.bargeInMs,
+    bargeThreshold: explicitOverrides.bargeThreshold ?? base.bargeThreshold,
+    echoTailMs: explicitOverrides.echoTailMs ?? base.echoTailMs,
+  };
+}
+
 export function createLiveAudioBridge({
   session,
   player,
   screenStream = null,
   echoGuard = 'auto',
-  echoTailMs = 350,
-  bargeInMs = BARGE_IN_MS,
+  echoTailMs,
+  bargeInMs,
+  bargeThreshold,
   onLevel = () => {},
   onWarning = () => {},
   log = () => {},
@@ -55,6 +99,16 @@ export function createLiveAudioBridge({
   let safeFullDuplex = detectAecResult?.safeFullDuplex || false;
   if (detectAecResult?.warning) onWarning(detectAecResult.warning);
 
+  // Auto-tune parameters based on detected AEC mode, then apply explicit constructor overrides.
+  const explicitOverrides = {};
+  if (echoTailMs !== undefined) explicitOverrides.echoTailMs = echoTailMs;
+  if (bargeInMs !== undefined) explicitOverrides.bargeInMs = bargeInMs;
+  if (bargeThreshold !== undefined) explicitOverrides.bargeThreshold = bargeThreshold;
+  const tuned = applyAecTuning(aec, explicitOverrides);
+  echoTailMs = tuned.echoTailMs;
+  bargeInMs = tuned.bargeInMs;
+  bargeThreshold = tuned.bargeThreshold;
+
   let modelSpeaking = false;
   let lastModelAudioAt = 0;
   let playbackEndAt = 0;
@@ -65,6 +119,11 @@ export function createLiveAudioBridge({
   let loudRunMs = 0;
   let lastMicAt = 0;
   let echoSkipped = 0;
+
+  // Metrics
+  let selfInterruptSuppressed = 0;
+  let realBargeInCount = 0;
+  let totalFramesWhileSpeaking = 0;
 
   function handleMicChunk({ pcm, level }) {
     onLevel({ source: 'mic', level });
@@ -93,9 +152,11 @@ export function createLiveAudioBridge({
     if (aec === 'none' && echoGuard !== 'off') {
       const inTail = t < playbackEndAt + echoTailMs;
       if (modelSpeaking || inTail) {
-        if (level < BARGE_LEVEL) {
+        totalFramesWhileSpeaking++;
+        if (level < bargeThreshold) {
           loudRunMs = 0;
           echoSkipped++;
+          selfInterruptSuppressed++;
           return;
         }
         loudRunMs += Math.min(120, Math.max(20, micGap));
@@ -107,6 +168,7 @@ export function createLiveAudioBridge({
           log('live_barge_in', { afterMs: Math.round(loudRunMs), echoSkipped });
           echoSkipped = 0;
         }
+        realBargeInCount++;
       } else {
         loudRunMs = 0;
       }
@@ -166,6 +228,25 @@ export function createLiveAudioBridge({
     player?.flush?.();
   }
 
+  function getMetrics() {
+    return {
+      selfInterruptSuppressed,
+      realBargeInCount,
+      totalFramesWhileSpeaking,
+      aecMode: aec,
+      safeFullDuplex,
+      bargeInMs,
+      bargeThreshold,
+      echoTailMs,
+    };
+  }
+
+  function resetMetrics() {
+    selfInterruptSuppressed = 0;
+    realBargeInCount = 0;
+    totalFramesWhileSpeaking = 0;
+  }
+
   return {
     handleMicChunk,
     handleModelAudio,
@@ -175,9 +256,19 @@ export function createLiveAudioBridge({
     get modelSpeaking() { return modelSpeaking; },
     get safeFullDuplex() { return safeFullDuplex; },
     setAec: (r) => {
+      const prevAec = aec;
       aec = r.aec;
       safeFullDuplex = !!r.safeFullDuplex;
       if (r.warning) onWarning(r.warning);
+      // Re-tune when AEC mode changes (unless caller overrides via setAec with explicit params later)
+      if (aec !== prevAec) {
+        const tuned = applyAecTuning(aec);
+        bargeInMs = tuned.bargeInMs;
+        bargeThreshold = tuned.bargeThreshold;
+        echoTailMs = tuned.echoTailMs;
+      }
     },
+    getMetrics,
+    resetMetrics,
   };
 }

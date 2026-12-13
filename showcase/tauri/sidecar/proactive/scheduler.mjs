@@ -27,6 +27,8 @@ export class ProactiveScheduler {
     this.activityTimer = null;
     this.executor = opts.executor; // Function to execute tasks
     this.persist = opts.persist !== false;
+    // Suggestion acceptance/rejection tracking (mirrors the agent's backoff stats).
+    this.suggestionFeedback = new Map(); // suggestionId -> { accepted: boolean, at: number }
   }
 
   async initialize() {
@@ -462,6 +464,24 @@ export class ProactiveScheduler {
       triggers: this.triggers.size,
       idleTime: Date.now() - this.lastActivity,
     };
+  }
+
+  // Suggestion acceptance/rejection tracking (mirrors the agent's backoff stats).
+  recordSuggestionFeedback(suggestionId, accepted) {
+    if (!suggestionId) throw new Error('suggestionId is required');
+    this.suggestionFeedback.set(String(suggestionId), { accepted: !!accepted, at: Date.now() });
+    return { ok: true };
+  }
+
+  getFeedbackStats() {
+    const entries = Array.from(this.suggestionFeedback.values());
+    const accepted = entries.filter((e) => e.accepted).length;
+    const rejected = entries.filter((e) => !e.accepted).length;
+    const total = entries.length;
+    const acceptanceRate = total ? accepted / total : 0;
+    const backoffActive = total >= 4 && acceptanceRate < 0.35;
+    const effectiveThreshold = backoffActive ? Math.min(0.95, 0.7 + 0.1) : 0.7;
+    return { accepted, rejected, total, acceptanceRate, backoffActive, effectiveThreshold };
   }
 }
 

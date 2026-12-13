@@ -26,9 +26,7 @@ html, body { height: 100%; background: transparent; font-family: "Tajawal", syst
 .frame {
   position: relative; /* the approval sheet sits over it */
   height: 100%; display: flex; flex-direction: column; overflow: hidden;
-  background:
-    radial-gradient(circle at 50% 50%, rgba(var(--accent-rgb), 0.06) 0.9px, transparent 1.3px) 0 0 / 8px 8px,
-    var(--glass);
+  background: var(--glass);
   backdrop-filter: blur(20px);
   -webkit-backdrop-filter: blur(20px);
   color: var(--text);
@@ -41,14 +39,14 @@ html, body { height: 100%; background: transparent; font-family: "Tajawal", syst
 .frame.from-bottom { transform-origin: 50% 100%; }
 
 /* Opening: a bright line at the icon's edge that opens out into the panel, like a CRT switching on. */
-.frame.opening { animation: crt-on var(--open) steps(8, end) both; }
+.frame.opening { animation: crt-on var(--open) cubic-bezier(0.2, 0.8, 0.2, 1) both; }
 @keyframes crt-on {
   0% { transform: scaleY(0.012); filter: brightness(2.6); opacity: 0.4; }
   40% { transform: scaleY(1.01); filter: brightness(1.5); opacity: 1; }
   100% { transform: none; filter: none; opacity: 1; }
 }
 /* Closing: it folds back into the line and goes dark. */
-.frame.shutting { animation: crt-off var(--shut) steps(5, end) both; pointer-events: none; }
+.frame.shutting { animation: crt-off var(--shut) cubic-bezier(0.2, 0.8, 0.2, 1) both; pointer-events: none; }
 @keyframes crt-off {
   0% { transform: none; filter: none; opacity: 1; }
   60% { transform: scaleY(0.012); filter: brightness(2.6); opacity: 1; }
@@ -56,28 +54,21 @@ html, body { height: 100%; background: transparent; font-family: "Tajawal", syst
 }
 .frame.shut { opacity: 0; }
 
-/* Rows dissolve in through an LED dither, one after another from top to bottom, and nothing slides: a
-   quarter of the dots, then half (a checkerboard), then three quarters, then the whole row. --i: the row's
-   place, set by panel.js (capped, so a long list doesn't wait). */
+/* Rows glide in one after another from top to bottom, nothing slides: --i: the row's place, set by panel.js. */
 :root {
-  --d1: conic-gradient(#000 0 25%, transparent 0);
-  --d2: conic-gradient(#000 0 25%, transparent 0 50%, #000 0 75%, transparent 0);
-  --d3: conic-gradient(transparent 0 25%, #000 0);
+  --d1: none;
+  --d2: none;
+  --d3: none;
 }
-.pane.enter > *, .pane.enter .list > li { animation: dissolve-in 200ms step-end both; animation-delay: calc(var(--i, 0) * 18ms); }
+.pane.enter > *, .pane.enter .list > li { animation: dissolve-in 200ms cubic-bezier(0.2, 0.8, 0.2, 1) both; animation-delay: calc(var(--i, 0) * 18ms); }
 @keyframes dissolve-in {
   0% { opacity: 0; }
-  25% { opacity: 1; -webkit-mask: var(--d1) 0 0 / 2px 2px; mask: var(--d1) 0 0 / 2px 2px; }
-  50% { opacity: 1; -webkit-mask: var(--d2) 0 0 / 2px 2px; mask: var(--d2) 0 0 / 2px 2px; }
-  75% { opacity: 1; -webkit-mask: var(--d3) 0 0 / 2px 2px; mask: var(--d3) 0 0 / 2px 2px; }
-  100% { opacity: 1; -webkit-mask: none; mask: none; }
+  100% { opacity: 1; }
 }
-/* A row being taken away (forgotten, done, dropped) dissolves out the same way, then the list closes up. */
-.item.leaving { animation: dissolve-out 200ms step-end both; pointer-events: none; }
+/* A row being taken away (forgotten, done, dropped) dissolves out smoothly, then the list closes up. */
+.item.leaving { animation: dissolve-out 200ms cubic-bezier(0.2, 0.8, 0.2, 1) both; pointer-events: none; }
 @keyframes dissolve-out {
-  0% { -webkit-mask: var(--d3) 0 0 / 2px 2px; mask: var(--d3) 0 0 / 2px 2px; }
-  33% { -webkit-mask: var(--d2) 0 0 / 2px 2px; mask: var(--d2) 0 0 / 2px 2px; }
-  67% { -webkit-mask: var(--d1) 0 0 / 2px 2px; mask: var(--d1) 0 0 / 2px 2px; }
+  0% { opacity: 1; }
   100% { opacity: 0; }
 }
 
@@ -164,7 +155,7 @@ html, body { height: 100%; background: transparent; font-family: "Tajawal", syst
 /* Needs you (an update, no account): one small LED at the end, nothing more. */
 .navi .dot { display: none; width: 6px; height: 6px; margin-inline-start: auto; background: var(--accent); }
 .navi.flag .dot { display: block; }
-.navi.ping { animation: navi-ping 240ms steps(3, end); }
+.navi.ping { animation: navi-ping 240ms cubic-bezier(0.2, 0.8, 0.2, 1); }
 @keyframes navi-ping { 0% { filter: brightness(1.9); } 100% { filter: none; } }
 
 /* ---------- panes ---------- */
@@ -173,7 +164,7 @@ html, body { height: 100%; background: transparent; font-family: "Tajawal", syst
 /* The page's own scrollbar: a quiet rail, bright enough to find and dim enough not to read as a divider. */
 .body { scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
 .body::-webkit-scrollbar { width: 10px; }
-.body::-webkit-scrollbar-thumb { background: var(--line); background-clip: content-box; border: 2px solid transparent; }
+.body::-webkit-scrollbar-thumb { background: var(--line); background-clip: content-box; border: 2px solid transparent; border-radius: 999px; }
 .body::-webkit-scrollbar-thumb:hover { background-color: var(--line-hi); }
 .pane { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; gap: var(--group); padding: 12px 0 var(--gut); }
 .pane.paged { padding-bottom: 0; }
@@ -212,7 +203,7 @@ html, body { height: 100%; background: transparent; font-family: "Tajawal", syst
 .tab {
   appearance: none; border: 0; background: none; cursor: pointer; padding: 4px 0 6px; display: flex; align-items: baseline; gap: 8px;
   font: 700 var(--t-body)/1.3 var(--mono); font-stretch: 87.5%; color: var(--ink-3); white-space: nowrap;
-  box-shadow: inset 0 -2px 0 transparent; transition: color 120ms steps(2, end), box-shadow 120ms steps(2, end);
+  box-shadow: inset 0 -2px 0 transparent; transition: color 120ms cubic-bezier(0.2, 0.8, 0.2, 1), box-shadow 120ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 .tab:hover { color: var(--ink-2); }
 .tab[aria-selected="true"] { color: var(--ink); box-shadow: inset 0 -2px 0 var(--accent); }
@@ -307,10 +298,10 @@ html, body { height: 100%; background: transparent; font-family: "Tajawal", syst
 /* A row action that asks first: Forget turns into Confirm in the same spot, then goes back if left alone.
    Both words sit in the same cell so the row never shifts or wraps. */
 .arm { display: inline-grid; justify-items: end; }
-.arm > span { grid-area: 1 / 1; padding: 1px 6px; transition: opacity 90ms steps(2, end); }
+.arm > span { grid-area: 1 / 1; padding: 1px 6px; transition: opacity 90ms cubic-bezier(0.2, 0.8, 0.2, 1); }
 .arm > .yes { opacity: 0; }
 .arm[aria-pressed="true"] > .no { opacity: 0; }
-.arm[aria-pressed="true"] > .yes { opacity: 1; color: var(--accent-ink); background: var(--danger); animation: arm-blink 600ms steps(2, end) 2; }
+.arm[aria-pressed="true"] > .yes { opacity: 1; color: var(--accent-ink); background: var(--danger); animation: arm-blink 600ms cubic-bezier(0.2, 0.8, 0.2, 1) 2; }
 @keyframes arm-blink { 50% { background: #ff8a78; } }
 
 /* Memory and commitment rows: no marker, just the text and its tick (done) and X (forget, drop). Pressed, a tick or
@@ -351,7 +342,7 @@ html, body { height: 100%; background: transparent; font-family: "Tajawal", syst
 .body select {
   appearance: none; min-width: 0; flex: 1; border: 0; color: var(--ink); padding-inline-end: 30px;
   font-family: var(--mono); font-weight: 500; font-stretch: 87.5%; cursor: pointer;
-  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' shape-rendering='crispEdges'%3E%3Cpath d='M0 0h2v2H0zM2 2h2v2H2zM4 4h2v2H4zM6 2h2v2H6zM8 0h2v2H8z' fill='%23b4d8d1'/%3E%3C/svg%3E") no-repeat right 12px center;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23b4d8d1' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat right 12px center;
 }
 .body select option { background: var(--panel); color: var(--ink); }
 .body select:focus-visible { outline: none; }
@@ -380,7 +371,7 @@ html, body { height: 100%; background: transparent; font-family: "Tajawal", syst
   font-size: var(--t-small); line-height: 1.45; color: var(--ink);
 }
 .tip[hidden] { display: none; }
-.tip.in { animation: dissolve-in 140ms step-end both; }
+.tip.in { animation: dissolve-in 140ms cubic-bezier(0.2, 0.8, 0.2, 1) both; }
 @media (prefers-reduced-motion: reduce) { .tip.in { animation: none; } }
 
 /* ---------- approval: the one dialog that needs you ---------- */
@@ -389,12 +380,12 @@ html, body { height: 100%; background: transparent; font-family: "Tajawal", syst
 .approve-scrim {
   position: absolute; inset: 0; z-index: 6; display: grid; align-content: end;
   padding: 0 var(--gut) var(--gut); background: rgba(3, 12, 13, 0.66);
-  animation: dissolve-in 140ms step-end both;
+  animation: dissolve-in 140ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
 }
 .approve-scrim[hidden] { display: none; }
 .approve {
   --bc: var(--accent); display: grid; gap: 7px; padding: 11px 13px 13px;
-  animation: approve-in 180ms steps(4, end) both;
+  animation: approve-in 180ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
 }
 @keyframes approve-in { 0% { transform: translateY(6px); opacity: 0; } 100% { transform: none; opacity: 1; } }
 .approve:focus-visible { --bc: var(--ink); --bw: 3px; }
@@ -424,7 +415,7 @@ html, body { height: 100%; background: transparent; font-family: "Tajawal", syst
 /* ---------- note: what just happened after something you did here ---------- */
 .note {
   margin: 0; padding: 9px var(--gut); border-top: 1px dashed var(--line);
-  font-size: var(--t-body); animation: dissolve-in 160ms step-end both; line-height: 1.4; color: var(--accent); background: var(--panel);
+  font-size: var(--t-body); animation: dissolve-in 160ms cubic-bezier(0.2, 0.8, 0.2, 1) both; line-height: 1.4; color: var(--accent); background: var(--panel);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 /* With Copy details: the line shortens first, the link stays whole at the end of the row. */

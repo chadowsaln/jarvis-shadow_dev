@@ -17,18 +17,23 @@ const kinds = {
 for (const [name, kind] of Object.entries(kinds)) assert.equal(fileKind(name), kind, name);
 assert.equal(fileKind('build', true), 'folder', 'a folder by its flag');
 assert.equal(KINDS.length, 13);
-// Each icon: a 12 x 12 grid of crisp cells in the teal family only, different from every other icon.
+// Each icon: a crisp anti-aliased 24x24 vector SVG in the theme family, zero crispEdges, distinct per file kind.
 const TEAL = new Set(['#051214', '#0e5c60', '#28c4b8', '#78ffe2', '#e6fffa']);
 const seen = new Set();
 for (const k of KINDS) {
   const svg = icon(k);
-  assert.match(svg, /^<svg viewBox="0 0 12 12" width="36" height="36" shape-rendering="crispEdges" aria-hidden="true" focusable="false">/, k);
-  const cells = [...svg.matchAll(/<rect x="(\d+)" y="(\d+)" width="1" height="1" fill="(#[0-9a-f]{6})"\/>/g)];
-  assert.ok(cells.length > 20, `${k} has a shape`);
-  for (const [, x, y, fill] of cells) { assert.ok(+x < 12 && +y < 12, `${k} stays in its grid`); assert.ok(TEAL.has(fill), `${k}: ${fill} is a teal-family colour`); }
+  assert.match(svg, /^<svg viewBox="0 0 24 24" width="36" height="36" fill="none" aria-hidden="true" focusable="false">/, k);
+  assert.ok(svg.endsWith('</svg>'), `${k} closes cleanly`);
+  assert.ok(!svg.includes('crispEdges'), `${k} has zero pixel crispEdges`);
+  const shapes = [...svg.matchAll(/<(path|rect|circle|ellipse|polygon|polyline|line)\b/g)];
+  assert.ok(shapes.length >= 2, `${k} has crisp vector geometry`);
+  const colors = [...svg.matchAll(/(?:fill|stroke)="(#[0-9a-f]{6})"/gi)].map((m) => m[1].toLowerCase());
+  assert.ok(colors.length >= 2, `${k} uses theme colours`);
+  for (const c of colors) assert.ok(TEAL.has(c), `${k}: ${c} is a theme-family colour`);
   assert.ok(!seen.has(svg), `${k} looks different from the others`);
   seen.add(svg);
 }
+assert.deepEqual(Array.from(window.Roamie.minis.GLYPHS), ['pen', 'lens', 'gear', 'eye'], 'mini status glyphs preserved');
 
 // The home: the top-right corner, 12 px in from the safe area (menu bar, Dock, notch), whatever the screen.
 const place = (size, safe, view) => Array.from(window.Roamie.agentHomePlace(size, safe, view));

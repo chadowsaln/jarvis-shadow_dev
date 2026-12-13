@@ -507,8 +507,132 @@ assert.equal(redactedSecrets.prompt.includes('ghp_1234567890'), false);
 console.log('live screen safety & redaction tests: passed');
 
 // Verification command safety
-import { checkVerificationCommand } from '../safety.mjs';
+import { checkVerificationCommand, checkWorkspaceAsset, sanitizeSvgMarkup } from '../safety.mjs';
 assert.equal(checkVerificationCommand('ls', []).level, SAFE);
 assert.equal(checkVerificationCommand('rm', ['-rf', '/']).level, BLOCK);
 assert.equal(checkVerificationCommand('sh', ['-c', 'id']).level, BLOCK);
 console.log('verification command safety tests: passed');
+
+// Spatial HUD workspace asset safety & SVG sanitization
+{
+  const fakeLookup = async (host) => (host === 'evil.example' ? [{ address: '127.0.0.1' }] : [{ address: '93.184.216.34' }]);
+  assert.equal((await checkWorkspaceAsset('https://cdn.sparkfun.com/datasheets/IoT/esp32-thing-schematic.pdf', '/home/alex', { lookup: fakeLookup })).level, SAFE);
+  assert.equal((await checkWorkspaceAsset('http://127.0.0.1:8080/internal.pdf', '/home/alex', { lookup: fakeLookup })).level, BLOCK);
+  assert.equal((await checkWorkspaceAsset('https://192.168.1.10/router.svg', '/home/alex', { lookup: fakeLookup })).level, BLOCK);
+  assert.equal((await checkWorkspaceAsset('https://evil.example/rebind.pdf', '/home/alex', { lookup: fakeLookup })).level, BLOCK);
+  assert.equal((await checkWorkspaceAsset('javascript:alert(1)', '/home/alex', { lookup: fakeLookup })).level, BLOCK);
+  assert.equal((await checkWorkspaceAsset('file:///etc/passwd', '/home/alex', { lookup: fakeLookup })).level, BLOCK);
+  assert.equal((await checkWorkspaceAsset('/home/alex/.ssh/id_rsa', '/home/alex', { lookup: fakeLookup })).level, BLOCK);
+  assert.equal((await checkWorkspaceAsset('/etc/passwd', '/home/alex', { lookup: fakeLookup })).level, BLOCK);
+  assert.equal((await checkWorkspaceAsset('/home/alex/projects/run.sh', '/home/alex', { lookup: fakeLookup })).level, BLOCK);
+  const okLocal = await checkWorkspaceAsset('~/hardware/esp32_board.kicad_sch', '/home/alex', { lookup: fakeLookup });
+  assert.equal(okLocal.level, SAFE);
+  assert.equal(okLocal.kind, 'file');
+
+  const dirtySvg = `<svg onload="alert(1)"><script>fetch('http://evil')</script><foreignObject><iframe></iframe></foreignObject><a href="javascript:evil()"><rect width="10" height="10" onclick="steal()"/></a></svg>`;
+  const cleanSvg = sanitizeSvgMarkup(dirtySvg);
+  assert.ok(!cleanSvg.includes('<script'), 'strips <script>');
+  assert.ok(!cleanSvg.includes('foreignObject'), 'strips <foreignObject>');
+  assert.ok(!cleanSvg.includes('onload='), 'strips onload');
+  assert.ok(!cleanSvg.includes('onclick='), 'strips onclick');
+  assert.ok(!cleanSvg.includes('javascript:'), 'strips javascript: href');
+  assert.ok(cleanSvg.includes('<rect width="10" height="10"'), 'preserves vector geometry');
+  console.log('spatial HUD workspace safety tests: passed');
+}
+
+// V2.2 Browser Safety Guardrails: checkBrowserAction
+import { checkBrowserAction } from '../safety.mjs';
+{
+  const b = (a, o) => checkBrowserAction(a, o);
+  // BLOCK: dangerous schemes (never exempted by allowLocalhost)
+  assert.equal(b('file:///etc/passwd').decision, 'BLOCK', 'file: scheme blocked');
+  assert.equal(b('javascript:alert(1)').decision, 'BLOCK', 'javascript: scheme blocked');
+  assert.equal(b('data:text/html,<script>x</script>').decision, 'BLOCK', 'data: scheme blocked');
+  assert.equal(b({ url: 'file:///etc/passwd' }).decision, 'BLOCK', 'file: in object blocked');
+  assert.equal(b({ url: 'javascript:fetch("x")' }).decision, 'BLOCK', 'javascript: in object blocked');
+  assert.equal(b({ type: 'navigate', href: 'data:test' }).decision, 'BLOCK', 'data: in object blocked');
+  // BLOCK: private / loopback / link-local hosts (unless allowLocalhost)
+  assert.equal(b('http://localhost:3000').decision, 'BLOCK', 'localhost blocked');
+  assert.equal(b('http://127.0.0.1/').decision, 'BLOCK', '127.0.0.1 blocked');
+  assert.equal(b('http://10.0.0.5/admin').decision, 'BLOCK', '10.0.0.0/8 blocked');
+  assert.equal(b('http://192.168.1.1').decision, 'BLOCK', '192.168.0.0/16 blocked');
+  assert.equal(b('http://172.16.0.1').decision, 'BLOCK', '172.16.0.0/12 blocked');
+  assert.equal(b('http://169.254.169.254/latest').decision, 'BLOCK', '169.254.0.0/16 blocked');
+  assert.equal(b('http://[::1]/').decision, 'BLOCK', '::1 blocked');
+  assert.equal(b('http://printer.local').decision, 'BLOCK', '.local TLD blocked');
+  assert.equal(b('http://my.internal').decision, 'BLOCK', '.internal TLD blocked');
+  // allowLocalhost exempts private hosts but NOT scheme blocks
+  assert.equal(b('http://localhost:3000', { allowLocalhost: true }).decision, 'SAFE', 'localhost allowed with allowLocalhost');
+  assert.equal(b('http://127.0.0.1/', { allowLocalhost: true }).decision, 'SAFE', '127.0.0.1 allowed with allowLocalhost');
+  assert.equal(b('http://192.168.1.1', { allowLocalhost: true }).decision, 'BLOCK', '192.168.x still blocked with allowLocalhost');
+  assert.equal(b('file:///etc/passwd', { allowLocalhost: true }).decision, 'BLOCK', 'file: still blocked with allowLocalhost');
+  assert.equal(b('javascript:alert(1)', { allowLocalhost: true }).decision, 'BLOCK', 'javascript: still blocked with allowLocalhost');
+  // ASK: form submit
+  assert.equal(b({ action: 'submit', url: 'https://example.com/form' }).decision, 'ASK', 'explicit submit verb asks');
+  assert.equal(b({ type: 'click', label: 'Submit', url: 'https://example.com' }).decision, 'ASK', 'click submit button asks');
+  assert.equal(b({ do: 'submit', targetUrl: 'https://x.com' }).decision, 'ASK', 'do submit asks');
+  assert.equal(b({ submit: true, url: 'https://x.com' }).decision, 'ASK', 'submit: true asks');
+  assert.equal(b({ isFormSubmit: true, url: 'https://x.com' }).decision, 'ASK', 'isFormSubmit asks');
+  // ASK: sensitive field fills
+  assert.equal(b({ action: 'fill', field: 'password', value: 'x' }).decision, 'ASK', 'password field asks');
+  assert.equal(b({ type: 'type', fieldName: 'cardNumber', text: '1234' }).decision, 'ASK', 'cardNumber field asks');
+  assert.equal(b({ do: 'set', fieldType: 'otp', value: '123456' }).decision, 'ASK', 'otp field asks');
+  assert.equal(b({ field: 'credit_card', value: 'x' }).decision, 'ASK', 'credit_card field asks');
+  assert.equal(b({ selector: 'input[name=cvv]', value: '123' }).decision, 'ASK', 'cvv selector asks');
+  assert.equal(b({ field: 'security_code', value: 'x' }).decision, 'ASK', 'security_code asks');
+  assert.equal(b({ field: 'api_key', value: 'x' }).decision, 'ASK', 'api_key asks');
+  assert.equal(b({ field: 'secret', value: 'x' }).decision, 'ASK', 'secret field asks');
+  assert.equal(b({ field: 'token', value: 'x' }).decision, 'ASK', 'token field asks');
+  // ASK: file downloads
+  assert.equal(b({ action: 'download', url: 'https://example.com/file.zip' }).decision, 'ASK', 'download verb asks');
+  assert.equal(b({ type: 'save_file', href: 'https://x.com/a.pdf' }).decision, 'ASK', 'save_file verb asks');
+  assert.equal(b({ download: true, url: 'https://x.com/x' }).decision, 'ASK', 'download: true asks');
+  assert.equal(b('https://example.com/file.zip').decision, 'ASK', 'URL with .zip extension asks');
+  assert.equal(b('https://x.com/a.exe').decision, 'ASK', 'URL with .exe extension asks');
+  assert.equal(b({ filename: 'report.pdf', url: 'https://x.com/x' }).decision, 'ASK', 'filename .pdf asks');
+  // Download by extension triggers ASK even with navigate/click/open verbs
+  assert.equal(b({ type: 'navigate', url: 'https://example.com/file.zip' }).decision, 'ASK', 'navigate to .zip asks');
+  assert.equal(b({ action: 'click', url: 'https://x.com/app.exe' }).decision, 'ASK', 'click to .exe asks');
+  assert.equal(b({ verb: 'open', href: 'https://x.com/data.pdf' }).decision, 'ASK', 'open to .pdf asks');
+  // SAFE: ordinary public https navigation
+  assert.equal(b('https://example.com/page').decision, 'SAFE', 'ordinary https URL safe');
+  assert.equal(b('http://news.ycombinator.com').decision, 'SAFE', 'ordinary http URL safe');
+  assert.equal(b({ type: 'navigate', url: 'https://example.com' }).decision, 'SAFE', 'navigate verb safe');
+  assert.equal(b({ action: 'click', url: 'https://example.com/link' }).decision, 'SAFE', 'click verb safe');
+  assert.equal(b({ do: 'scroll', targetUrl: 'https://x.com' }).decision, 'SAFE', 'scroll verb safe');
+  assert.equal(b({ verb: 'read', href: 'https://x.com' }).decision, 'SAFE', 'read verb safe');
+  assert.equal(b({ type: 'fill', field: 'search', value: 'query' }).decision, 'SAFE', 'non-sensitive fill safe');
+  assert.equal(b({ field: 'email', value: 'x@y.com' }).decision, 'SAFE', 'email field safe');
+  assert.equal(b({ type: 'type', fieldName: 'username', text: 'ken' }).decision, 'SAFE', 'username field safe');
+  // Empty/invalid input
+  assert.equal(b('').decision, 'BLOCK', 'empty string blocked');
+  assert.equal(b(null).decision, 'BLOCK', 'null blocked');
+  assert.equal(b(undefined).decision, 'BLOCK', 'undefined blocked');
+  assert.equal(b({}).decision, 'SAFE', 'empty object defaults safe (no sensitive info)');
+  console.log('checkBrowserAction tests: passed');
+
+  // V2.2 allowLocalhost fix: ONLY loopback exempted, RFC1918 and 169.254.x still BLOCKED
+  // allowLocalhost=true allows loopback
+  assert.equal(b('http://localhost:3000', { allowLocalhost: true }).decision, 'SAFE', 'localhost allowed with allowLocalhost');
+  assert.equal(b('http://127.0.0.1:8080', { allowLocalhost: true }).decision, 'SAFE', '127.0.0.1 allowed with allowLocalhost');
+  assert.equal(b('http://127.255.255.255/', { allowLocalhost: true }).decision, 'SAFE', '127.255.255.255 allowed with allowLocalhost');
+  assert.equal(b('http://[::1]/', { allowLocalhost: true }).decision, 'SAFE', '::1 allowed with allowLocalhost');
+  assert.equal(b('http://dev.localhost/', { allowLocalhost: true }).decision, 'SAFE', '*.localhost allowed with allowLocalhost');
+  // allowLocalhost=true does NOT exempt RFC1918
+  assert.equal(b('http://10.0.0.5/admin', { allowLocalhost: true }).decision, 'BLOCK', '10.0.0.0/8 still blocked with allowLocalhost');
+  assert.equal(b('http://192.168.1.1', { allowLocalhost: true }).decision, 'BLOCK', '192.168.0.0/16 still blocked with allowLocalhost');
+  assert.equal(b('http://172.16.0.1', { allowLocalhost: true }).decision, 'BLOCK', '172.16.0.0/12 still blocked with allowLocalhost');
+  assert.equal(b('http://172.31.255.255', { allowLocalhost: true }).decision, 'BLOCK', '172.31.255.255 still blocked with allowLocalhost');
+  // allowLocalhost=true does NOT exempt link-local 169.254.x (cloud metadata)
+  assert.equal(b('http://169.254.169.254/latest/meta-data', { allowLocalhost: true }).decision, 'BLOCK', '169.254.169.254 still blocked with allowLocalhost');
+  assert.equal(b('http://169.254.0.1', { allowLocalhost: true }).decision, 'BLOCK', '169.254.0.0/16 still blocked with allowLocalhost');
+  // allowLocalhost=true does NOT exempt .local or .internal TLDs
+  assert.equal(b('http://printer.local', { allowLocalhost: true }).decision, 'BLOCK', '.local still blocked with allowLocalhost');
+  assert.equal(b('http://my.internal', { allowLocalhost: true }).decision, 'BLOCK', '.internal still blocked with allowLocalhost');
+  // Schemes still blocked even with allowLocalhost
+  assert.equal(b('file:///etc/passwd', { allowLocalhost: true }).decision, 'BLOCK', 'file: still blocked with allowLocalhost');
+  assert.equal(b('javascript:alert(1)', { allowLocalhost: true }).decision, 'BLOCK', 'javascript: still blocked with allowLocalhost');
+  assert.equal(b('data:text/html,x', { allowLocalhost: true }).decision, 'BLOCK', 'data: still blocked with allowLocalhost');
+  console.log('checkBrowserAction allowLocalhost fix tests: passed');
+}
+

@@ -6,17 +6,24 @@ import path from 'node:path';
 
 export class BrowserSessionManager {
   constructor(opts = {}) {
-    this.adapter = getPlaywrightAdapter(opts);
+    this.adapter = opts.adapter || getPlaywrightAdapter(opts);
     this.sessions = new Map();
     this.profilesDir = opts.profilesDir || path.join(os.homedir(), '.local', 'share', 'jarvis-v2', 'browser-profiles');
   }
 
   async createSession(opts = {}) {
     const profileName = opts.profile || 'default';
-    const profileDir = path.join(this.profilesDir, profileName);
-    await fs.mkdir(profileDir, { recursive: true });
+    let profileDir;
+    if (opts.ephemeral) {
+      // Isolated throwaway profile: nothing persists after the session is closed.
+      profileDir = await fs.mkdtemp(path.join(os.tmpdir(), 'jarvis-browser-ephemeral-'));
+    } else {
+      profileDir = path.join(this.profilesDir, profileName);
+      await fs.mkdir(profileDir, { recursive: true });
+    }
 
     const { contextId, context } = await this.adapter.newContext({
+      ephemeral: opts.ephemeral,
       userDataDir: profileDir,
       headless: opts.headless !== false,
       viewport: opts.viewport,
@@ -33,6 +40,7 @@ export class BrowserSessionManager {
       pageId,
       context,
       page,
+      ephemeral: !!opts.ephemeral,
       authenticatedOrigins: new Set(),
       createdAt: Date.now(),
       lastUsed: Date.now(),
@@ -60,8 +68,11 @@ export class BrowserSessionManager {
   async closeSession(sessionId) {
     const session = this.sessions.get(sessionId);
     if (!session) return { ok: false, error: 'Session not found' };
-    await this.adapter.closePage(session.pageId);
-    await this.adapter.closeContext(session.contextId);
+    await this.adapter.closePage(session.pageId).catch(() => {});
+    await this.adapter.closeContext(session.contextId).catch(() => {});
+    if (session.ephemeral && session.profileDir) {
+      await fs.rm(session.profileDir, { recursive: true, force: true }).catch(() => {});
+    }
     this.sessions.delete(sessionId);
     return { ok: true };
   }

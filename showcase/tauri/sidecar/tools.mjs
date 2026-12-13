@@ -12,7 +12,7 @@ import { BROWSER_ACTIONS, browserDiscover, browserOpenUrl, browserStatusText, de
 import { EXA_SEARCH_TYPES, exaStatus, exaSearch, exaGetContents, exaFindSimilar, exaResearch } from './exa.mjs';
 import { z } from 'zod';
 import { parseSipsSize, readProblem, rematch, sameBounds, shotFits, shotMap, shotProblem, snapRect, toScreen } from './pointing.mjs';
-import { ASK, BLOCK, checkAppTarget, checkDiagnosticCommand, checkLinuxInputTarget, checkDrawAction, checkFetch, checkFileCreate, checkFileDelete, checkFileDest, checkFileRead, checkFileSource, checkOpen, checkRead, checkWrite, classifyCommand, DIAGNOSTIC_NAMES, isRiskyClick, isYes, riskyKind } from './safety.mjs';
+import { ASK, BLOCK, checkAppTarget, checkBrowserAction, checkDiagnosticCommand, checkLinuxInputTarget, checkDrawAction, checkFetch, checkFileCreate, checkFileDelete, checkFileDest, checkFileRead, checkFileSource, checkOpen, checkRead, checkWrite, classifyCommand, DIAGNOSTIC_NAMES, isRiskyClick, isYes, riskyKind } from './safety.mjs';
 import { CARDS, DrawArgs, LIMITS, checkDraw, createParts, createPhotos, describeParts, faviconFor, pickTextMatch, quizNote, resolveTargets } from './draw.mjs';
 import { plain } from './intro.mjs';
 import { linuxSession, seesPointer } from './platform.mjs';
@@ -23,7 +23,9 @@ import { getSkillRegistry, getSkillExecutor } from './skills/index.mjs';
 import { getBrowserAutomation } from './browser-intelligence/automation.mjs';
 import { getBrowserIntelligence, getPlaywrightAdapter, getBrowserSessionManager } from './browser-intelligence/index.mjs';
 import { getProactiveScheduler, getProactiveAgent } from './proactive/index.mjs';
+import { AGENT_PERMISSION_LEVELS, getAutonomousAgentManager } from './autonomous-agents.mjs';
 import { auditSystemSecurity, auditNetworkSecurity, scanPathForSecrets, checkUrlSafety, buildHardeningPlan, planText, snapshotWatchedFiles, findingsFromSnapshot, auditRuntimeBehaviour, auditBruteForce, auditApplicationConnections } from './security/index.mjs';
+import { createWorkspaceState, resolveLocation, resolveSchematicAsset } from './workspace-state.mjs';
 
 const HOME = os.homedir();
 export const expand = (p) => path.resolve(String(p).replace(/^~(?=$|\/|\\)/, HOME));
@@ -360,14 +362,20 @@ async function getSharedATSPIDriver() {
 // Optional post-condition for the Linux action tools: after acting, look again through AT-SPI and
 // confirm the element is visible or the text is present. `verify` is caller-supplied, so it is
 // validated here rather than trusted; a timeout of 0 does a single check.
-const VERIFY_CONDITION_SCHEMA = z.object({
+const VERIFY_CONDITION = z.object({
   type: z.enum(['element_visible', 'text_present']).describe('What to check after the action'),
   target: z.string().optional().describe('Element name to look for (element_visible)'),
   expected: z.string().optional().describe('Text that should now be present (text_present)'),
   role: z.string().optional().describe('Narrow element_visible to an AT-SPI role'),
   applicationName: z.string().optional().describe('Narrow the check to this application'),
   timeoutMs: z.number().int().min(0).max(30000).optional().describe('How long to wait for the condition (default 1000 ms)'),
-}).optional();
+});
+const VERIFY_CONDITION_SCHEMA = VERIFY_CONDITION.optional();
+// `verify: true` re-reads the very element that was acted on and requires a real change (states,
+// value or text), so a click that did nothing is reported as doing nothing; a condition object
+// waits for that condition instead. Both are opt-in, so nothing existing changes behaviour.
+const POST_ACTION_VERIFY_SCHEMA = z.union([z.literal(true), VERIFY_CONDITION]).optional()
+  .describe('true to re-read the element and confirm the action changed it, or a condition to wait for');
 const verifyElementVisible = (el) => {
   const states = (el?.states || []).map((s) => String(s).replace(/^STATE_/, '').toUpperCase());
   if (!states.length) return true; // no state list reported: the element still exists
@@ -409,6 +417,16 @@ const verifyAfterAction = async (driver, verify) => {
     ? `element "${verify.target || verify.role || '?'}" is not visible`
     : `text "${verify.expected ?? verify.target ?? ''}" is not present`;
   throw new Error(`The action ran, but the post-condition was not met: ${what}.`);
+};
+
+// `verify: true` is a shorthand for "run the default post-action check" on the element just acted on:
+// clicking → the element is still visible; setting text → the new text is present.
+// A caller-supplied condition object is used as-is; undefined means no post-check.
+const defaultVerify = (verify, element, text) => {
+  if (verify === true && element) {
+    return text ? { type: 'text_present', expected: text } : { type: 'element_visible', target: element.name };
+  }
+  return verify;
 };
 
 // On Linux, typing and clicking go to whichever app is in front; refuse the off-limits ones first.
@@ -542,7 +560,12 @@ export function sideSearchFor(route) {
 // Every request and redirect hop of web_fetch goes through safety.mjs, by name and by the addresses it resolves to.
 export const guardFetch = async (url) => { const v = await checkFetch(url); return v.level === BLOCK ? `Blocked for safety: ${v.reason}` : null; };
 
-export function createTools({ allowActions, ui, ask, openUrl, onCommitments, showList, showSystem = () => {}, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: "JARVIS V2 isn't running." }), workdir = HOME, own = null, sideSearch = async () => null, onMemories = () => {}, respanBridgeUrl = '', onTheme = null, getTheme = () => null }) {
+export function createTools({ allowActions, ui, ask, openUrl, onCommitments, showList, showSystem = () => {}, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: "JARVIS V2 isn't running." }), workdir = HOME, own = null, sideSearch = async () => null, onMemories = () => {}, respanBridgeUrl = '', onTheme = null, getTheme = () => null, workspace: givenWorkspace = null }) {
+  const workspace = givenWorkspace || createWorkspaceState({
+    onChange: ({ event, widget, orbAnchor, snapshot }) => {
+      try { ui({ kind: 'spatial_hud', type: 'sync', event, widgetId: widget?.id ?? null, orbAnchor, snapshot }); } catch {}
+    },
+  });
   // Relative paths (and run_command) start in workdir: the home folder for the chat, its own folder for an agent.
   const at = (p) => { const s = String(p ?? ''); return /^~(?=$|\/|\\)/.test(s) || path.isAbsolute(s) || /^[a-z]:[\\/]/i.test(s) ? s : path.join(workdir, s); };
   const where = workdir === HOME ? "the user's home folder" : `its working folder (${workdir})`;
@@ -1453,7 +1476,7 @@ A drawing stays until the user clears it or the window changes; your next drawin
           applicationName: z.string().optional(),
           index: z.number().int().optional(),
           button: z.enum(['left', 'right', 'middle']).optional().default('left'),
-          verify: VERIFY_CONDITION_SCHEMA,
+          verify: POST_ACTION_VERIFY_SCHEMA,
         }),
         // Same level as act_in_app (the same act on another platform); a risky label still asks here.
         permission: { level: 'trusted', requiresApproval: false, description: 'Click a UI element on Linux desktop' },
@@ -1471,21 +1494,36 @@ A drawing stays until the user clears it or the window changes; your next drawin
           if (isRiskyClick(element.name) && !(await confirm(`Click "${element.name}"? It could delete, pay, send or sign out.`, ctx))) {
             throw new Error(`${userName} said no, so I didn't click "${element.name}".`);
           }
-          // Wayland gives apps no screen offsets: every element reports 0,0, so a synthesized click
-          // would land at the window's corner. Ask the element to activate itself instead.
-          const noOffsets = !!process.env.WAYLAND_DISPLAY || /wayland/i.test(process.env.XDG_SESSION_TYPE || '');
-          const own = element.actions?.find((a) => /^(click|press|activate|do[-_]default)$/i.test(a));
-          let message;
-          if ((criteria.button || 'left') === 'left' && own && (noOffsets || !element.coordinates)) {
-            const done = await driver.doAction(element, own);
-            message = `Clicked ${element.role} "${element.name}" through its own accessibility action (${done.action}); the pointer was not moved.`;
-          } else {
-            if (!element.coordinates) throw new Error('Element has no coordinates');
-            const centerX = element.coordinates.x + element.coordinates.width / 2;
-            const centerY = element.coordinates.y + element.coordinates.height / 2;
-            await input.click(centerX, centerY, criteria.button || 'left');
-            message = `Clicked ${element.role} "${element.name}" at ${centerX},${centerY}`;
+          let message = '';
+          // The click itself, kept as a function so a verification retry re-reads the element and
+          // acts on what is there now instead of a stale handle.
+          const performClick = async () => {
+            const current = (await driver.findElement(criteria)) || element;
+            // Wayland gives apps no screen offsets: every element reports 0,0, so a synthesized click
+            // would land at the window's corner. Ask the element to activate itself instead.
+            const noOffsets = !!process.env.WAYLAND_DISPLAY || /wayland/i.test(process.env.XDG_SESSION_TYPE || '');
+            const own = current.actions?.find((a) => /^(click|press|activate|do[-_]default)$/i.test(a));
+            if ((criteria.button || 'left') === 'left' && own && (noOffsets || !current.coordinates)) {
+              const done = await driver.doAction(current, own);
+              message = `Clicked ${current.role} "${current.name}" through its own accessibility action (${done.action}); the pointer was not moved.`;
+            } else {
+              if (!current.coordinates) throw new Error('Element has no coordinates');
+              const centerX = current.coordinates.x + current.coordinates.width / 2;
+              const centerY = current.coordinates.y + current.coordinates.height / 2;
+              await input.click(centerX, centerY, criteria.button || 'left');
+              message = `Clicked ${current.role} "${current.name}" at ${centerX},${centerY}`;
+            }
+            return message;
+          };
+          // verify: true re-reads the element and requires a real change; a condition object waits for
+          // that condition. An unmet check is an error, never a success message.
+          if (verify === true) {
+            const { verifyElementAction } = await import('./computer-control/verification.mjs');
+            const check = await verifyElementAction({ driver, query: criteria, actionFn: performClick, maxRetries: 1, label: 'click' });
+            if (!check.ok) throw new Error(check.reason || `${check.error}: the click could not be verified.`);
+            return `${message} Verified: the element changed${check.retried ? ' on a second try' : ''}.`;
           }
+          await performClick();
           await verifyAfterAction(driver, verify);
           return message;
         },
@@ -1518,24 +1556,35 @@ A drawing stays until the user clears it or the window changes; your next drawin
           role: z.string().optional().describe('Narrow to a role, e.g. ROLE_ENTRY or ROLE_TEXT'),
           applicationName: z.string().optional().describe('Limit the search to this application'),
           index: z.number().int().optional().describe('Nth match (0-based)'),
+          verify: POST_ACTION_VERIFY_SCHEMA,
         }),
         // Writing into a field is the same act as typing into it, which is trusted.
         permission: { level: 'trusted', requiresApproval: false, description: 'Write text into a field on Linux through accessibility' },
-        execute: async ({ text, name, role, applicationName, index }) => {
+        execute: async ({ text, name, role, applicationName, index, verify }) => {
           const driver = await getSharedATSPIDriver();
           await guardDesktopInput(driver);
-          const element = await driver.findElement({
+          const query = {
             name,
             ...(role ? { role } : {}),
             ...(applicationName ? { applicationName } : {}),
             ...(index != null ? { index } : {}),
-          });
+          };
+          const element = await driver.findElement(query);
           if (!element) throw new Error(`No text field matching "${name}" was found.`);
           if (element.applicationName) {
             const verdict = checkLinuxInputTarget(element.applicationName);
             if (verdict?.level === BLOCK) throw new Error(verdict.reason);
           }
+          // verify: true checks the field is the target and has focus before writing, then reads the
+          // value back: text that did not stick is a failure, not a silent success.
+          if (verify === true) {
+            const { verifyFocusBeforeSetText } = await import('./computer-control/verification.mjs');
+            const check = await verifyFocusBeforeSetText({ driver, query, text, setTextFn: (target) => driver.setText(target, text) });
+            if (!check.ok) throw new Error(check.reason || `${check.error}: the written text could not be confirmed.`);
+            return `Put ${[...text].length} characters into ${element.role} "${element.name}" (${check.how || 'accessibility'}); verified: the field now reads the text back.`;
+          }
           const done = await driver.setText(element, text);
+          await verifyAfterAction(driver, verify);
           return `Put ${[...text].length} characters into ${element.role} "${element.name}" (${done.how}); the keyboard was not used.`;
         },
       },
@@ -2217,9 +2266,17 @@ A drawing stays until the user clears it or the window changes; your next drawin
         options: z.object({}).optional().describe('Additional options for the action.'),
       }),
       permission: { level: 'browser_control', requiresApproval: false, description: 'Interact with automated browser page via Playwright' },
-      execute: async ({ action, url, selector, value, expression, options = {} }) => {
+      execute: async ({ action, url, selector, value, expression, options = {} }, ctx) => {
         const intelligence = getBrowserIntelligence();
         const pw = getPlaywrightAdapter();
+        // V2.2 guardrails at the tool boundary, not only in the chat-side review: file://, javascript:
+        // and data: URLs and private/loopback/link-local hosts are refused here too, and a form submit,
+        // a secret field or a download still asks.
+        const guard = checkBrowserAction({ type: action, url, field: selector, text: value });
+        if (guard.decision === 'BLOCK') throw new Error(guard.reason || 'That browser action is blocked.');
+        if (guard.decision === 'ASK' && !(await confirm(`Allow this browser action? ${guard.reason}`, ctx))) {
+          throw new Error(`${userName} said no, so the browser action was not done.`);
+        }
 
         if (action === 'navigate') {
           if (!url) throw new Error('url is required for navigate action.');
@@ -3159,6 +3216,378 @@ A drawing stays until the user clears it or the window changes; your next drawin
         return `Proactive suggestions (${analysis.suggestions.length}):\n${lines.join('\n')}`;
       },
     },
+    {
+      name: 'agent_start',
+      description: 'Start a background autonomous agent that works alone in its own isolated folder: it plans, uses the tools its permission level allows, writes its files there and reports back. Use it for long hands-off work (research, a document, a small program, tidying a folder), never for a quick answer or anything on the screen. Give it a complete brief: it sees none of this conversation. Check on it with agent_status; stop it with agent_cancel.',
+      parameters: z.object({
+        task: z.string().min(1).describe('The complete brief: what to do, what done looks like, any limits'),
+        workdir: z.string().optional().describe('Folder it may work in (inside the workspace); omit for its own new folder'),
+        timeoutMs: z.number().int().positive().optional().describe('Time limit in milliseconds (default 120000, max 1800000)'),
+        provider: z.enum(['auto', 'camelrun', 'local']).optional().describe('Which runtime to use; auto picks what is configured'),
+        permissionLevel: z.enum(AGENT_PERMISSION_LEVELS).optional().describe('observe (read only), assist, trusted (can write files) or sensitive (commands)'),
+        allowedTools: z.array(z.string()).optional().describe('Narrower tool allowlist; tools above the permission level are refused'),
+      }),
+      permission: { level: 'sensitive', requiresApproval: true, description: 'Start a background autonomous agent task in an isolated folder' },
+      execute: async ({ task, workdir, timeoutMs, provider, permissionLevel, allowedTools } = {}, { agentManager = null } = {}) => {
+        // A background task can write files and run commands, so it follows the same switch as doing it here.
+        if (!allowActions()) throw new Error(actionsOff);
+        const manager = agentManager || getAutonomousAgentManager();
+        const res = await manager.start({ task, workdir, timeoutMs, provider, permissionLevel, allowedTools });
+        if (!res.ok) {
+          const why = {
+            camelrun_api_key_missing: 'no camelRun API key is configured (CAMELRUN_API_KEY)',
+            autonomous_agent_unconfigured: 'no background runtime is configured (no camelRun key and no local runner)',
+            workdir_traversal: 'the folder path may not contain ".."',
+            workdir_not_allowed: 'that is a system folder',
+            workdir_outside_allowed_roots: 'that folder is outside the agent workspace',
+            task_required: 'the task brief is empty',
+            invalid_permission_level: 'that permission level is not one of observe, assist, trusted, sensitive',
+          }[res.error];
+          return `Could not start the agent: ${why ?? res.error}${res.message ? ` (${res.message})` : ''}.`;
+        }
+        const secs = Math.round(res.timeoutMs / 1000);
+        return `Agent ${res.id} started in ${res.workdir} (${res.provider}, ${res.permissionLevel || 'observe'} level, ${secs}s limit). It works on its own; agent_status shows how it is doing.`;
+      },
+    },
+    {
+      name: 'agent_status',
+      description: 'Check how the background autonomous agents are doing: running, completed, failed, cancelled or timed out, with elapsed time, the summary and the files one created. Rows on the Agents list show this too.',
+      parameters: z.object({
+        id: z.string().optional().describe('One agent id; omit to list them all'),
+      }),
+      permission: { level: 'observe', requiresApproval: false, description: 'Check status and progress of background autonomous agent tasks' },
+      execute: async ({ id } = {}, { agentManager = null } = {}) => {
+        const manager = agentManager || getAutonomousAgentManager();
+        const res = manager.status(id ?? null);
+        if (!res.ok) return `No autonomous agent with id ${id}.`;
+        const agents = res.agents ?? [res];
+        if (!agents.length) return 'No autonomous agent tasks have been started.';
+        return agents.map((a) => {
+          const elapsed = `${Math.round((a.elapsedMs ?? 0) / 1000)}s`;
+          const files = a.filesCreated?.length ? `\n  files: ${a.filesCreated.slice(0, 8).join(', ')}` : '';
+          const summary = a.summary ? `\n  summary: ${clip(a.summary, 400)}` : '';
+          const error = a.error ? `\n  error: ${a.error}` : '';
+          return `[${a.id}] ${a.status} — ${clip(a.task, 160)}\n  ${a.provider}, ${a.permissionLevel} level, ${elapsed} elapsed, folder ${a.workdir}${summary}${files}${error}`;
+        }).join('\n');
+      },
+    },
+    {
+      name: 'agent_cancel',
+      description: 'Stop a running background autonomous agent immediately. Its partial folder is left in place.',
+      parameters: z.object({
+        id: z.string().min(1).describe('The agent id to stop'),
+      }),
+      permission: { level: 'trusted', requiresApproval: false, description: 'Cancel a running background autonomous agent task' },
+      execute: async ({ id } = {}, { agentManager = null } = {}) => {
+        const manager = agentManager || getAutonomousAgentManager();
+        const res = manager.cancel(id);
+        if (!res.ok) return `No autonomous agent with id ${id}.`;
+        if (!res.cancelled) return `Agent ${id} had already finished (${res.status}).`;
+        return `Cancelled autonomous agent ${id}.`;
+      },
+    },
+    {
+      name: 'workspace_map',
+      description: 'Open or update JARVIS\'s live interactive Tactical Map HUD window over the transparent desktop (street/city-level dark vector map with offline fallback). Stateful: follow-up commands ("switch to Paris", "switch to Edinburgh", "انتقل إلى باريس", "zoom in", "add pin", "fullscreen", "close") smoothly animate the SAME map window via flyTo instead of opening a browser tab. Prefer this over draw(map) whenever the user asks to open/show a live map of a city or switch cities.',
+      parameters: z.object({
+        action: z.enum(['open', 'fly_to', 'zoom_in', 'zoom_out', 'add_pin', 'clear_pins', 'set_layout', 'back', 'close']).optional().describe('Action to perform on the tactical map HUD (default: fly_to if already open, else open)'),
+        location: z.string().max(160).optional().describe('City, landmark, or place name in English or Arabic (e.g. "London", "Paris", "Edinburgh", "الرياض", "القاهرة")'),
+        lat: z.number().min(-90).max(90).optional().describe('Explicit latitude when coordinates are given directly'),
+        lon: z.number().min(-180).max(180).optional().describe('Explicit longitude when coordinates are given directly'),
+        zoom: z.number().min(1.5).max(18.5).optional().describe('Target zoom level (city ~11.5, street ~15, country ~5.5)'),
+        pinLabel: z.string().max(80).optional().describe('Label for add_pin'),
+        pinColor: z.string().max(32).optional().describe('Optional hex or color name for add_pin'),
+        layout: z.enum(['floating', 'backdrop', 'minimized']).optional().describe('floating (draggable HUD window, default), backdrop (full-screen tactical map behind floating tools), or minimized'),
+      }),
+      permission: { level: 'assist', requiresApproval: false, description: 'Open or update the Spatial HUD Tactical Map' },
+      execute: async ({ action, location, lat, lon, zoom, pinLabel, pinColor, layout } = {}) => {
+        const MAP_ID = 'tactical-map';
+        const existing = workspace.getWidget(MAP_ID);
+        const op = action || (existing ? 'fly_to' : 'open');
+
+        if (op === 'close') {
+          const closed = workspace.closeWidget(MAP_ID);
+          ui({ kind: 'spatial_hud', type: 'map', action: 'close', widgetId: MAP_ID });
+          return closed ? 'Closed the tactical map HUD.' : 'Tactical map is already closed.';
+        }
+
+        const prevState = existing?.state || {
+          city: 'London',
+          country: 'United Kingdom',
+          lat: 51.5074,
+          lon: -0.1278,
+          zoom: 11.4,
+          pins: [],
+          history: [],
+        };
+
+        if (op === 'set_layout') {
+          const nextLayout = layout || (existing?.layout === 'backdrop' ? 'floating' : 'backdrop');
+          const w = workspace.upsertWidget(MAP_ID, 'map', { title: `TACTICAL MAP · ${(prevState.city || 'WORLD').toUpperCase()}`, layout: nextLayout, state: prevState });
+          ui({ kind: 'spatial_hud', type: 'map', action: 'set_layout', widgetId: MAP_ID, layout: nextLayout, widget: w });
+          return `Map HUD layout set to ${nextLayout}.`;
+        }
+
+        if (op === 'zoom_in' || op === 'zoom_out') {
+          const delta = op === 'zoom_in' ? 1.8 : -1.8;
+          const nextZoom = Math.max(1.5, Math.min(18.5, Number(zoom ?? (prevState.zoom ?? 11.4) + delta)));
+          const nextState = { ...prevState, zoom: nextZoom };
+          const w = workspace.upsertWidget(MAP_ID, 'map', { title: `TACTICAL MAP · ${(prevState.city || 'WORLD').toUpperCase()}`, layout: layout ?? existing?.layout ?? 'floating', state: nextState });
+          ui({ kind: 'spatial_hud', type: 'map', action: 'zoom', widgetId: MAP_ID, zoom: nextZoom, widget: w });
+          return `Map zoom adjusted to ${nextZoom.toFixed(1)} over ${prevState.city}.`;
+        }
+
+        if (op === 'back') {
+          const hist = Array.isArray(prevState.history) ? [...prevState.history] : [];
+          const last = hist.pop();
+          if (!last) return `No previous map location before ${prevState.city}.`;
+          const nextState = { ...prevState, ...last, history: hist };
+          const w = workspace.upsertWidget(MAP_ID, 'map', { title: `TACTICAL MAP · ${String(last.city).toUpperCase()}`, state: nextState });
+          ui({ kind: 'spatial_hud', type: 'map', action: 'fly_to', widgetId: MAP_ID, target: nextState, widget: w });
+          return `Switched map back to ${last.city}${last.country ? `, ${last.country}` : ''}.`;
+        }
+
+        if (op === 'clear_pins') {
+          const nextState = { ...prevState, pins: [] };
+          const w = workspace.upsertWidget(MAP_ID, 'map', { state: nextState });
+          ui({ kind: 'spatial_hud', type: 'map', action: 'pins', widgetId: MAP_ID, pins: [], widget: w });
+          return 'Cleared all tactical map pins.';
+        }
+
+        let place = null;
+        if (typeof lat === 'number' && typeof lon === 'number') {
+          place = {
+            name: location?.trim() || `${lat.toFixed(4)}, ${lon.toFixed(4)}`,
+            country: '',
+            lat,
+            lon,
+            zoom: zoom ?? prevState.zoom ?? 12,
+            source: 'coords',
+          };
+        } else if (location && location.trim()) {
+          place = await resolveLocation(location.trim());
+          if (!place) {
+            return `Couldn't resolve location "${location}". Try a city name or coordinates.`;
+          }
+        } else if (!existing) {
+          place = await resolveLocation('London');
+        }
+
+        if (op === 'add_pin') {
+          const pLat = place?.lat ?? prevState.lat;
+          const pLon = place?.lon ?? prevState.lon;
+          const label = pinLabel || place?.name || prevState.city || 'Pin';
+          const pin = { id: `pin-${Date.now().toString(36)}`, label, lat: pLat, lon: pLon, color: pinColor || '#78ffe2' };
+          const pins = [...(Array.isArray(prevState.pins) ? prevState.pins : []).slice(-24), pin];
+          const nextState = {
+            ...prevState,
+            city: place?.name ?? prevState.city,
+            country: place?.country ?? prevState.country,
+            lat: pLat,
+            lon: pLon,
+            zoom: zoom ?? place?.zoom ?? prevState.zoom,
+            pins,
+          };
+          const w = workspace.upsertWidget(MAP_ID, 'map', { title: `TACTICAL MAP · ${String(nextState.city).toUpperCase()}`, layout: layout ?? existing?.layout ?? 'floating', state: nextState });
+          ui({ kind: 'spatial_hud', type: 'map', action: 'add_pin', widgetId: MAP_ID, pin, target: nextState, widget: w });
+          return `Pinned "${label}" on the tactical map (${pLat.toFixed(4)}, ${pLon.toFixed(4)}).`;
+        }
+
+        const targetCity = place?.name ?? prevState.city;
+        const targetCountry = place?.country ?? prevState.country;
+        const targetLat = place?.lat ?? prevState.lat;
+        const targetLon = place?.lon ?? prevState.lon;
+        const targetZoom = zoom ?? place?.zoom ?? prevState.zoom ?? 11.5;
+        const history = existing && prevState.city && prevState.city !== targetCity
+          ? [...(Array.isArray(prevState.history) ? prevState.history : []).slice(-12), { city: prevState.city, country: prevState.country, lat: prevState.lat, lon: prevState.lon, zoom: prevState.zoom }]
+          : (prevState.history || []);
+
+        const nextState = {
+          ...prevState,
+          city: targetCity,
+          country: targetCountry,
+          lat: targetLat,
+          lon: targetLon,
+          zoom: targetZoom,
+          history,
+        };
+        const nextLayout = layout ?? existing?.layout ?? 'floating';
+        const w = workspace.upsertWidget(MAP_ID, 'map', {
+          title: `TACTICAL MAP · ${String(targetCity).toUpperCase()}`,
+          layout: nextLayout,
+          state: nextState,
+        });
+        ui({
+          kind: 'spatial_hud',
+          type: 'map',
+          action: existing ? 'fly_to' : 'open',
+          widgetId: MAP_ID,
+          layout: nextLayout,
+          target: nextState,
+          widget: w,
+        });
+        return `${existing ? 'Switched' : 'Opened'} tactical map to ${targetCity}${targetCountry ? `, ${targetCountry}` : ''} (${targetLat.toFixed(4)}, ${targetLon.toFixed(4)}, zoom ${targetZoom.toFixed(1)}).`;
+      },
+    },
+    {
+      name: 'workspace_schematic',
+      description: 'Open or control JARVIS\'s floating Schematic & Engineering Document Viewer HUD window over the desktop (layers cleanly above any open map or desktop apps). Supports built-in interactive vector hardware schematics ("ESP32", "ESP32 Thing", "Raspberry Pi", "Arduino Uno", or any chip reference diagram), local PDF/SVG/PNG/text/KiCad files inside the home folder, and public HTTPS schematic/datasheet URLs. Stateful actions: open, focus_component (zooms & highlights a pin/block like "GPIO21", "I2C", "power", "vreg", "usb"), zoom_in, zoom_out, reset_view, set_page, set_layout, open_native (hands off local file to OS viewer/KiCad), close.',
+      parameters: z.object({
+        action: z.enum(['open', 'focus_component', 'zoom_in', 'zoom_out', 'reset_view', 'set_page', 'set_layout', 'open_native', 'close']).optional().describe('Viewer operation (default: open)'),
+        query: z.string().max(160).optional().describe('Hardware board, chip, or schematic title (e.g. "ESP32", "ESP32 Thing", "Raspberry Pi 5", "Arduino Uno")'),
+        source: z.string().max(1000).optional().describe('Optional local file path (~/.../schematic.pdf or .svg/.png) or public HTTPS datasheet/schematic URL'),
+        component: z.string().max(80).optional().describe('Pin or functional block to zoom and highlight for focus_component (e.g. "GPIO21", "I2C", "power", "vreg", "usb", "SPI")'),
+        zoom: z.number().min(0.4).max(5).optional().describe('Explicit zoom multiplier (1.0 = 100%)'),
+        page: z.number().int().min(1).max(5000).optional().describe('Page number for multi-page PDFs'),
+        layout: z.enum(['floating', 'backdrop', 'minimized']).optional().describe('HUD window layout mode'),
+      }),
+      permission: { level: 'assist', requiresApproval: false, description: 'Open or control the Spatial HUD Schematic & Document Viewer' },
+      execute: async ({ action = 'open', query, source, component, zoom, page, layout } = {}) => {
+        const VIEWER_ID = 'schematic-viewer';
+        const existing = workspace.getWidget(VIEWER_ID);
+
+        if (action === 'close') {
+          const closed = workspace.closeWidget(VIEWER_ID);
+          ui({ kind: 'spatial_hud', type: 'schematic', action: 'close', widgetId: VIEWER_ID });
+          return closed ? 'Closed the schematic viewer HUD.' : 'Schematic viewer is already closed.';
+        }
+
+        if (action === 'open_native') {
+          const targetPath = source ? at(source) : existing?.state?.localPath;
+          if (!targetPath) return 'No local schematic file is loaded to hand off to a native desktop app.';
+          const v = checkOpen(targetPath, HOME);
+          if (v.level === BLOCK) throw new Error(`Blocked for safety: ${v.reason}`);
+          let r;
+          if (process.platform === 'darwin') r = await run('open', [expand(targetPath)]);
+          else if (process.platform === 'win32') r = await winOpen(expand(targetPath));
+          else r = await launch('xdg-open', [expand(targetPath)]);
+          if (r?.err) throw new Error(r.stderr?.trim() || `Couldn't open ${targetPath} in native viewer.`);
+          return `Opened ${path.basename(targetPath)} in your native desktop viewer.`;
+        }
+
+        // Stateful updates on an already-open viewer when no new query/source is requested
+        if (existing && action !== 'open' && !source && !query) {
+          const prev = existing.state || {};
+          if (action === 'zoom_in' || action === 'zoom_out' || action === 'reset_view') {
+            const nextZoom = action === 'reset_view'
+              ? 1
+              : Math.max(0.5, Math.min(4.5, Number(zoom ?? (prev.zoom ?? 1) * (action === 'zoom_in' ? 1.35 : 0.74))));
+            const nextState = { ...prev, zoom: nextZoom, ...(action === 'reset_view' ? { focusLabel: null, highlight: null } : {}) };
+            const w = workspace.upsertWidget(VIEWER_ID, 'schematic', { layout: layout ?? existing.layout, state: nextState });
+            ui({ kind: 'spatial_hud', type: 'schematic', action: 'zoom', widgetId: VIEWER_ID, zoom: nextZoom, reset: action === 'reset_view', widget: w });
+            return `Schematic viewer zoom set to ${Math.round(nextZoom * 100)}% on "${existing.title}".`;
+          }
+          if (action === 'set_page') {
+            const nextPage = Math.max(1, Number(page ?? (prev.page ?? 1) + 1));
+            const nextState = { ...prev, page: nextPage };
+            const w = workspace.upsertWidget(VIEWER_ID, 'schematic', { state: nextState });
+            ui({ kind: 'spatial_hud', type: 'schematic', action: 'set_page', widgetId: VIEWER_ID, page: nextPage, widget: w });
+            return `Schematic viewer moved to page ${nextPage} of "${existing.title}".`;
+          }
+          if (action === 'set_layout') {
+            const nextLayout = layout || (existing.layout === 'backdrop' ? 'floating' : 'backdrop');
+            const w = workspace.upsertWidget(VIEWER_ID, 'schematic', { layout: nextLayout, state: prev });
+            ui({ kind: 'spatial_hud', type: 'schematic', action: 'set_layout', widgetId: VIEWER_ID, layout: nextLayout, widget: w });
+            return `Schematic viewer layout set to ${nextLayout}.`;
+          }
+          if (action === 'focus_component') {
+            const key = String(component ?? '').trim().toLowerCase();
+            const comps = prev.components || {};
+            const matchedKey = Object.keys(comps).find((k) => k === key || key.includes(k) || k.includes(key));
+            const hit = matchedKey ? comps[matchedKey] : { label: component || 'Target', normX: 0.5, normY: 0.48, zoom: zoom ?? 1.8 };
+            const nextZoom = zoom ?? hit.zoom ?? 1.9;
+            const highlight = { label: hit.label, normX: hit.normX, normY: hit.normY };
+            const nextState = { ...prev, zoom: nextZoom, focusLabel: hit.label, highlight };
+            const w = workspace.upsertWidget(VIEWER_ID, 'schematic', { state: nextState });
+            ui({ kind: 'spatial_hud', type: 'schematic', action: 'focus_component', widgetId: VIEWER_ID, highlight, zoom: nextZoom, widget: w });
+            return `Focused and highlighted ${hit.label} (${Math.round(nextZoom * 100)}%) on "${existing.title}".`;
+          }
+        }
+
+        const resolvedSource = source ? (/^[a-z][a-z0-9+.-]*:/i.test(source) ? source : at(source)) : '';
+        const asset = await resolveSchematicAsset(
+          { query: query || component || 'ESP32', source: resolvedSource },
+          { home: HOME },
+        );
+
+        let highlight = null;
+        let initialZoom = zoom ?? 1;
+        if (component) {
+          const key = String(component).trim().toLowerCase();
+          const comps = asset.components || {};
+          const matchedKey = Object.keys(comps).find((k) => k === key || key.includes(k) || k.includes(key));
+          if (matchedKey) {
+            highlight = { label: comps[matchedKey].label, normX: comps[matchedKey].normX, normY: comps[matchedKey].normY };
+            initialZoom = zoom ?? comps[matchedKey].zoom ?? 1.9;
+          }
+        }
+
+        const nextLayout = layout ?? existing?.layout ?? 'floating';
+        const nextState = {
+          query: query || asset.title,
+          subtitle: asset.subtitle,
+          sourceType: asset.sourceType,
+          localPath: asset.localPath ?? null,
+          url: asset.url ?? null,
+          zoom: initialZoom,
+          page: page ?? 1,
+          pins: asset.pins || [],
+          components: asset.components || {},
+          focusLabel: highlight?.label ?? null,
+          highlight,
+        };
+        const w = workspace.upsertWidget(VIEWER_ID, 'schematic', {
+          title: asset.title,
+          layout: nextLayout,
+          state: nextState,
+        });
+        ui({
+          kind: 'spatial_hud',
+          type: 'schematic',
+          action: 'open',
+          widgetId: VIEWER_ID,
+          layout: nextLayout,
+          asset: {
+            title: asset.title,
+            subtitle: asset.subtitle,
+            sourceType: asset.sourceType,
+            svgMarkup: asset.svgMarkup ?? null,
+            dataUrl: asset.dataUrl ?? null,
+            textContent: asset.textContent ?? null,
+            url: asset.url ?? null,
+            localPath: asset.localPath ?? null,
+            pins: asset.pins || [],
+          },
+          zoom: initialZoom,
+          page: page ?? 1,
+          highlight,
+          widget: w,
+        });
+        return `Opened "${asset.title}" in the Spatial HUD viewer${highlight ? ` (focused on ${highlight.label})` : ''}.`;
+      },
+    },
+    {
+      name: 'workspace_control',
+      description: 'Inspect or manage all open JARVIS Spatial HUD floating windows and adaptive orb position (center summon vs. corner dock).',
+      parameters: z.object({
+        action: z.enum(['status', 'close_all', 'center_orb', 'dock_orb', 'auto_orb']).describe('Workspace action'),
+      }),
+      permission: { level: 'assist', requiresApproval: false, description: 'Manage Spatial HUD layout and orb position' },
+      execute: async ({ action }) => {
+        if (action === 'status') {
+          return workspace.summaryText() || 'No Spatial HUD widgets are currently open.';
+        }
+        if (action === 'close_all') {
+          const n = workspace.clearAll();
+          ui({ kind: 'spatial_hud', type: 'control', action: 'close_all' });
+          return n ? `Closed ${n} Spatial HUD window(s).` : 'No Spatial HUD windows were open.';
+        }
+        const anchor = action === 'center_orb' ? 'center' : action === 'dock_orb' ? 'corner' : 'auto';
+        workspace.setOrbAnchor(anchor);
+        ui({ kind: 'spatial_hud', type: 'control', action: 'orb_anchor', orbAnchor: anchor });
+        return `JARVIS orb anchor set to ${anchor}.`;
+      },
+    },
   ];
 
   // linux_capture is an alias for linux_capture_screen: same tool, shorter name. It shares the
@@ -3177,5 +3606,5 @@ A drawing stays until the user clears it or the window changes; your next drawin
     const r = await runHands(['front'], { timeout: 900 });
     try { return frontLine(JSON.parse(r.stdout.trim().split('\n').pop() || '{}'), userName); } catch { return ''; }
   }
-  return { tools, hands, whereNow, ink: inkEvents, nextTurn: () => ++turn };
+  return { tools, hands, whereNow, ink: inkEvents, workspace, nextTurn: () => ++turn };
 }

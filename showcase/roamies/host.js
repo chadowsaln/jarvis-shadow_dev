@@ -15,6 +15,9 @@
   if (Roamie.liveCall) Roamie.liveCall.send = send;
   // Voice Control HUD (voice-hud.js): mode toggles, Undo, and Esc dismiss go to the sidecar.
   if (Roamie.voiceHud) Roamie.voiceHud.send = send;
+  // Spatial HUD Workspace (spatial-hud.js): floating map & schematic controls + adaptive orb docking.
+  if (Roamie.spatialHud) Roamie.spatialHud.send = send;
+  Roamie.onOrbAnchorChange = (anchor) => getAgent()?.dock?.(anchor);
   window.__roamieClick = (x, y) => Roamie.ink?.click(x, y);
 
   window.__roamieSafe = (s) => Roamie.setSafe?.(s);
@@ -53,7 +56,7 @@
     cursor = [x, y];
     Roamie.ink?.ptr(x, y);
     Roamie.askBar?.ptr(x, y);
-    const h = Roamie.ptr(x, y, t) || !!Roamie.liveCallHit?.(x, y) || !!Roamie.voiceHudHit?.(x, y);
+    const h = Roamie.ptr(x, y, t) || !!Roamie.liveCallHit?.(x, y) || !!Roamie.voiceHudHit?.(x, y) || !!Roamie.spatialHudHit?.(x, y);
     setHot(h && !handsBusy && !Roamie.game);
   };
   // macOS: a fullscreen game is in front (fullscreen.rs). It holds the cursor, so every click is its own and the
@@ -78,6 +81,7 @@
       const live = Roamie.liveCallRect?.();
       if (live) grown(live);
       for (const r of Roamie.voiceHudRects?.() ?? []) grown(r);
+      for (const r of Roamie.spatialHudRects?.() ?? []) grown(r);
       for (const r of Roamie.homeRects?.() ?? []) grown(r);
       // Sampled a little past the canvas: hit areas can reach beyond what's drawn.
       const box = Roamie.hitBox();
@@ -102,6 +106,7 @@
   }
   if (Roamie.liveCall) Roamie.liveCall.onLayoutChange = refreshHitRects;
   if (Roamie.voiceHud) Roamie.voiceHud.onLayoutChange = refreshHitRects;
+  if (Roamie.spatialHud) Roamie.spatialHud.onLayoutChange = refreshHitRects;
 
   let agent = null;
   const getAgent = () => (agent ??= Roamie.tiles?.find((t) => t.creature?.agent)?.creature.agent ?? null);
@@ -516,6 +521,10 @@
       Roamie.voiceHud?.onMessage(m);
       return;
     }
+    if (m.kind === 'spatial_hud') {
+      Roamie.spatialHud?.onMessage(m);
+      return;
+    }
     if (!getAgent()) return;
     if (m.kind === 'agents') {
       // A launch flies out of the visible Roamie (or from the cursor); the hatch, when there is one, wins.
@@ -560,7 +569,7 @@
   // way out once the Roamie has gone). Cards left on screen have their own close button and don't hold Esc. The
   // reminders card does while it shows (it goes by itself in a few seconds).
   // A voice turn counts too: on macOS the sidekick steps away while the mic is on and until the answer shows.
-  const up = () => !!(getAgent()?.visible || ask || Roamie.panel?.isOpen || Roamie.ink?.playing || Roamie.ink?.loose || Roamie.ink?.reminding || hearing || waveTurn || Roamie.voiceOut?.playing() || Roamie.liveCall?.isActive || Roamie.voiceHud?.hasOverlay);
+  const up = () => !!(getAgent()?.visible || ask || Roamie.panel?.isOpen || Roamie.ink?.playing || Roamie.ink?.loose || Roamie.ink?.reminding || hearing || waveTurn || Roamie.voiceOut?.playing() || Roamie.liveCall?.isActive || Roamie.voiceHud?.hasOverlay || Roamie.spatialHud?.hasWidgets);
   function onEsc() {
     dropAutoListen();
     if (Roamie.voiceHud?.onEsc()) return;
@@ -570,6 +579,7 @@
     if (hearing) { hearing = false; send({ type: 'listen_cancel' }); return; }
     if (Roamie.liveCall?.isActive) { Roamie.liveCall.onEsc(); return; }
     if (responding || Roamie.voiceOut?.playing()) { send({ type: 'menu', id: 'stop', via: 'esc' }); Roamie.voiceOut?.stop(); return; }
+    if (Roamie.spatialHud?.onEsc()) return;
     // A drawing on screen: Esc takes it all away (and the sidecar forgets its parts).
     if (Roamie.ink?.busy) { Roamie.ink.clear({ all: true }); send({ type: 'ink_cleared' }); return; }
     if (Roamie.panel?.isOpen) Roamie.panel.close();

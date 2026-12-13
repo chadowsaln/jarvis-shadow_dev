@@ -574,6 +574,103 @@ export function checkLink(url) {
   return verdict(SAFE);
 }
 
+// ---------- browser actions (V2.2 Browser Safety Guardrails) ----------
+
+const BROWSER_BLOCKED_SCHEME = /^(file|javascript|data|vbscript|livescript|mocha):/i;
+const BROWSER_SENSITIVE_FIELD = /(password|passwd|passcode|pwd|credential|credentials|creds|credit[-_ ]?card|card[-_ ]?(number|holder|expiry)|cc[-_ ]?(num|number)|cvv|cvc|otp|one[-_ ]?time[-_ ]?(code|password)|two[-_ ]?factor|2fa|mfa|authenticator|security[-_ ]?code|verification[-_ ]?code|access[-_ ]?code|\bpin\b|api[-_ ]?key|secret|token|ssn|social[-_ ]?security)/i;
+const BROWSER_DOWNLOAD_EXT = /\.(zip|tar\.gz|tgz|gz|xz|7z|rar|exe|msi|dmg|pkg|deb|rpm|iso|img|pdf|csv|xlsx?|docx?|pptx?|mp3|mp4|mov|zipx)([?#].*)?$/i;
+const browserStr = (v) => (typeof v === 'string' ? v : v == null ? '' : '');
+
+/**
+ * checkBrowserAction(action, opts = {}) → { decision: 'SAFE'|'ASK'|'BLOCK', reason }
+ * V2.2 guardrails for browser automation (`browser_interact` and friends):
+ *  - BLOCK file://, javascript: and data: URLs, and private/loopback/link-local hosts
+ *    (127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, ::1, localhost)
+ *    unless opts.allowLocalhost is true, which ONLY exempts loopback hosts
+ *    (localhost, *.localhost, 127.0.0.0/8, ::1) — RFC1918 and 169.254.x remain BLOCKED.
+ *  - ASK before a form submit, filling a password/credential/card/otp field, or a file download.
+ *  - SAFE for ordinary https:// read/navigate/click/scroll actions.
+ * `action` may be a URL string, or an object carrying any of
+ * { type|action|kind|do|verb, url|href|targetUrl|link, field|fieldName|fieldType|selector|label|text, download, submit }.
+ */
+export function checkBrowserAction(action, opts = {}) {
+  const allowLocalhost = Boolean(opts?.allowLocalhost ?? opts?.allowLocal ?? opts?.allowLoopback ?? opts?.allowPrivate);
+  const decide = (decision, reason) => ({ decision, reason });
+  if (action == null || action === '') return decide('BLOCK', 'No browser action was given.');
+  const isObj = typeof action === 'object';
+  const looksLikeUrl = (s) => /^[a-z][a-z0-9+.-]*:/i.test(s) || s.includes('://');
+  const verb = (isObj
+    ? [action.type, action.action, action.kind, action.do, action.verb, action.operation].map(browserStr).join(' ')
+    : looksLikeUrl(String(action).trim()) ? '' : browserStr(action)).toLowerCase().trim();
+  // The URL, if the action carries one that looks like one (a click's text label is not a URL).
+  let rawUrl = '';
+  if (!isObj) { if (looksLikeUrl(String(action).trim())) rawUrl = String(action).trim(); }
+  else {
+    for (const k of ['url', 'href', 'targetUrl', 'targetURL', 'destination', 'link', 'src', 'location']) {
+      const v = browserStr(action[k]).trim();
+      if (v && (/^[a-z][a-z0-9+.-]*:/i.test(v) || v.includes('://') || v.includes('/') || v.includes('.'))) { rawUrl = v; break; }
+    }
+    if (!rawUrl) {
+      const v = browserStr(action.target).trim();
+      if (v && (/^[a-z][a-z0-9+.-]*:/i.test(v) || v.includes('://'))) rawUrl = v;
+    }
+  }
+  // --- BLOCK: dangerous schemes, always (allowLocalhost never exempts these) ---
+  const schemeRaw = rawUrl || (isObj ? '' : String(action));
+  const schemeMatch = /^\s*([a-z][a-z0-9+.-]*):/i.exec(schemeRaw);
+  const scheme = schemeMatch?.[1]?.toLowerCase() ?? '';
+  if (BROWSER_BLOCKED_SCHEME.test(schemeRaw) || ['file', 'javascript', 'data'].includes(scheme)) {
+    return decide('BLOCK', `Blocked ${scheme}: URLs in the browser: they can read local files or run script in the page.`);
+  }
+  // --- BLOCK: private / loopback / link-local hosts ---
+  // allowLocalhost=true ONLY exempts loopback (localhost, *.localhost, 127.0.0.0/8, ::1).
+  // RFC1918 (10/8, 172.16/12, 192.168/16) and link-local (169.254/16) are NEVER exempted.
+  if (rawUrl) {
+    let host = '';
+    try { host = new URL(rawUrl).hostname.replace(/^\[|\]$/g, ''); }
+    catch {
+      try { host = new URL(`https://${rawUrl}`).hostname.replace(/^\[|\]$/g, ''); } catch { host = ''; }
+    }
+    const h = host.toLowerCase().replace(/\.$/, '');
+    // Loopback: localhost, *.localhost, ::1, 127.0.0.0/8
+    const isLoopbackHostname = h === 'localhost' || h.endsWith('.localhost') || h === '::1';
+    const isLoopbackIP = (/^[\d.]+$/.test(h) || h.includes(':')) && isPrivateAddress(h) && /^(127\.|::1$|0:0:0:0:0:0:0:1$)/.test(h);
+    const isLoopback = isLoopbackHostname || isLoopbackIP;
+    // Private non-loopback: RFC1918, 169.254.x, .local, .internal TLDs (NOT loopback)
+    const isPrivateNonLoopback = h && !isLoopback && (PRIVATE_HOST.test(host) || ((/^[\d.]+$/.test(h) || h.includes(':')) && isPrivateAddress(h)));
+    if (h && isLoopback && !allowLocalhost) {
+      return decide('BLOCK', `${host} is a loopback address; pass allowLocalhost for local development.`);
+    }
+    if (h && isPrivateNonLoopback) {
+      return decide('BLOCK', `${host} is a private or link-local address, so the browser must not go there (not exempted by allowLocalhost).`);
+    }
+  }
+  // --- ASK: form submits, sensitive field fills, file downloads ---
+  const fieldBlob = isObj ? ['field', 'fieldName', 'fieldType', 'inputType', 'inputName', 'selector', 'name', 'id', 'label', 'placeholder', 'autocomplete', 'role']
+    .map((k) => browserStr(isObj ? action[k] : '')).join(' ') : '';
+  const labelBlob = isObj ? [action.label, action.text, action.target, action.button, action.buttonText].map(browserStr).join(' ') : '';
+  const hasField = Boolean(fieldBlob.trim()) || (isObj && ('value' in action || 'text' in action) && /(fill|type|set|enter|input)/.test(verb));
+  const isFill = /(fill|type|typing|set|enter|input)/.test(verb) || (Boolean(fieldBlob.trim()) && !verb);
+  const isSubmit = /submit/.test(verb) || (isObj && (action.submit === true || action.isFormSubmit === true || action.formSubmit === true || action.submitsForm === true))
+    || (/click/.test(verb) && /\bsubmit\b/i.test(labelBlob));
+  if (isSubmit) return decide('ASK', 'Submitting a form sends data to the site, so confirm before submitting.');
+  if (isFill && BROWSER_SENSITIVE_FIELD.test(`${fieldBlob} ${labelBlob}`)) {
+    return decide('ASK', 'Filling a password, credential, card or OTP field needs your confirmation.');
+  }
+  // A sensitive field descriptor is a fill even if the verb was spelled loosely (e.g. { field: 'otp', value }).
+  if (hasField && !/(navigate|read|scroll|click|open|get)/.test(verb) && BROWSER_SENSITIVE_FIELD.test(fieldBlob)) {
+    return decide('ASK', 'Filling a password, credential, card or OTP field needs your confirmation.');
+  }
+  const isDownloadVerb = /(download|save[-_ ]?file)/.test(verb) || (isObj && action.download === true);
+  const downloadName = isObj ? browserStr(action.filename ?? action.fileName ?? action.downloadName) : '';
+  if (isDownloadVerb) return decide('ASK', 'Downloading a file from the browser needs your confirmation.');
+  // Download by extension applies even if the verb is navigate/open/click.
+  if (rawUrl && BROWSER_DOWNLOAD_EXT.test(rawUrl)) return decide('ASK', 'Downloading a file from the browser needs your confirmation.');
+  if (downloadName && BROWSER_DOWNLOAD_EXT.test(downloadName)) return decide('ASK', 'Downloading a file from the browser needs your confirmation.');
+  // --- SAFE: ordinary public https/http read, navigate, click, scroll, and non-sensitive fills ---
+  return decide('SAFE', 'Ordinary browser navigation on a public https page needs no confirmation.');
+}
+
 /** A yes from the user, typed or spoken. */
 export const isYes = (text) => /^\s*(y|yes|yeah|yep|yup|ok|okay|sure|go|go ahead|do it|run it|allow|confirm)\b/i.test(String(text ?? ''));
 
@@ -818,4 +915,50 @@ function redactValue(v) {
 
 export function redactLiveEvent(ev) {
   return redactValue(ev ?? {});
+}
+
+// ---------- Spatial HUD workspace assets (schematics, datasheets, maps) ----------
+
+const VIEWABLE_ASSET_EXT = /\.(pdf|svg|png|jpe?g|webp|gif|txt|md|csv|kicad_sch)$/i;
+
+/**
+ * Sanitize untrusted SVG markup before rendering inside the Spatial HUD viewer:
+ * strips executable elements (<script>, <foreignObject>, <iframe>, <object>, <embed>)
+ * and inline event handlers (onload=, onclick=, ...) or javascript: hrefs.
+ */
+export function sanitizeSvgMarkup(rawSvg) {
+  let s = String(rawSvg ?? '');
+  if (!s.trim()) return '';
+  s = s.replace(/<\s*(script|foreignObject|iframe|object|embed)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi, '');
+  s = s.replace(/<\s*(script|foreignObject|iframe|object|embed)\b[^>]*\/?\s*>/gi, '');
+  s = s.replace(/\s+on[a-z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+  s = s.replace(/\b(href|xlink:href|src)\s*=\s*(?:"\s*javascript:[^"]*"|'\s*javascript:[^']*'|\s*javascript:[^\s>]+)/gi, '');
+  return s;
+}
+
+/**
+ * Validate a schematic/document source (public URL or user local path) before loading it into the Spatial HUD viewer.
+ * Blocks SSRF/private hosts, javascript:/data:text/html/file: schemes, secrets, outside-home paths, and runnable binaries.
+ */
+export async function checkWorkspaceAsset(target, home, { lookup = dns.lookup } = {}) {
+  const raw = String(target ?? '').trim();
+  if (!raw) return verdict(BLOCK, 'No schematic or document source specified.');
+  const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(raw)?.[1]?.toLowerCase();
+  if (scheme && !/^[a-z]:[\\/]/i.test(raw)) {
+    if (scheme !== 'https' && scheme !== 'http') {
+      return verdict(BLOCK, `Spatial viewer only loads http/https URLs or local files inside your home folder, not ${scheme}: URIs.`);
+    }
+    const fetched = await checkFetch(raw, { lookup });
+    if (fetched.level === BLOCK) return fetched;
+    return { ...verdict(SAFE), kind: 'url', url: raw };
+  }
+  const fileVerdict = checkFileRead(raw, home);
+  if (fileVerdict.level === BLOCK) return fileVerdict;
+  if (RUNNABLE.test(fileVerdict.path) || !VIEWABLE_ASSET_EXT.test(fileVerdict.path)) {
+    return {
+      ...verdict(BLOCK, `${raw} is not a supported schematic or document type (.pdf, .svg, .png, .jpg, .webp, .md, .txt, .kicad_sch).`),
+      path: fileVerdict.path,
+    };
+  }
+  return { ...verdict(SAFE), kind: 'file', path: fileVerdict.path };
 }

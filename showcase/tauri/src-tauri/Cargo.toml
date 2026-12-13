@@ -1,11 +1,10 @@
 [package]
 name = "jarvis_v2"
-version = "0.1.26"
+version = "0.1.27"
 edition = "2021"
 license = "AGPL-3.0-only"
 description = "JARVIS V2: AI Agent + Computer Control + Perception + Memory + Skills + Security"
 repository = "https://github.com/chadowsaln/jarvis-shadow_dev"
-homepage = "https://github.com/chadowsaln/jarvis-shadow_dev"
 
 [build-dependencies]
 tauri-build = { version = "=2.7.4", features = [] }

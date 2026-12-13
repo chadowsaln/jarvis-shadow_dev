@@ -1,8 +1,12 @@
 // Episodic Memory (V2.5): Persistent memory with vector search, compression, and retrieval.
+// Since V2.5 episodes (and their vectors) are rows in the unified `node:sqlite` database (`memory.sqlite` in the
+// memory dir), not an index.json plus one JSON file per vector. The class API is unchanged; the store is now
+// crash-safe and searchable without loading the whole folder.
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
+import { openMemoryDatabase } from '../memory.mjs';
 
 const DEFAULT_EPISODIC_DIR = () => {
   const dataDir = process.env.JARVIS_DATA_DIR || process.env.ROAMIES_DATA_DIR;
@@ -11,12 +15,30 @@ const DEFAULT_EPISODIC_DIR = () => {
     : path.join(os.homedir(), '.local', 'share', 'jarvis-v2', 'memory');
 };
 
+const parseJson = (text, fallback) => {
+  if (text == null || text === '') return fallback;
+  try { return JSON.parse(text); } catch { return fallback; }
+};
+const blob = (value) => (value == null ? null : JSON.stringify(value));
+
+function rowToEntry(r) {
+  return {
+    id: r.id,
+    timestamp: r.timestamp,
+    type: r.type,
+    content: r.compressed ? null : r.content,
+    metadata: parseJson(r.metadata, {}),
+    tags: parseJson(r.tags, []),
+    embedding: r.embedding != null,
+    compressed: Boolean(r.compressed),
+  };
+}
+
 export class EpisodicMemory {
   constructor(opts = {}) {
     this.memoryDir = opts.memoryDir || DEFAULT_EPISODIC_DIR();
-    this.indexFile = path.join(this.memoryDir, 'index.json');
-    this.vectorsDir = path.join(this.memoryDir, 'vectors');
-    this.compressedDir = path.join(this.memoryDir, 'compressed');
+    this.dbFile = opts.dbFile || path.join(this.memoryDir, 'memory.sqlite');
+    this.db = null;
     this.index = { entries: [], version: 1 };
     this.embeddingFn = opts.embeddingFn || null; // Function to generate embeddings
     this.maxEntries = opts.maxEntries || 10000;
@@ -28,33 +50,62 @@ export class EpisodicMemory {
     if (this.loaded) return this;
     try {
       await fs.mkdir(this.memoryDir, { recursive: true, mode: 0o700 });
-      await fs.mkdir(this.vectorsDir, { recursive: true, mode: 0o700 });
-      await fs.mkdir(this.compressedDir, { recursive: true, mode: 0o700 });
-      await this.loadIndex();
+      this.db = openMemoryDatabase(this.dbFile);
+      // Self-heal older databases opened before this column existed.
+      try { this.db.exec('ALTER TABLE episodic_entries ADD COLUMN consolidated INTEGER NOT NULL DEFAULT 0'); } catch {}
+      this.loadIndex();
     } catch {
       // Read-only sandbox fallback: keep memory in RAM
+      this.db = null;
     }
     this.loaded = true;
     return this;
   }
 
-  async loadIndex() {
+  loadIndex() {
+    this.index = { entries: [], version: 1 };
+    if (!this.db) return;
+    const rows = this.db.prepare('SELECT * FROM episodic_entries ORDER BY timestamp ASC').all();
+    this.index.entries = rows.map(rowToEntry);
+  }
+
+  async loadIndexAsync() {
+    this.loadIndex();
+    return this.index;
+  }
+
+  /** Flushes every in-memory entry to SQLite (kept for compatibility; writes are incremental too). */
+  async saveIndex() {
+    if (!this.db) return;
     try {
-      const content = await fs.readFile(this.indexFile, 'utf8');
-      const parsed = JSON.parse(content);
-      // A truncated or hand-edited index must not crash the sidecar on the next store().
-      this.index = parsed && Array.isArray(parsed.entries) ? parsed : { entries: [], version: 1 };
+      this.db.exec('BEGIN');
+      for (const entry of this.index.entries) this.persistEntry(entry);
+      this.db.exec('COMMIT');
     } catch {
-      this.index = { entries: [], version: 1 };
+      try { this.db.exec('ROLLBACK'); } catch {}
+      // Best-effort persistence in read-only environments
     }
   }
 
-  async saveIndex() {
-    try {
-      await fs.writeFile(this.indexFile, JSON.stringify(this.index, null, 2), { mode: 0o600 });
-    } catch {
-      // Best-effort persistence in read-only environments
-    }
+  persistEntry(entry, { consolidated = null } = {}) {
+    if (!this.db) return;
+    const row = this.db.prepare('SELECT content, compressed_content, consolidated FROM episodic_entries WHERE id = ?').get(entry.id);
+    const content = entry.compressed ? null : (entry.content ?? row?.content ?? null);
+    const compressedContent = entry.compressed
+      ? (row?.compressed_content ?? blob({ content: entry.originalContent ?? null }))
+      : null;
+    const flag = consolidated == null ? (row?.consolidated ?? 0) : (consolidated ? 1 : 0);
+    this.db.prepare(`INSERT INTO episodic_entries (id, timestamp, type, content, compressed_content, metadata, tags, embedding, compressed, consolidated)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET timestamp = excluded.timestamp, type = excluded.type, content = excluded.content,
+        compressed_content = excluded.compressed_content, metadata = excluded.metadata, tags = excluded.tags,
+        embedding = excluded.embedding, compressed = excluded.compressed, consolidated = excluded.consolidated`)
+      .run(entry.id, entry.timestamp, entry.type, content, compressedContent, blob(entry.metadata || {}),
+        blob(entry.tags || []), this.vectorText(entry), entry.compressed ? 1 : 0, flag);
+  }
+
+  vectorText(entry) {
+    return entry.vector ? blob(entry.vector) : null;
   }
 
   // Store a new memory episode
@@ -68,7 +119,6 @@ export class EpisodicMemory {
     if (this.embeddingFn && episode.content) {
       try {
         embedding = await this.embeddingFn(episode.content);
-        await this.saveVector(id, embedding);
       } catch (error) {
         console.warn('Failed to generate embedding:', error.message);
       }
@@ -86,30 +136,29 @@ export class EpisodicMemory {
     };
 
     this.index.entries.push(entry);
+    if (embedding) this.persistEntry({ ...entry, vector: embedding });
+    else this.persistEntry(entry);
 
     // Trim if over max entries
     if (this.index.entries.length > this.maxEntries) {
       await this.compressOldest();
     }
 
-    await this.saveIndex();
     return id;
   }
 
-  // Save vector to separate file
+  // Save vector (kept for API compatibility: vectors are columns now)
   async saveVector(id, vector) {
-    const vectorPath = path.join(this.vectorsDir, `${id}.json`);
-    await fs.writeFile(vectorPath, JSON.stringify(vector));
+    const entry = this.index.entries.find(e => e.id === id);
+    if (!entry) return;
+    entry.embedding = true;
+    this.persistEntry({ ...entry, vector });
   }
 
   async loadVector(id) {
-    const vectorPath = path.join(this.vectorsDir, `${id}.json`);
-    try {
-      const content = await fs.readFile(vectorPath, 'utf8');
-      return JSON.parse(content);
-    } catch {
-      return null;
-    }
+    const row = this.db?.prepare('SELECT embedding FROM episodic_entries WHERE id = ?').get(id);
+    if (!row?.embedding) return null;
+    return parseJson(row.embedding, null);
   }
 
   // Retrieve memories by query (vector similarity or text search)
@@ -137,7 +186,7 @@ export class EpisodicMemory {
     }
 
     // Sort by recency first
-    candidates.sort((a, b) => b.timestamp - a.timestamp);
+    candidates = candidates.slice().sort((a, b) => b.timestamp - a.timestamp);
 
     // If vector search is enabled and we have embedding function
     if (useVector && this.embeddingFn && query) {
@@ -201,33 +250,35 @@ export class EpisodicMemory {
   }
 
   async loadContent(entry) {
-    if (entry.compressed) {
-      const compressedPath = path.join(this.compressedDir, `${entry.id}.json`);
-      try {
-        const content = await fs.readFile(compressedPath, 'utf8');
-        return JSON.parse(content).content;
-      } catch {
-        return entry.content;
-      }
-    }
-    return entry.content;
+    if (!entry.compressed) return entry.content;
+    const row = this.db?.prepare('SELECT compressed_content FROM episodic_entries WHERE id = ?').get(entry.id);
+    const parsed = parseJson(row?.compressed_content, null);
+    return parsed?.content ?? entry.content ?? null;
   }
 
   // Compress oldest entries to save space
   async compressOldest() {
+    const excess = this.index.entries.length - this.compressionThreshold;
+    if (excess <= 0) return;
     const toCompress = this.index.entries
       .filter(e => !e.compressed)
       .sort((a, b) => a.timestamp - b.timestamp)
-      .slice(0, this.index.entries.length - this.compressionThreshold);
+      .slice(0, excess);
 
     for (const entry of toCompress) {
-      const compressedPath = path.join(this.compressedDir, `${entry.id}.json`);
-      await fs.writeFile(compressedPath, JSON.stringify({ content: entry.content }));
+      const content = entry.content ?? await this.loadContent(entry);
       entry.compressed = true;
+      entry.originalContent = content;
+      if (this.db) {
+        try {
+          this.db.prepare('UPDATE episodic_entries SET compressed = 1, compressed_content = ?, content = NULL WHERE id = ?')
+            .run(blob({ content }), entry.id);
+        } catch {}
+      }
       entry.content = null; // Remove content from index
+      delete entry.originalContent;
     }
-
-    await this.saveIndex();
+    return toCompress.length;
   }
 
   // Get memory statistics
@@ -242,32 +293,56 @@ export class EpisodicMemory {
     return { total, compressed, withEmbeddings, types };
   }
 
+  /** Episodes consolidation has not seen yet, newest first. */
+  async pendingConsolidation({ limit = 50 } = {}) {
+    const lim = Math.max(1, Math.min(1000, Number(limit) || 50));
+    if (this.db) {
+      try {
+        const rows = this.db.prepare('SELECT * FROM episodic_entries WHERE consolidated = 0 ORDER BY timestamp DESC LIMIT ?').all(lim);
+        const out = [];
+        for (const row of rows) {
+          const entry = rowToEntry(row);
+          out.push({ ...entry, content: await this.loadContent(entry) });
+        }
+        return out;
+      } catch {}
+    }
+    return this.index.entries
+      .filter(e => !e.metadata?.consolidated)
+      .sort((a, b) => b.timestamp - a.timestamp)
+      .slice(0, lim);
+  }
+
+  /** Marks episodes as folded into long-term knowledge, so the next run does not process them again. */
+  async markConsolidated(ids = []) {
+    const list = Array.isArray(ids) ? ids : [ids];
+    if (!list.length) return 0;
+    const set = new Set(list);
+    for (const entry of this.index.entries) {
+      if (set.has(entry.id)) entry.metadata = { ...entry.metadata, consolidated: true };
+    }
+    if (!this.db) return list.length;
+    const stmt = this.db.prepare('UPDATE episodic_entries SET consolidated = 1 WHERE id = ?');
+    let done = 0;
+    for (const id of list) {
+      try { stmt.run(id); done++; } catch {}
+    }
+    return done;
+  }
+
   // Delete a memory entry
   async delete(id) {
     const idx = this.index.entries.findIndex(e => e.id === id);
     if (idx === -1) return false;
-
-    // Delete vector file
-    const vectorPath = path.join(this.vectorsDir, `${id}.json`);
-    await fs.unlink(vectorPath).catch(() => {});
-
-    // Delete compressed file
-    const compressedPath = path.join(this.compressedDir, `${id}.json`);
-    await fs.unlink(compressedPath).catch(() => {});
-
     this.index.entries.splice(idx, 1);
-    await this.saveIndex();
+    try { this.db?.prepare('DELETE FROM episodic_entries WHERE id = ?').run(id); } catch {}
     return true;
   }
 
   // Clear all memories
   async clear() {
-    for (const entry of this.index.entries) {
-      await fs.unlink(path.join(this.vectorsDir, `${entry.id}.json`)).catch(() => {});
-      await fs.unlink(path.join(this.compressedDir, `${entry.id}.json`)).catch(() => {});
-    }
     this.index.entries = [];
-    await this.saveIndex();
+    try { this.db?.exec('DELETE FROM episodic_entries'); } catch {}
   }
 }
 

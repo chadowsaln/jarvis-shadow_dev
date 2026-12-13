@@ -162,4 +162,79 @@ assert.equal(parseFastCommand('delete all files in Documents'), null);
   assert.equal(computeGridCell({ x: 0, y: 0, w: 0, h: 100 }, 5), null);
 }
 
+// 6. Bilingual Wake-Word & Spatial HUD Fast-Path (<= 50 ms, still via Agent Core)
+{
+  const executed = [];
+  let activeWidget = null;
+  let wakes = 0;
+  const vc = createVoiceControl({
+    initialMode: VOICE_MODE.SLEEP,
+    hasTool: (name) => ['workspace_map', 'workspace_schematic', 'workspace_control'].includes(name),
+    getActiveWidget: () => activeWidget,
+    onWake: () => { wakes++; },
+    executeTool: async (name, args) => {
+      executed.push({ name, args });
+      if (name === 'workspace_map') activeWidget = args.action === 'close' ? null : 'map';
+      if (name === 'workspace_schematic') activeWidget = args.action === 'close' ? null : 'schematic';
+      if (name === 'workspace_control' && args.action === 'close_all') activeWidget = null;
+      return `ok:${name}`;
+    },
+  });
+
+  // Non-wake phrases stay ignored in SLEEP mode
+  const ignored = await vc.handleSpoken('Show me a map of London');
+  assert.equal(ignored.outcome, 'ignored_sleep');
+  assert.equal(executed.length, 0);
+
+  // Explicit wake phrase wakes JARVIS in < 50 ms with tactical greeting
+  const woke = await vc.handleSpoken('Okay, wake up Jarvis.');
+  assert.equal(woke.outcome, 'woken');
+  assert.equal(vc.getMode(), VOICE_MODE.COMMAND);
+  assert.equal(wakes, 1);
+  assert.match(woke.greeting, /awake, sir/i);
+  assert.ok(woke.elapsedMs <= 50);
+
+  // Full video flow in < 50 ms each, routed through Agent Core wrapped tools!
+  const m1 = await vc.handleSpoken('Show me a map of London.');
+  assert.equal(m1.outcome, 'fast_executed');
+  assert.equal(m1.tool, 'workspace_map');
+  assert.deepEqual(m1.command.args, { action: 'open', location: 'London' });
+  assert.match(m1.reply, /London/);
+
+  const m2 = await vc.handleSpoken('Uh, switch to Paris.');
+  assert.equal(m2.outcome, 'fast_executed');
+  assert.deepEqual(m2.command.args, { action: 'fly_to', location: 'Paris' });
+
+  const m3 = await vc.handleSpoken('Switch to Edinburgh please, mate.');
+  assert.equal(m3.outcome, 'fast_executed');
+  assert.deepEqual(m3.command.args, { action: 'fly_to', location: 'Edinburgh' });
+
+  const s1 = await vc.handleSpoken('Thank you. Can you open up a schematic of an ESP32 please?');
+  assert.equal(s1.outcome, 'fast_executed');
+  assert.equal(s1.tool, 'workspace_schematic');
+  assert.equal(s1.command.args.query.toLowerCase(), 'esp32');
+
+  // Arabic wake + inline fast-path command from SLEEP mode
+  await vc.handleSpoken('وضع السكون');
+  assert.equal(vc.getMode(), VOICE_MODE.SLEEP);
+  const arWakeCmd = await vc.handleSpoken('يا جارفيس افتح خريطة الرياض');
+  assert.equal(vc.getMode(), VOICE_MODE.COMMAND);
+  assert.equal(arWakeCmd.outcome, 'fast_executed');
+  assert.equal(arWakeCmd.tool, 'workspace_map');
+  assert.equal(arWakeCmd.command.args.location, 'Riyadh');
+  assert.match(arWakeCmd.reply, /الرياض/);
+
+  // Contextual zoom on active map
+  const zIn = await vc.handleSpoken('قرّب');
+  assert.equal(zIn.outcome, 'fast_executed');
+  assert.equal(zIn.tool, 'workspace_map');
+  assert.equal(zIn.command.args.action, 'zoom_in');
+
+  // Arabic phonetic lexicon -> schematic fast-path
+  const arSchem = await vc.handleSpoken('افتح مخطط إي إس بي 32');
+  assert.equal(arSchem.outcome, 'fast_executed');
+  assert.equal(arSchem.tool, 'workspace_schematic');
+  assert.equal(arSchem.command.args.query, 'ESP32');
+}
+
 console.log('voice control tests: all passed');

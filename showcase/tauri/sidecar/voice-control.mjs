@@ -5,6 +5,7 @@
 // No raw input backend is ever called directly from here.
 
 import { classifyIntent } from './agentcore/intent.mjs';
+import { lookupCityOffline } from './workspace-state.mjs';
 
 export const VOICE_MODE = Object.freeze({
   COMMAND: 'command',
@@ -58,6 +59,9 @@ const DEFAULT_LEXICON = [
   [/(?:دوكر|الدكر)/gu, 'Docker'],
   [/(?:كروم|كروميوم)/gu, 'Chromium'],
   [/(?:فايرفوكس)/gu, 'Firefox'],
+  [/(?:إي|اي)\s*(?:إس|اس)\s*(?:بي|بى)\s*32/giu, 'ESP32'],
+  [/(?:راسبيري|رازبيري)\s*(?:باي|بى)/gu, 'Raspberry Pi'],
+  [/(?:أردوينو|اردوينو)/gu, 'Arduino'],
 ];
 
 /**
@@ -90,13 +94,64 @@ export function isDictationExit(text) {
   return DICTATION_EXIT_RE.test(cleanCmd(text));
 }
 
+const ARABIC_CHAR_RE = /[\u0600-\u06FF]/u;
+const WAKE_BARE_EN_RE = /^(?:(?:ok|okay|alright|hey|yo)[,\s]+)?(?:wake\s+up[,\s]+jarvis|jarvis[,\s]+wake\s+up|hey\s+jarvis|jarvis)$/i;
+const WAKE_BARE_AR_RE = /^(?:(?:حسناً|حسنا|طيب|أوكي|اوكي)[،,\s]+)?(?:استيقظ\s+يا\s+جارفيس|اصحى\s+يا\s+جارفيس|اصح\s+يا\s+جارفيس|قم\s+يا\s+جارفيس|يا\s+جارفيس|مرحبا\s+جارفيس|هاي\s+جارفيس|جارفيس\s+استيقظ)$/u;
+const WAKE_PREFIX_EN_RE = /^(?:(?:ok|okay|alright)[,\s]+)?(?:wake\s+up[,\s]+jarvis|hey\s+jarvis|jarvis)[,:\s]+(.+)$/i;
+const WAKE_PREFIX_AR_RE = /^(?:(?:حسناً|حسنا|طيب)[،,\s]+)?(?:استيقظ\s+يا\s+جارفيس|اصحى\s+يا\s+جارفيس|يا\s+جارفيس|مرحبا\s+جارفيس)[،,:\s]+(.+)$/u;
+
+/**
+ * Parse a wake-word utterance (English or Arabic).
+ * Returns `{ matched: true, lang: 'en'|'ar', remainder: string, greeting: string }` or `null`.
+ * Note: bare "jarvis" only counts as a wake phrase when explicitly waking from SLEEP or addressed alone.
+ */
+export function parseWakeUtterance(text, { allowInlineCommand = true } = {}) {
+  const s = cleanCmd(text);
+  if (!s) return null;
+  if (WAKE_BARE_AR_RE.test(s)) {
+    return { matched: true, lang: 'ar', remainder: '', greeting: 'أنا مستيقظ يا سيدي، جاهز للأوامر.' };
+  }
+  if (WAKE_BARE_EN_RE.test(s)) {
+    return { matched: true, lang: 'en', remainder: '', greeting: "I'm awake, sir. Ready for orders." };
+  }
+  if (allowInlineCommand) {
+    const ar = WAKE_PREFIX_AR_RE.exec(s);
+    if (ar && ar[1]?.trim()) {
+      return { matched: true, lang: 'ar', remainder: ar[1].trim(), greeting: 'أمرك يا سيدي.' };
+    }
+    const en = WAKE_PREFIX_EN_RE.exec(s);
+    if (en && en[1]?.trim()) {
+      return { matched: true, lang: 'en', remainder: en[1].trim(), greeting: 'Right away, sir.' };
+    }
+  }
+  return null;
+}
+
+export function isWakePhrase(text) {
+  return !!parseWakeUtterance(text, { allowInlineCommand: true });
+}
+
+// Strip conversational polite tails ("please", "please, mate", "sir", "من فضلك", "لو سمحت") from target arguments.
+function stripPoliteTail(s) {
+  return String(s ?? '')
+    .replace(/[,\s]+(?:please(?:\s*,?\s*(?:mate|sir|buddy|jarvis))?|mate|sir|jarvis|من\s+فضلك|لو\s+سمحت|يا\s+جارفيس|يا\s+صاحبي)$/iu, '')
+    .replace(/^(?:uh|um|اه|آه)[,\s]+/iu, '')
+    .trim();
+}
+
+const MULTI_STEP_CONJUNCTION_RE = /\s+(?:and\s+then|then|and\s+(?:open|search|save|write|create|run|compare)|ثم|وبعدها|وبعد\s+ذلك|واحفظ|وقارن|وابحث)\s+/iu;
+
 /**
  * Pure deterministic parser for low-latency voice commands (Arabic + English).
  * Returns null if the utterance is complex and should be handled by the Agent Core LLM.
+ *
+ * @param {string} text
+ * @param {{ activeWidget?: 'map'|'schematic'|string|null }} [ctx]
  */
-export function parseFastCommand(text) {
+export function parseFastCommand(text, { activeWidget = null } = {}) {
   const s = cleanCmd(text);
   if (!s) return null;
+  const lang = ARABIC_CHAR_RE.test(s) ? 'ar' : 'en';
 
   // --- Mode transitions ---
   if (/^(?:وضع الإملاء|وضع الاملاء|ابدأ الإملاء|ابدا الاملاء|تفعيل الإملاء|dictation mode|start dictation|enable dictation)$/iu.test(s)) {
@@ -169,6 +224,108 @@ export function parseFastCommand(text) {
     return { type: 'tool', tool: 'desktop_scroll', args: { x: 0, y: 0, dx: 0, dy: -5 }, label: 'scroll_up' };
   }
 
+  // --- Spatial HUD Workspace Fast-Path (<= 50 ms, single-intent only, still executed via Agent Core) ---
+  if (!MULTI_STEP_CONJUNCTION_RE.test(s)) {
+    // Close Spatial HUD windows
+    if (/^(?:close\s+(?:the\s+)?map|hide\s+(?:the\s+)?map|أغلق\s+الخريطة|اغلق\s+الخريطة|أخف\s+الخريطة|اخف\s+الخريطة)$/iu.test(stripPoliteTail(s))) {
+      return {
+        type: 'tool',
+        tool: 'workspace_map',
+        args: { action: 'close' },
+        label: 'map_close',
+        reply: lang === 'ar' ? 'تم إغلاق الخريطة يا سيدي.' : 'Map closed, sir.',
+      };
+    }
+    if (/^(?:close\s+(?:the\s+)?(?:schematic|viewer|diagram)|أغلق\s+(?:المخطط|العارض)|اغلق\s+(?:المخطط|العارض))$/iu.test(stripPoliteTail(s))) {
+      return {
+        type: 'tool',
+        tool: 'workspace_schematic',
+        args: { action: 'close' },
+        label: 'schematic_close',
+        reply: lang === 'ar' ? 'تم إغلاق عارض المخططات يا سيدي.' : 'Schematic viewer closed, sir.',
+      };
+    }
+    if (/^(?:close\s+all\s+(?:hud\s+)?windows|clear\s+workspace|أغلق\s+(?:كل|جميع)\s+النوافذ|اغلق\s+(?:كل|جميع)\s+النوافذ)$/iu.test(stripPoliteTail(s))) {
+      return {
+        type: 'tool',
+        tool: 'workspace_control',
+        args: { action: 'close_all' },
+        label: 'workspace_close_all',
+        reply: lang === 'ar' ? 'تم إغلاق جميع النوافذ العائمة يا سيدي.' : 'All HUD windows closed, sir.',
+      };
+    }
+
+    // Open / Show map of <city>
+    const mapOpenEn = /^(?:(?:can\s+you\s+|could\s+you\s+|please\s+)?(?:show(?:\s+me)?|open(?:\s+up)?|display|pull\s+up)\s+(?:a\s+|the\s+)?map\s+of\s+|map\s+of\s+)(.+)$/i.exec(stripPoliteTail(s));
+    const mapOpenAr = /^(?:(?:ممكن\s+|هل\s+يمكنك\s+)?(?:أرني|ارني|اعرض(?:\s+لي)?|افتح(?:\s+لي)?)\s+خريطة(?:\s+مدينة|\s+لـ|\s+ل)?\s+|خريطة\s+)(.+)$/u.exec(stripPoliteTail(s));
+    const mapTarget = stripPoliteTail(mapOpenEn?.[1] || mapOpenAr?.[1] || '');
+    if (mapTarget && mapTarget.length <= 64) {
+      const hit = lookupCityOffline(mapTarget);
+      const cityLabel = lang === 'ar' ? (hit?.nameAr || mapTarget) : (hit?.name || mapTarget);
+      return {
+        type: 'tool',
+        tool: 'workspace_map',
+        args: { action: activeWidget === 'map' ? 'fly_to' : 'open', location: hit?.name || mapTarget },
+        label: `map_${(hit?.name || mapTarget).toLowerCase().replace(/\s+/g, '_')}`,
+        reply: lang === 'ar' ? `خريطة ${cityLabel} مفتوحة يا سيدي.` : `The map of ${cityLabel} is open, sir.`,
+      };
+    }
+
+    // Contextual city switch: "switch to Paris", "switch to Edinburgh please, mate", "انتقل إلى باريس"
+    const cleanSwitch = stripPoliteTail(s).replace(/^(?:thank\s+you[.\s,]*|thanks[.\s,]*|شكراً[.\s،]*|شكرا[.\s،]*)/iu, '').trim();
+    const switchEn = /^(?:(?:uh|um)[,\s]+)?(?:switch|pan|fly|move|go)\s+(?:map\s+)?to\s+(.+)$/i.exec(cleanSwitch);
+    const switchAr = /^(?:انتقل|حول|حوّل|اذهب|حرك\s+الخريطة)\s+(?:إلى|الى|لـ|ل)\s*(.+)$/u.exec(cleanSwitch);
+    const switchPlace = stripPoliteTail(switchEn?.[1] || switchAr?.[1] || '');
+    if (switchPlace && switchPlace.length <= 64) {
+      const hit = lookupCityOffline(switchPlace);
+      if (activeWidget === 'map' || hit) {
+        const cityLabel = lang === 'ar' ? (hit?.nameAr || switchPlace) : (hit?.name || switchPlace);
+        return {
+          type: 'tool',
+          tool: 'workspace_map',
+          args: { action: 'fly_to', location: hit?.name || switchPlace },
+          label: `map_fly_${(hit?.name || switchPlace).toLowerCase().replace(/\s+/g, '_')}`,
+          reply: lang === 'ar' ? `تم الانتقال إلى خريطة ${cityLabel} يا سيدي.` : `The map of ${cityLabel} is open, sir.`,
+        };
+      }
+    }
+
+    // Open schematic: "can you open up a schematic of an ESP32 please", "افتح مخطط ESP32"
+    const cleanSchem = stripPoliteTail(s).replace(/^(?:thank\s+you[.\s,]*|thanks[.\s,]*|شكراً[.\s،]*|شكرا[.\s،]*)/iu, '').trim();
+    const schemEn = /^(?:(?:can\s+you\s+|could\s+you\s+|please\s+)?(?:open(?:\s+up)?|show(?:\s+me)?|pull\s+up|display)\s+(?:a\s+|the\s+)?(?:schematic|circuit\s+diagram|pinout)\s+(?:of|for)\s+(?:an?\s+|the\s+)?)(.+)$/i.exec(cleanSchem)
+      || /^(?:(?:open(?:\s+up)?|show(?:\s+me)?)\s+(?:an?\s+|the\s+)?)([a-z0-9_-]{3,24})\s+(?:schematic|pinout)$/i.exec(cleanSchem);
+    const schemAr = /^(?:(?:هل\s+يمكنك\s+|ممكن\s+)?(?:افتح|اعرض|أرني|ارني|فتح)\s+(?:لي\s+)?(?:مخطط(?:\s+إلكتروني|\s+الدائرة)?|داياجرام)\s+(?:لـ\s*|ل)?)(.+)$/u.exec(cleanSchem);
+    const schemQuery = stripPoliteTail(schemEn?.[1] || schemAr?.[1] || '');
+    if (schemQuery && schemQuery.length <= 64) {
+      return {
+        type: 'tool',
+        tool: 'workspace_schematic',
+        args: { action: 'open', query: schemQuery },
+        label: `schematic_${schemQuery.toLowerCase().replace(/\s+/g, '_')}`,
+        reply: lang === 'ar'
+          ? `مخطط ${schemQuery.toUpperCase()} مفتوح في العارض يا سيدي.`
+          : `The ${schemQuery.toUpperCase()} schematic is open in the viewer, sir.`,
+      };
+    }
+
+    // Contextual zoom / layout on active Spatial HUD widget
+    if (activeWidget === 'map' || activeWidget === 'schematic') {
+      const targetTool = activeWidget === 'map' ? 'workspace_map' : 'workspace_schematic';
+      if (/^(?:zoom\s+in|قرب|قرّب|كبر|كبّر|تكبير)$/iu.test(stripPoliteTail(s))) {
+        return { type: 'tool', tool: targetTool, args: { action: 'zoom_in' }, label: `${activeWidget}_zoom_in` };
+      }
+      if (/^(?:zoom\s+out|بعد|بعّد|صغر|صغّر|تصغير)$/iu.test(stripPoliteTail(s))) {
+        return { type: 'tool', tool: targetTool, args: { action: 'zoom_out' }, label: `${activeWidget}_zoom_out` };
+      }
+      if (/^(?:full\s*screen|backdrop\s+mode|ملء\s+الشاشة|شاشة\s+كاملة)$/iu.test(stripPoliteTail(s))) {
+        return { type: 'tool', tool: targetTool, args: { action: 'set_layout', layout: 'backdrop' }, label: `${activeWidget}_backdrop` };
+      }
+      if (/^(?:floating\s+window|window\s+mode|نافذة\s+عائمة|وضع\s+النافذة)$/iu.test(stripPoliteTail(s))) {
+        return { type: 'tool', tool: targetTool, args: { action: 'set_layout', layout: 'floating' }, label: `${activeWidget}_floating` };
+      }
+    }
+  }
+
   return null;
 }
 
@@ -218,6 +375,8 @@ export function createVoiceControl({
   onModeChange = null,
   onOverlay = null,
   onCancel = null,
+  onWake = null,
+  getActiveWidget = null,
   customLexicon = [],
   now = () => Date.now(),
 } = {}) {
@@ -272,9 +431,28 @@ export function createVoiceControl({
         return { handled: true, outcome: 'dropped_hallucination', mode, raw, normalized: '', elapsedMs: now() - t0 };
       }
 
-      // SLEEP mode: ignore all spoken input until explicitly woken (e.g. --talk shortcut or UI toggle).
+      // SLEEP mode: ignore all spoken input EXCEPT explicit wake phrases ("Wake up Jarvis" / "استيقظ يا جارفيس").
       if (mode === VOICE_MODE.SLEEP) {
-        return { handled: true, outcome: 'ignored_sleep', mode, raw, normalized: raw, elapsedMs: now() - t0 };
+        const wakeMatch = parseWakeUtterance(raw, { allowInlineCommand: true });
+        if (!wakeMatch) {
+          return { handled: true, outcome: 'ignored_sleep', mode, raw, normalized: raw, elapsedMs: now() - t0 };
+        }
+        setMode(VOICE_MODE.COMMAND, 'wake_phrase');
+        try { await onWake?.({ lang: wakeMatch.lang, greeting: wakeMatch.greeting, inline: !!wakeMatch.remainder }); } catch {}
+        if (!wakeMatch.remainder) {
+          return {
+            handled: true,
+            outcome: 'woken',
+            mode,
+            lang: wakeMatch.lang,
+            greeting: wakeMatch.greeting,
+            raw,
+            normalized: raw,
+            elapsedMs: now() - t0,
+          };
+        }
+        // Inline command after wake phrase ("Hey Jarvis, show me a map of London") continues directly in COMMAND mode!
+        return this.handleSpoken(wakeMatch.remainder, { area });
       }
 
       // DICTATION mode: never interpret text as commands, except explicit dictation-exit phrases.
@@ -299,11 +477,34 @@ export function createVoiceControl({
         };
       }
 
+      // Bare wake/summon phrase in COMMAND mode ("Okay, wake up Jarvis" / "استيقظ يا جارفيس") -> instant center summon & greeting (< 50 ms)
+      if (!area?.file) {
+        const wakeOnly = parseWakeUtterance(raw, { allowInlineCommand: false });
+        if (wakeOnly) {
+          try { await onWake?.({ lang: wakeOnly.lang, greeting: wakeOnly.greeting, inline: false }); } catch {}
+          return {
+            handled: true,
+            outcome: 'woken',
+            mode,
+            lang: wakeOnly.lang,
+            greeting: wakeOnly.greeting,
+            raw,
+            normalized: raw,
+            elapsedMs: now() - t0,
+          };
+        }
+      }
+
+      // Strip leading wake prefix in COMMAND mode ("Hey Jarvis, show me a map of London" -> "show me a map of London")
+      const strippedWake = parseWakeUtterance(raw, { allowInlineCommand: true });
+      const effectiveRaw = strippedWake?.remainder || raw;
+
       // COMMAND mode: normalize technical terms, try deterministic fast path first (still via Agent Core).
-      const normalized = normalizeTechTerms(raw, customLexicon);
+      const normalized = normalizeTechTerms(effectiveRaw, customLexicon);
       // If user circled a screen area while talking, route to the multimodal agent with the area image.
       if (!area?.file) {
-        const fast = parseFastCommand(normalized) || parseFastCommand(raw);
+        const activeWidget = typeof getActiveWidget === 'function' ? getActiveWidget() : null;
+        const fast = parseFastCommand(normalized, { activeWidget }) || parseFastCommand(effectiveRaw, { activeWidget });
         if (fast) {
           if (fast.type === 'mode') {
             setMode(fast.mode, 'voice_command');
@@ -327,6 +528,7 @@ export function createVoiceControl({
               raw,
               normalized,
               command: fast,
+              reply: fast.reply || null,
               tool: exec.tool,
               result: exec.result,
               error: exec.error,

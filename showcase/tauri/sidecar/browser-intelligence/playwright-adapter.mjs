@@ -53,13 +53,7 @@ export class PlaywrightAdapter {
     return this.context;
   }
 
-  async launch(opts = {}) {
-    if (this.isRunning()) {
-      return { ok: true, alreadyRunning: true, context: this.context };
-    }
-
-    await fs.mkdir(this.userDataDir, { recursive: true });
-
+  launchOptionsFor(opts = {}) {
     const args = [
       '--no-first-run',
       '--no-default-browser-check',
@@ -70,16 +64,21 @@ export class PlaywrightAdapter {
       '--no-sandbox',
       ...(this.launchOptions.args || []),
     ];
-
-    this.closed = false;
-    const launchOpts = {
+    return {
       ...this.launchOptions,
       headless: opts.headless !== false,
       args,
       viewport: opts.viewport || { width: 1280, height: 720 },
     };
+  }
+
+  /** Launch a persistent context into `dir` and register it under `contextId`. */
+  async launchPersistentInto(contextId, dir, opts = {}) {
+    await fs.mkdir(dir, { recursive: true });
+    this.closed = false;
+    let launchOpts = this.launchOptionsFor(opts);
     try {
-      this.context = await chromium.launchPersistentContext(this.userDataDir, launchOpts);
+      this.context = await chromium.launchPersistentContext(dir, launchOpts);
     } catch (error) {
       // Playwright does not ship its browser with the npm package. When Chromium was never
       // downloaded, use a browser already installed on the machine; if that fails too, say
@@ -88,21 +87,35 @@ export class PlaywrightAdapter {
       const system = await findSystemChromium();
       const retry = system ? { ...launchOpts, executablePath: system } : { ...launchOpts, channel: launchOpts.channel || 'chrome' };
       try {
-        this.context = await chromium.launchPersistentContext(this.userDataDir, retry);
+        this.context = await chromium.launchPersistentContext(dir, retry);
       } catch (fallbackError) {
         throw new Error(`Playwright's Chromium is not installed and no system Chromium could start. Run \`npx playwright install chromium\` in ${process.cwd()} or install Chromium/Google Chrome. (${fallbackError.message})`);
       }
     }
-    // Compatibility alias: the persistent context is the only context this adapter owns by default.
+    // Compatibility alias: the context is addressable as `browser` by older callers.
     this.browser = this.context;
-    this.contexts.set('persistent', this.context);
+    this.contexts.set(contextId, this.context);
+    return this.context;
+  }
 
+  async launch(opts = {}) {
+    if (this.isRunning()) {
+      return { ok: true, alreadyRunning: true, context: this.context };
+    }
+    await this.launchPersistentInto('persistent', this.userDataDir, opts);
     return { ok: true, context: this.context };
   }
 
   async newContext(opts = {}) {
-    // A persistent context cannot create another context. Return the persistent one; sessions that
-    // ask for a profile share it (one browser, many isolated pages). The first caller's profile wins.
+    // Ephemeral: an isolated context with its own throwaway profile directory; nothing is shared
+    // with the persistent profile and closing it drops the profile (no orphan data or processes).
+    if (opts.ephemeral) {
+      const dir = opts.userDataDir || await fs.mkdtemp(path.join(os.tmpdir(), 'jarvis-browser-ephemeral-'));
+      const contextId = `ephemeral_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      await this.launchPersistentInto(contextId, dir, opts);
+      return { contextId, context: this.context, ephemeral: true, userDataDir: dir };
+    }
+    // Persistent: one profile, many pages. The first caller's profile wins.
     if (!this.isRunning() && opts.userDataDir) this.userDataDir = opts.userDataDir;
     if (!this.isRunning()) await this.launch({ headless: opts.headless });
     this.contexts.set('persistent', this.context);
@@ -339,6 +352,14 @@ export class PlaywrightAdapter {
     if (!context) return { ok: false, error: 'Context not found' };
     await context.close();
     this.contexts.delete(contextId);
+    for (const [pid, entry] of [...this.pages]) {
+      if (entry.contextId === contextId) this.pages.delete(pid);
+    }
+    if (this.context === context) {
+      this.context = null;
+      this.browser = null;
+      this.closed = true;
+    }
     return { ok: true };
   }
 
@@ -442,14 +463,11 @@ export class PlaywrightAdapter {
 
   async closeAll() {
     for (const [id] of [...this.pages]) await this.closePage(id).catch(() => {});
-    this.contexts.clear();
-    if (this.context) {
-      const context = this.context;
-      this.context = null;
-      this.browser = null;
-      this.closed = true;
-      await context.close().catch(() => {});
-    }
+    // Close every tracked context (persistent + ephemeral) so no browser process is orphaned.
+    for (const [cid] of [...this.contexts]) await this.closeContext(cid);
+    this.context = null;
+    this.browser = null;
+    this.closed = true;
     return { ok: true };
   }
 

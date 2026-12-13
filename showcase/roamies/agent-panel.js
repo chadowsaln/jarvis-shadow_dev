@@ -8,40 +8,36 @@
 (() => {
   const R = window.Roamie;
   const css = `
-.rp { --s: 2px; --ease: cubic-bezier(.2, .8, .2, 1);
-  --notch: polygon(
-    calc(var(--s) * 2) 0, calc(100% - var(--s) * 2) 0, calc(100% - var(--s) * 2) var(--s), calc(100% - var(--s)) var(--s),
-    calc(100% - var(--s)) calc(var(--s) * 2), 100% calc(var(--s) * 2), 100% calc(100% - var(--s) * 2),
-    calc(100% - var(--s)) calc(100% - var(--s) * 2), calc(100% - var(--s)) calc(100% - var(--s)),
-    calc(100% - var(--s) * 2) calc(100% - var(--s)), calc(100% - var(--s) * 2) 100%, calc(var(--s) * 2) 100%,
-    calc(var(--s) * 2) calc(100% - var(--s)), var(--s) calc(100% - var(--s)), var(--s) calc(100% - var(--s) * 2),
-    0 calc(100% - var(--s) * 2), 0 calc(var(--s) * 2), var(--s) calc(var(--s) * 2), var(--s) var(--s), calc(var(--s) * 2) var(--s));
+.rp { --ease: cubic-bezier(.2, .8, .2, 1);
   position: fixed; z-index: 5; width: 380px; display: flex; flex-direction: column;
-  background: var(--line-hot); clip-path: var(--notch); padding: 2px; box-sizing: border-box;
-  font: 400 12.5px/1.6 "Martian Mono", ui-monospace, Menlo, monospace; color: var(--ink);
-  filter: drop-shadow(0 0 10px rgba(var(--accent-rgb, 120, 255, 226), .18)) drop-shadow(0 8px 22px rgba(0, 0, 0, .45));
+  background: var(--glass, rgba(5, 18, 20, .94)); color: var(--ink); border-radius: 14px; padding: 0; box-sizing: border-box;
+  border: 1px solid var(--edge, rgba(var(--accent-rgb, 120, 255, 226), .35));
+  backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
+  box-shadow: 0 0 20px rgba(var(--accent-rgb, 120, 255, 226), .12), 0 8px 24px rgba(0, 0, 0, .45);
+  font: 400 12.5px/1.6 "Tajawal", system-ui, sans-serif; color: var(--ink);
   opacity: 0; transform: translateX(-8px) scale(.98); transform-origin: top left;
   transition: opacity .16s var(--ease), transform .16s var(--ease); pointer-events: auto; cursor: default; }
 .rp.on { opacity: 1; transform: none; }
-.rp-in { background: var(--glass, rgba(5, 18, 20, .97)); color: var(--ink); clip-path: var(--notch); display: flex; flex-direction: column; min-height: 0; flex: 1; }
+.rp-in { background: var(--glass, rgba(5, 18, 20, .97)); color: var(--ink); display: flex; flex-direction: column; min-height: 0; flex: 1;
+  border-radius: 12px; border: 1px solid var(--edge, rgba(var(--accent-rgb, 120, 255, 226), .25)); }
 .rp-head { display: flex; align-items: center; gap: 8px; padding: 9px 8px 8px 14px; border-bottom: 1px solid var(--line); cursor: grab; touch-action: none; user-select: none; }
 .rp.drag .rp-head { cursor: grabbing; }
 .rp.drag { transition: none; }
-.rp-dot { width: 6px; height: 6px; background: var(--accent); box-shadow: 0 0 6px var(--accent); flex: none; }
-.rp.busy .rp-dot { animation: rp-blink .9s steps(2, jump-none) infinite; }
+.rp-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 8px var(--accent); flex: none; }
+.rp.busy .rp-dot { animation: rp-blink 1.2s ease-in-out infinite; }
 .rp-status { flex: 1; font-size: 11px; line-height: 1.3; letter-spacing: .04em; text-transform: uppercase; color: var(--ink-3);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.rp-x { all: unset; width: 26px; height: 26px; display: grid; place-items: center; color: var(--ink-3); cursor: pointer; flex: none; }
+.rp-x { all: unset; width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; color: var(--ink-3); cursor: pointer; flex: none; }
 .rp-x:hover { color: var(--ink); background: var(--panel-hi); }
 .rp-x:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .rp-body { overflow-y: auto; overflow-x: hidden; overflow-wrap: anywhere; min-width: 0; padding: 12px 16px 14px; min-height: 0; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--line-hi) transparent; }
 .rp-body > :first-child { margin-top: 0; }
 .rp-body p { margin: 0 0 8px; }
 .rp-body p.lead { font-weight: 600; font-size: 13.5px; line-height: 1.5; color: var(--ink); margin-bottom: 10px; }
-.rp-body h4 { margin: 12px 0 6px; font: 600 11px/1.3 "Martian Mono", ui-monospace, monospace; letter-spacing: .04em; text-transform: uppercase; color: var(--accent); }
+.rp-body h4 { margin: 12px 0 6px; font: 600 11px/1.3 "Tajawal", system-ui, sans-serif; letter-spacing: .04em; text-transform: uppercase; color: var(--accent); }
 .rp-body ul, .rp-body ol { margin: 0 0 8px; padding: 0; list-style: none; }
 .rp-body li { position: relative; padding-left: 16px; margin: 0 0 6px; color: var(--ink-2); }
-.rp-body ul > li::before { content: ""; position: absolute; left: 2px; top: .62em; width: 5px; height: 5px; background: var(--accent); }
+.rp-body ul > li::before { content: ""; position: absolute; left: 2px; top: .62em; width: 5px; height: 5px; background: var(--accent); border-radius: 50%; }
 .rp-body ol { counter-reset: n; }
 .rp-body ol > li { counter-increment: n; padding-left: 22px; }
 .rp-body ol > li::before { content: counter(n) "."; position: absolute; left: 0; color: var(--accent); }
@@ -64,9 +60,14 @@
 .rp-body th, .rp-body td { text-align: left; padding: 5px 9px; border-bottom: 1px solid var(--line); vertical-align: top; color: var(--ink-2); }
 .rp-body th { color: var(--ink); font-weight: 600; border-bottom-color: var(--line-hi); }
 .rp-src { margin: 10px 0 0; padding-top: 9px; border-top: 1px solid var(--line); font-size: 11px; line-height: 1.5; color: var(--ink-3); }
-.rp-caret { display: inline-block; width: 7px; height: 1.05em; vertical-align: -0.15em; background: var(--accent); margin-left: 2px; animation: rp-blink .9s steps(2, jump-none) infinite; }
+.rp-caret { display: inline-block; width: 7px; height: 1.05em; vertical-align: -0.15em; background: var(--accent); margin-left: 2px; border-radius: 2px; animation: rp-blink 1.2s ease-in-out infinite; }
 @keyframes rp-blink { 50% { opacity: .25; } }
 @media (prefers-reduced-motion: reduce) { .rp { transform: none; transition: opacity .1s linear; } .rp.busy .rp-dot, .rp-caret { animation: none; } }
+@media (forced-colors: active) {
+  .rp, .rp-in { border: 1px solid CanvasText; border-radius: 0; }
+  .rp-dot { background: CanvasText; box-shadow: none; border-radius: 0; }
+  .rp-x { border: 1px solid ButtonText; border-radius: 0; }
+}
 `;
   const style = document.createElement('style');
   style.textContent = css;

@@ -358,18 +358,33 @@
     add({ z: 9, p: 1, box: [x - 50, y - 50, 100, 100], draw(b, l, t) { const u = (t - this.born) / (big ? 0.45 : 0.35); if (u >= 1) { this.alive = false; return; } const r = rr + u * (big ? 30 : 14); l.save(); l.globalAlpha *= 1 - u; l.strokeStyle = u < 0.3 ? HOT : ACC; l.lineWidth = 2; l.beginPath(); l.arc(x, y, r, 0, Math.PI * 2); l.stroke(); l.restore(); }, live: () => true });
   }
 
-  // ---------------------------------------------------------------- names: pixel tags on the calmest free spot
-  // A solid teal tag with a hard drop shadow; it lands in three pixel steps. Names, step numbers and buttons share it.
+  // ---------------------------------------------------------------- names: luminous vector tags on the calmest free spot
+  // A crisp accent tag with soft luminous glow; it lands with a smooth cubic ease-out. Names, step numbers and buttons share it.
   const CHIP = (k = 1) => `700 ${11 * k}px ${MONO}`;
   const pillSize = (s) => [Math.round(textW(s, CHIP()) + 22), 23];
   function chip(b, x, y, w, h, str, age, o = {}) {
     const k = o.k || 1, cx = x + w / 2, cy = y + h / 2 + 0.5, type = (age - 0.08) / (0.12 + String(str).length * 0.025), fill = o.color || ACC;
-    const u = clamp(age / 0.2, 0, 1), drop = reduced() ? 0 : Math.round((1 - u) * 3) * 3;
+    const u = clamp(age / 0.22, 0, 1), drop = reduced() ? 0 : Math.pow(1 - u, 3) * 9;
+    const radius = Math.min(h / 2, 8);
+    const shape = roundRectPath(x, y, w, h, radius);
     b.save(); b.translate(0, -drop);
-    if (o.down) b.translate(0, 2);
-    b.fillStyle = mixHex(fill, '#000000', 0.62); b.fill(steppedPath(x, y + (o.down ? 1 : 3), w, h, P));
-    b.fillStyle = o.hover ? mixHex(fill, '#ffffff', 0.3) : fill; b.fill(steppedPath(x, y, w, h, P));
-    b.fillStyle = 'rgba(255,255,255,0.55)'; b.fillRect(x + P, y + 1, w - 2 * P, 1.5); b.fillStyle = 'rgba(3,39,34,0.25)'; b.fillRect(x + P, y + h - 2.5, w - 2 * P, 1.5);
+    if (o.down) b.translate(0, 1.5);
+    b.save();
+    b.shadowColor = rgba(fill, o.hover ? 0.55 : 0.38);
+    b.shadowBlur = o.down ? 6 : 12;
+    b.shadowOffsetY = o.down ? 1 : 3;
+    b.fillStyle = o.hover ? mixHex(fill, '#ffffff', 0.25) : fill;
+    b.fill(shape);
+    b.restore();
+    b.save();
+    b.strokeStyle = 'rgba(255,255,255,0.45)';
+    b.lineWidth = 1;
+    b.lineCap = 'round';
+    b.beginPath();
+    b.moveTo(x + radius, y + 1.1);
+    b.lineTo(x + w - radius, y + 1.1);
+    b.stroke();
+    b.restore();
     typed(b, str, cx, cy, CHIP(k), INKDARK, type, { anchor: 'middle', baseline: 'middle', land: false });
     b.restore();
   }
@@ -425,8 +440,22 @@
       b.save(); b.globalAlpha *= 1 - out; b.translate(0, (1 - back(u)) * 10);
       chrome(b, bx, by, w, h);
       const cx = bx + 16, cy = by + 14;
-      if (o.spin) for (let k = 0; k < 8; k++) { const a = (k / 8) * Math.PI * 2, on = (Math.floor(t * 10) - k + 8) % 8 < 3; b.fillStyle = on ? ACC : DEEP; b.fillRect(Math.round(cx + Math.cos(a) * 6) - 1.5, Math.round(cy + Math.sin(a) * 6) - 1.5, 3, 3); }
-      else { b.fillStyle = ACC; [[-5, 0], [-2, 3], [1, 0], [4, -3], [7, -6]].forEach(([dx, dy]) => b.fillRect(cx + dx - 1.5, cy + dy - 1.5, 3, 3)); }
+      if (o.spin) {
+        const a0 = reduced() ? -Math.PI / 2 : t * 5.2;
+        b.save();
+        b.strokeStyle = rgba(ACC, 0.22); b.lineWidth = 1.8;
+        b.beginPath(); b.arc(cx, cy, 5.5, 0, Math.PI * 2); b.stroke();
+        b.shadowColor = rgba(ACC, 0.75); b.shadowBlur = 6;
+        b.strokeStyle = HOT; b.lineCap = 'round';
+        b.beginPath(); b.arc(cx, cy, 5.5, a0, a0 + Math.PI * 1.25); b.stroke();
+        b.restore();
+      } else {
+        b.save();
+        b.shadowColor = rgba(ACC, 0.65); b.shadowBlur = 5;
+        b.strokeStyle = ACC; b.lineWidth = 2; b.lineCap = 'round'; b.lineJoin = 'round';
+        b.beginPath(); b.moveTo(cx - 4.5, cy + 0.5); b.lineTo(cx - 1.2, cy + 3.8); b.lineTo(cx + 5.5, cy - 3.5); b.stroke();
+        b.restore();
+      }
       typed(b, ellipsize(str, w - 44, `600 11px ${MONO}`), bx + 32, by + 18, `600 11px ${MONO}`, TEXT, (t - this.born) / 0.4);
       if (subText) typed(b, subText, bx + 32, by + 36, `400 11px ${MONO}`, DIM, (t - this.born - 0.2) / 0.6);
       b.restore();
@@ -754,7 +783,7 @@
     for (const s of list) {
       const nw = textW(s.name, SMALL) + 26;
       if (cx + nw > x + w) break;
-      if (s.img?.complete && s.img.naturalWidth) c.drawImage(s.img, cx, y - 10, 12, 12); else { c.fillStyle = MID; c.fillRect(cx + 3, y - 7, 6, 6); }
+      if (s.img?.complete && s.img.naturalWidth) c.drawImage(s.img, cx, y - 10, 12, 12); else { c.fillStyle = MID; c.beginPath(); c.arc(cx + 6, y - 4, 3, 0, Math.PI * 2); c.fill(); }
       typed(c, s.name, cx + 16, y, SMALL, DIM, t / 0.4);
       hits.push({ rect: [cx - 2, y - 13, nw, 18], kind: 'link', url: s.url });
       cx += nw;

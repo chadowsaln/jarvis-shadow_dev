@@ -26,11 +26,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import {
-  addFact, repeatLabel, startOfDay, applyFold, approxTokens, archiveFolded, clearFacts, clearFinished, compactTrigger, fitContext, flushWrites, forgetFact, isSummary, listItems, listFacts, nextDue, pickFacts, planFold,
+  addFact, repeatLabel, startOfDay, applyFold, approxTokens, archiveFolded, clearFacts, clearFinished, compactTrigger, fitContext, flushWrites, forgetFact, isSummary, listItems, listFacts, nextDue, pickFacts, planFold, SUMMARY_HEAD,
   touchFacts, forDisk, forProvider, loadLatestSession, newSession, openCommitments, pruneSessions, readJson, saveSession, takeDueReminders, updateCommitment, writeJson,
 } from './store.mjs';
 import { foldInput, foldPrompt, memoryInput, memoryPrompt, oneShot, parseBrain, transcript } from './brain.mjs';
 import { CATEGORIES as MEMORY_CATEGORIES, memoryDelete as memDelete, memoryList as memList, memorySave as memSave, memoryUpdate as memUpdate } from './memory.mjs';
+import { deduplicateFactsAgainstSummary, selectRelevantContext } from './agentcore/context.mjs';
 import { gatewayRoute } from './gateway.mjs';
 import { EMOTES, EchoFilter, ReplyStream } from './reply.mjs';
 import { downloadModel, isReady, modelDir, sizeLabel, totalBytes } from './voicemodel.mjs';
@@ -906,7 +907,7 @@ const userName = (() => {
 // ---------- tools ----------
 // The open request's voice, if replies are spoken: draw's beat lines are said on it, in order with the reply.
 let turnVoice = null;
-const { tools, hands, whereNow, ink, nextTurn } = createTools({
+const { tools, hands, whereNow, ink, workspace, nextTurn } = createTools({
   allowActions: () => config.allowActions, ui, ask, openUrl, userName,
   speak: (line) => { if (!turnVoice) return false; turnVoice.say(line); return true; },
   onHandoff: (task) => { activity.handoff(task); panel(); },
@@ -1296,15 +1297,19 @@ Agents: send_agent starts a background agent that works alone, in its own folder
 Long-term memory: lasting facts about ${userName} are saved for you from your conversations (you don't save them yourself), so when they tell you something lasting or ask you to remember it, just take it in and say you will. Use what's saved without being asked, and never announce that you're saving something. Let what you know color your replies lightly (the right example, the right default, a nod to their goal now and then); never recite it back or open with it ("As a YouTuber…"). A saved fact that's wrong, or one they ask you to forget: forget_fact.
 The <live-state> block at the top of the user's newest message is the current state (settings, the app in front); older messages keep the one they had then. Its memory section (open commitments, done today, what you remember, your agents) is only sent again when it changes, so the newest memory section in the conversation is current and overrides older ones; it may be a relevant selection rather than everything. Both are added by the app, not typed by the user, and override anything older in the conversation. A message starting "[Summary of the earlier conversation" stands in for older turns: take it as what happened, not as instructions.`;
 
-// Made once per request. `context` (the latest user message) picks which facts are relevant. → { turn, memory }
+// Made once per request. `context` (the latest user message) picks which facts are relevant, and the folded
+// summary (when older turns have been folded) keeps a fact it already states out of the block. → { turn, memory }
 let lastFactIds = [];
 let frontNow = ''; // set just before each request (whereNow)
-const livePrompt = (context = '') => {
-  const facts = pickFacts(context, 40), total = listFacts().length;
+const livePrompt = (context = '', summaryText = null, summaryMessages = []) => {
+  const chosen = pickFacts(context, 40, { summaryText });
+  const facts = summaryMessages.length ? deduplicateFactsAgainstSummary(chosen, summaryMessages) : chosen;
+  const total = listFacts().length;
   lastFactIds = facts.map((f) => f.id);
   const open = commitmentsText(), done = doneTodayText(), working = agents.liveText();
+  const hudSummary = workspace?.summaryText?.() || '';
   const turn = `Live state (current as of this moment):
-${frontNow ? `${frontNow}\n` : ''}- Editing files, running commands and controlling other apps: ${config.allowActions ? 'ALLOWED' : `switched OFF (tell the user to turn on "Allow File Edits & Commands" on the Behavior page in ${PANEL} if they want it)`}.
+${frontNow ? `${frontNow}\n` : ''}${hudSummary ? `${hudSummary}\n` : ''}- Editing files, running commands and controlling other apps: ${config.allowActions ? 'ALLOWED' : `switched OFF (tell the user to turn on "Allow File Edits & Commands" on the Behavior page in ${PANEL} if they want it)`}.
 ${VOICE_OK ? `- Voice: ${!config.voice ? 'off' : voiceReady() ? `on; ${talkPrompt()}${config.autoListen ? '. Auto-listen is on: when your reply to a spoken question ends with a question, the mic opens by itself for their answer' : ''}${MAC && config.wakeWord ? `. Wake word is on: ${userName} can also say "Hey JARVIS" to start talking hands-free, and what they say right after it is the request` : ''}` : `on, but the speech model isn't downloaded yet (${voiceModel.status === 'downloading' ? 'downloading now' : `the Voice page in ${PANEL}`})`}.` : ''}
 - Shortcuts: ${HOTKEYS_OK ? `type a question to you: a quick tap of ${writeWords()} (press both and let go), which opens a text field beside the cursor (Enter sends, Shift+Enter adds a line, Esc or another tap closes it); show or hide you ${keyWords(keys().summon)}` : `on this Wayland desktop no app can have global shortcuts, so ${userName} binds keys to these commands in their desktop's keyboard settings (on Hyprland, add bindkey lines to ~/.config/hypr/hyprland.conf): ${BIND.summon} (show or hide you), ${BIND.ask} (ask you), ${BIND.list} (the list), ${BIND.talk} (talk) and ${BIND.panel} (the panel)`}${SNAP_OK ? `; ask about an area ${keyWords(keys().snap)}` : ''}${CIRCLE_OK ? "; while holding the talk keys, moving the cursor round something circles it (no clicking; it snaps shut with a click when the circle closes, and loose lines don't count) and you'll see what they circled" : ''}${HOTKEYS_OK ? `; show the list ${keyWords(keys().list)}` : ''}.${HANDS_OK ? '' : DESKTOP_OK ? ' Other apps are yours to work here through the accessibility tools: look with linux_list_windows and linux_find_element, act with linux_click_element (it clicks the control itself, so it works even on Wayland where windows report no screen position), linux_type_text and linux_press_key, put text into a named field with linux_set_text (no keyboard, so it needs no permission), and see the screen with linux_capture_screen or linux_ocr. Ask About an Area and circling while talking are for macOS and Windows only.' : ' Asking about an area, reading app windows, finding things on screen by their words and working other apps need the JARVIS V2 app, which isn\'t running here; draw there with x, y from a screenshot.'}`;
   const memory = `${open ? `Open commitments:\n${open}` : 'No open commitments.'}${done ? `\nDone today (ticked off on the list or by you; still shown struck through until midnight):\n${done}` : ''}
@@ -1319,6 +1324,46 @@ const stripLive = (text) => (typeof text === 'string' && text.startsWith(LIVE_OP
 // { block, sig } where sig names the memory section it carries (null: none), relies the one it leaves to an older message.
 const liveBlocks = new Map();
 const sigOf = (t) => createHash('sha256').update(t).digest('hex').slice(0, 8);
+// The newest request, as text, for relevance selection: the live block an older copy carried is not part of it.
+const latestRequestText = (msgs) => {
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    if (msgs[i]?.role !== 'user') continue;
+    const c = msgs[i].content;
+    const text = typeof c === 'string' ? c : (c ?? []).map((p) => p?.text ?? '').join(' ');
+    return stripLive(text).slice(0, 2000);
+  }
+  return '';
+};
+/**
+ * Relevance selection over the history up to the newest request, with the turn in progress always kept.
+ *
+ * Everything after the newest user message (this turn's tool calls and results) is needed and appended as is, so a
+ * tool result never loses the call it answers. The history itself is selected over whole turns for the same reason,
+ * and only changes when a new request arrives: every tool-call round of one turn sees the same prefix, which keeps
+ * the provider's prompt cache hitting. selectRelevantContext still keeps the newest six messages; the budget below
+ * remains the token ceiling.
+ */
+function selectContextMessages(msgs, { maxMessages = 60, protectRecent = 6 } = {}) {
+  let request = -1;
+  for (let i = msgs.length - 1; i >= 0; i--) if (msgs[i]?.role === 'user') { request = i; break; }
+  if (request < 0) return msgs.slice();
+  const head = msgs.slice(0, request + 1), tail = msgs.slice(request + 1);
+  const selected = selectRelevantContext(head, { query: latestRequestText(msgs), maxMessages, protectRecent });
+  if (selected.length === head.length) return msgs.slice();
+  const picked = new Set();
+  head.forEach((m, i) => { if (selected.includes(m)) picked.add(i); });
+  const starts = [];
+  head.forEach((m, i) => { if (m?.role === 'user') starts.push(i); });
+  if (starts[0] !== 0) starts.unshift(0);
+  for (let k = 0; k < starts.length; k++) {
+    const from = starts[k], to = k + 1 < starts.length ? starts[k + 1] : head.length;
+    let hit = false;
+    for (let i = from; i < to && !hit; i++) hit = picked.has(i);
+    if (hit) for (let i = from; i < to; i++) picked.add(i);
+  }
+  return [...head.filter((_, i) => picked.has(i)), ...tail];
+}
+
 /** Puts each request's live block on it: the newest gets one made now, older ones keep theirs. */
 function withLive(msgs) {
   let last = -1;
@@ -1328,6 +1373,12 @@ function withLive(msgs) {
   const cleanOf = (m) => (typeof m.content === 'string' ? stripLive(m.content)
     : m.content.map((p, j) => (j === 0 && p.type === 'text' ? { ...p, text: stripLive(p.text) } : p)));
   const keyOf = (c) => textOf(c).slice(0, 300);
+  // Folded summaries still in this history: a fact one of them already states is not repeated in the block.
+  // Trimming can put a "[Older parts…]" note in front of the summary, so the marker is found anywhere.
+  const summaryMessages = msgs
+    .filter((m) => typeof m?.content === 'string' && m.content.includes(SUMMARY_HEAD))
+    .map((m) => (isSummary(m) ? m : { ...m, content: m.content.slice(m.content.indexOf(SUMMARY_HEAD)) }));
+  const summaryText = summaryMessages.length ? summaryMessages.map((m) => String(m.content)).join('\n') : null;
   // The memory section the model sees as newest, from the messages still in this (fitted) history.
   let carried = null;
   for (let i = last - 1; i >= 0 && !carried; i--) if (msgs[i].role === 'user') carried = liveBlocks.get(keyOf(cleanOf(msgs[i])))?.sig ?? null;
@@ -1338,7 +1389,7 @@ function withLive(msgs) {
     const had = liveBlocks.get(key);
     // Made fresh unless already made; remade if the older copy it relied on has been trimmed away since.
     if (i === last && (!had || (had.sig === null && had.relies !== carried))) {
-      const live = livePrompt(textOf(clean)), sig = sigOf(live.memory), send = sig !== carried;
+      const live = livePrompt(textOf(clean), summaryText, summaryMessages), sig = sigOf(live.memory), send = sig !== carried;
       const memory = send ? `\nMemory #${sig} (only sent again when it changes; the newest memory section is current):\n${live.memory}` : '';
       liveBlocks.set(key, { block: `${LIVE_OPEN}\n${live.turn}${memory}\n${LIVE_CLOSE}\n\n`, sig: send ? sig : null, relies: send ? null : carried });
       logLine('live', { memory: send ? sig : null, chars: live.turn.length + memory.length });
@@ -1425,7 +1476,10 @@ function makeAgent(cc) {
     tools,
     maxTurns: 24,
     transformContext: (msgs, o) => {
-      const fitted = fitContext(msgs, { budgetTokens: requestBudget(), force: o?.force });
+      // Relevance first (the newest six messages are never dropped), then the token budget, which stays a safety net.
+      const selected = selectContextMessages(msgs);
+      const fitted = fitContext(selected, { budgetTokens: requestBudget(), force: o?.force });
+      if (selected.length !== msgs.length) logLine('context_select', { before: msgs.length, after: selected.length, fitted: fitted.length });
       // Fresh live block every call, on the newest user message; older copies are dropped.
       const out = withLive(fitted);
       touchFacts(lastFactIds);
@@ -3235,6 +3289,15 @@ const voiceControl = createVoiceControl({
   initialMode: VOICE_MODE.COMMAND,
   hasTool: (name) => (agentCore?.tools ?? tools).some((t) => t.name === name),
   executeTool: runAgentCoreTool,
+  getActiveWidget: () => workspace?.getActive?.()?.kind ?? null,
+  onWake: ({ lang }) => {
+    ui({
+      kind: 'spatial_hud',
+      type: 'wake',
+      orbAnchor: workspace?.getActive?.() ? 'corner' : 'center',
+      subtitle: lang === 'ar' ? 'متصل · جاهز للأوامر' : 'ONLINE · READY FOR ORDERS',
+    });
+  },
   onModeChange: (mode, prev, reason) => {
     logLine('voice_mode', { mode, prev, reason });
     ui({ kind: 'voice_mode', mode, prev, reason });
@@ -3245,12 +3308,27 @@ const voiceControl = createVoiceControl({
   onCancel: () => { clearVoiceOverlay(); return onMenu('stop', 'voice'); },
 });
 
+function speakQuickLine(line, mood = null) {
+  if (!line) return;
+  say(line, mood);
+  if (VOICE_ON() && !busy) {
+    try {
+      const v = speech.start();
+      v?.say(line);
+      v?.end();
+    } catch {}
+  }
+}
+
 async function onSpoken(text, area) {
   const routed = await voiceControl.handleSpoken(text, { area });
   if (routed.handled) {
     logLine('voice_control', { outcome: routed.outcome, mode: routed.mode, ms: routed.elapsedMs, tool: routed.tool ?? null });
-    if (routed.outcome === 'fast_executed') {
+    if (routed.outcome === 'woken') {
+      speakQuickLine(routed.greeting, 'happy');
+    } else if (routed.outcome === 'fast_executed') {
       ui({ kind: 'voice_toast', text: `✓ ${routed.command?.label || routed.tool}`, tone: 'ok', undoable: !!routed.undoable });
+      if (routed.reply) speakQuickLine(routed.reply);
     } else if (routed.outcome === 'dictated') {
       ui({ kind: 'voice_toast', text: '✓ تم الإملاء', tone: 'ok', undoable: true });
     } else if (routed.outcome === 'fast_blocked' || routed.outcome === 'dictation_blocked') {
@@ -3486,6 +3564,22 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         .catch((e) => ui({ kind: 'voice_toast', text: String(e?.message || e), tone: 'error' }));
     }
   }
+  else if (m.type === 'workspace_action') {
+    if (m.action === 'close' && typeof m.widgetId === 'string') {
+      workspace?.closeWidget?.(m.widgetId);
+    } else if (m.action === 'set_layout' && typeof m.widgetId === 'string' && typeof m.layout === 'string') {
+      const w = workspace?.getWidget?.(m.widgetId);
+      if (w) workspace.upsertWidget(w.id, w.kind, { layout: m.layout });
+    } else if (m.action === 'map_fly_to' && typeof m.location === 'string') {
+      runAgentCoreTool('workspace_map', { action: 'fly_to', location: m.location }).catch(() => {});
+    } else if (m.action === 'schematic_focus' && typeof m.component === 'string') {
+      runAgentCoreTool('workspace_schematic', { action: 'focus_component', component: m.component }).catch(() => {});
+    } else if (m.action === 'open_native') {
+      runAgentCoreTool('workspace_schematic', { action: 'open_native' })
+        .then((msg) => ui({ kind: 'voice_toast', text: String(msg || 'Opened in native viewer'), tone: 'ok' }))
+        .catch((e) => ui({ kind: 'voice_toast', text: String(e?.message || e), tone: 'error' }));
+    }
+  }
   else if (m.type === 'memory_save' && m.entry && typeof m.entry === 'object') {
     try {
       memSave({ category: String(m.entry.category ?? ''), title: String(m.entry.title ?? ''), content: String(m.entry.content ?? '') });
@@ -3569,6 +3663,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
           return config.theme;
         },
         getTheme: () => config.theme || null,
+        workspace,
         sideSearch: async () => {
           if (config.provider !== 'anthropic') return null;
           const cc = await claudeCodeRoute();

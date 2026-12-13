@@ -13,6 +13,9 @@ const ALLOWLIST_BASE = [
   'plan_steps', 'set_appearance',
   // A read-only hardening plan for the network and the system: it runs no command, so a call can offer it too.
   'security_harden_plan',
+  // Spatial HUD floating workspace tools (tactical map, schematic/datasheet viewer, and layout/orb docking):
+  // own transparent overlay windows only, safe in Live Call with NON_BLOCKING execution.
+  'workspace_map', 'workspace_schematic', 'workspace_control',
 ];
 const DESKTOP = [
   'desktop_click', 'desktop_drag', 'desktop_scroll', 'desktop_type', 'desktop_key',

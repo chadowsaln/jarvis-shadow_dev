@@ -1,6 +1,7 @@
 // Desktop verification: every condition is checked for real. A condition the service cannot check
 // fails closed with a reason; nothing reports ok just because it was asked (the old always-ok stub
-// success path is gone).
+// success path is gone). The post-action helpers at the end go further: they compare the element
+// before and after an action, so a click that did nothing is reported as doing nothing.
 import fs from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
@@ -162,3 +163,155 @@ class DesktopVerificationService {
 
 export function createDesktopVerification(ctx) { return new DesktopVerificationService(ctx); }
 export { DesktopVerificationService };
+
+// ---------- post-action verification (Desired Tech #2: honest failure) ----------
+// An action that "ran" is not an action that worked. These helpers look at the element again and
+// report what actually changed; when nothing changed they say so, once retried, and never return
+// ok just because the action was asked for.
+
+const stateName = (s) => String(s).replace(/^STATE_/, '').toUpperCase();
+
+const elementText = (el) => {
+  if (!el) return '';
+  return [el.value, el.name, el.description]
+    .filter((v) => typeof v === 'string' && v !== '')
+    .join('\n');
+};
+
+/** What the element looked like at one moment: states, value and the text a person would read. */
+function snapshotOf(el) {
+  if (!el) return { found: false, states: [], value: null, text: '' };
+  return {
+    found: true,
+    path: el.path,
+    role: el.role,
+    name: el.name,
+    states: (el.states || []).map(stateName),
+    value: el.value ?? null,
+    text: elementText(el),
+  };
+}
+
+const signatureOf = (snap) => JSON.stringify([snap?.found, snap?.states, snap?.value, snap?.text]);
+
+const matchesExpected = (value, expected) => (expected instanceof RegExp
+  ? expected.test(String(value ?? ''))
+  : String(value ?? '').includes(String(expected)));
+
+function expectationHolds(after, expectState, expectText) {
+  if (!after?.found) return false;
+  if (expectState) {
+    const wanted = stateName(expectState);
+    if (!after.states.some((s) => s === wanted)) return false;
+  }
+  if (expectText) {
+    if (!matchesExpected(after.text, expectText)) return false;
+  }
+  return true;
+}
+
+/**
+ * verifyElementAction({ driver, query, actionFn, expectState, expectText, maxRetries = 1 })
+ *  - takes a snapshot of the element the query names, runs the action, reads the element again;
+ *  - with expectState/expectText the new snapshot must hold them, without them it must differ
+ *    (states, value or text) from the snapshot taken before;
+ *  - when it did not change, the action is tried once more (maxRetries) and the element read again;
+ *  - returns { ok, verified, retried, error, before, after, attempts }. A failure is a real failure:
+ *    an action that produced no change is never reported as ok. An action that itself threw (a
+ *    refused portal prompt, a dead bus) is not retried blindly; its own reason is passed through.
+ */
+export async function verifyElementAction({ driver, query, actionFn, expectState, expectText, maxRetries = 1, label = 'action' } = {}) {
+  if (typeof actionFn !== 'function') throw new Error('verifyElementAction needs an action function.');
+  const canRead = Boolean(driver && typeof driver.findElement === 'function');
+  const read = async () => {
+    if (!canRead || !query) return null;
+    try { return snapshotOf(await driver.findElement(query)); } catch { return snapshotOf(null); }
+  };
+  if (!query) {
+    return { ok: false, verified: false, retried: false, error: 'no_query', reason: `The ${label} ran, but no element was named, so it cannot be verified.`, before: null, after: null, attempts: 0 };
+  }
+  const before = await read();
+  const needsChange = !expectState && !expectText;
+  const check = (after) => (needsChange ? signatureOf(after) !== signatureOf(before) : expectationHolds(after, expectState, expectText));
+  const retries = Number.isFinite(Number(maxRetries)) ? Math.max(0, Math.trunc(Number(maxRetries))) : 0;
+  let after = before;
+  let retriesUsed = 0;
+  for (;;) {
+    try {
+      await actionFn();
+    } catch (e) {
+      return {
+        ok: false, verified: false, retried: retriesUsed > 0, error: 'action_failed',
+        reason: String(e?.message || e), before, after: before, attempts: retriesUsed + 1,
+      };
+    }
+    after = await read();
+    if (check(after)) {
+      return { ok: true, verified: true, retried: retriesUsed > 0, error: null, before, after, attempts: retriesUsed + 1 };
+    }
+    if (retriesUsed >= retries) break;
+    retriesUsed++;
+    await new Promise((r) => setTimeout(r, 120));
+  }
+  const what = !after?.found
+    ? 'the element is no longer there'
+    : expectState
+      ? `it never reached the state ${stateName(expectState)}`
+      : expectText
+        ? `the expected text never appeared`
+        : 'it stayed exactly as it was (states, value and text unchanged)';
+  return {
+    ok: false, verified: false, retried: retriesUsed > 0, error: 'post_action_verification_failed',
+    reason: `The ${label} ran${retriesUsed ? ` ${retriesUsed + 1} times` : ''}, but ${what}. Nothing was verified, so this is not a success.`,
+    before, after, attempts: retriesUsed + 1,
+  };
+}
+
+/**
+ * verifyFocusBeforeSetText({ driver, query, text, setTextFn })
+ *  - finds the field first: a field that is not there is refused, not typed into;
+ *  - checks it reports focus (or can take it) before writing, so the write lands on the target;
+ *  - writes through setTextFn and reads the field back: the text must actually be there.
+ *  - returns { ok, verified, error, before, after, how } and never claims a write that did not stick.
+ */
+export async function verifyFocusBeforeSetText({ driver, query, text, setTextFn } = {}) {
+  if (!driver || typeof driver.findElement !== 'function') throw new Error('verifyFocusBeforeSetText needs an AT-SPI driver.');
+  if (typeof setTextFn !== 'function') throw new Error('verifyFocusBeforeSetText needs a function that writes the text.');
+  const before = snapshotOf(await driver.findElement(query));
+  if (!before.found) {
+    return { ok: false, verified: false, error: 'target_not_found', reason: 'No matching field was found, so nothing was written.', before, after: before };
+  }
+  let focused = before.states.some((s) => s.includes('FOCUSED'));
+  if (!focused && typeof driver.setFocus === 'function' && before.path) {
+    try {
+      const target = await driver.findElement(query);
+      focused = await driver.setFocus(before.path, target?.busName);
+    } catch { focused = false; }
+  }
+  // A control that reports no states at all cannot be asked; one that reports states but no focus
+  // and will not take it is refused rather than guessed at.
+  if (!focused && before.states.length) {
+    return { ok: false, verified: false, error: 'target_not_focused', reason: 'The field does not have focus and would not take it, so nothing was written.', before, after: before };
+  }
+  let written;
+  try {
+    const target = await driver.findElement(query);
+    if (!target) return { ok: false, verified: false, error: 'target_not_found', reason: 'The field went away before it could be written to.', before, after: before };
+    written = await setTextFn(target);
+  } catch (e) {
+    return { ok: false, verified: false, error: 'action_failed', reason: String(e?.message || e), before, after: before };
+  }
+  const after = snapshotOf(await driver.findElement(query));
+  const wanted = String(text ?? '');
+  const landed = after.found && (String(after.value ?? '') === wanted || matchesExpected(after.text, wanted));
+  if (!landed) {
+    return {
+      ok: false, verified: false, error: 'text_not_applied',
+      reason: after.found
+        ? `The field reads back "${String(after.value ?? '').slice(0, 80)}" instead of the text that was written, so the write did not stick.`
+        : 'The field disappeared after the write, so the text cannot be confirmed.',
+      before, after, how: written?.how,
+    };
+  }
+  return { ok: true, verified: true, error: null, before, after, how: written?.how };
+}

@@ -107,7 +107,6 @@ html, body { margin: 0; height: 100%; }
 body {
   background:
     radial-gradient(520px 420px at 150px 330px, rgba(var(--accent-rgb), 0.14), transparent 70%),
-    radial-gradient(circle at 50% 50%, rgba(var(--accent-rgb), 0.08) 0.9px, transparent 1.3px) 0 0 / 8px 8px,
     var(--bg);
   color: var(--ink);
   font: 400 12px/1.55 var(--mono);
@@ -141,7 +140,7 @@ body {
 /* An LED status light: a lit square with a soft glow. */
 .led { display: inline-block; flex: none; width: 8px; height: 8px; background: var(--line); }
 .led.on { background: var(--accent); box-shadow: 0 0 6px rgba(var(--accent-rgb), 0.9), 0 0 14px rgba(var(--accent-rgb), 0.35); }
-.led.busy { background: var(--accent); animation: led-blink 0.9s steps(2) infinite; }
+.led.busy { background: var(--accent); animation: led-blink 0.9s ease-in-out infinite; }
 @keyframes led-blink { 50% { background: var(--line); box-shadow: none; } }
 
 /* Invisible strip along the top (where a title bar would be) that moves the window. */
@@ -180,7 +179,7 @@ body {
 ::-webkit-scrollbar { width: var(--sb); height: var(--sb); background: transparent; }
 ::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
 /* The lit part is 4px, inset 2px from the frame on one side and the content on the other. */
-::-webkit-scrollbar-thumb { background: var(--line-hi); background-clip: content-box; border: 2px solid transparent; border-radius: 0; min-height: 28px; }
+::-webkit-scrollbar-thumb { background: var(--line-hi); background-clip: content-box; border: 2px solid transparent; border-radius: 999px; min-height: 28px; }
 ::-webkit-scrollbar-thumb:hover { background-color: var(--line-hot); }
 ::-webkit-scrollbar-thumb:active { background-color: var(--accent); }
 @supports not selector(::-webkit-scrollbar) {
@@ -266,13 +265,14 @@ h2 { margin: 0; font: 700 13px/1.35 var(--mono); font-stretch: 87.5%; color: var
 .dl i.on { background: var(--accent); box-shadow: 0 0 6px rgba(var(--accent-rgb), 0.6); }
 .dl-pct { min-width: 4ch; text-align: right; }
 
-/* Pixel switch: a stepped track and a square knob. */
-.switch { appearance: none; width: 44px; height: 24px; padding: 0; border: 0; cursor: pointer; --bc: var(--line-hi); --fill: var(--panel); }
+/* Pill toggle: smooth rounded track with a circular glowing thumb. */
+.switch { appearance: none; width: 44px; height: 24px; padding: 0; border: 0; cursor: pointer; border-radius: 999px; position: relative; --bc: var(--line-hi); --fill: var(--panel); background: var(--fill); border: 1px solid var(--bc); }
 .switch::after {
-  content: ""; position: absolute; top: 6px; left: 6px; width: 12px; height: 12px;
-  background: var(--ink-3); transition: transform .18s steps(4), background-color .18s var(--ease);
+  content: ""; position: absolute; top: 2px; left: 2px; width: 20px; height: 20px; border-radius: 50%;
+  background: var(--ink-3); box-shadow: 0 0 6px rgba(var(--accent-rgb), 0.4);
+  transition: transform .18s var(--ease), background-color .18s var(--ease), box-shadow .18s var(--ease);
 }
-.switch[aria-checked="true"] { --bc: var(--accent); --fill: var(--panel-hi); }
+.switch[aria-checked="true"] { --bc: var(--accent); --fill: var(--panel-hi); background: var(--fill); border-color: var(--bc); box-shadow: 0 0 10px rgba(var(--accent-rgb), 0.5); }
 .switch[aria-checked="true"]::after { transform: translateX(20px); background: var(--accent); box-shadow: 0 0 8px rgba(var(--accent-rgb), 0.8); }
 
 /* ---------- providers ---------- */
@@ -320,7 +320,7 @@ h2 { margin: 0; font: 700 13px/1.35 var(--mono); font-stretch: 87.5%; color: var
 select {
   appearance: none; min-width: 0; flex: 1; padding: 9px 30px 9px 12px; border: 0; color: var(--ink); cursor: pointer;
   font: 500 13px/1.25 var(--mono); font-stretch: 87.5%;
-  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' shape-rendering='crispEdges'%3E%3Cpath d='M0 0h2v2H0zM2 2h2v2H2zM4 4h2v2H4zM6 2h2v2H6zM8 0h2v2H8z' fill='%23b4d8d1'/%3E%3C/svg%3E") no-repeat right 12px center;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23b4d8d1' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat right 12px center;
 }
 select option { background: var(--bg); color: var(--ink); }
 select:focus-visible { outline: none; }
@@ -366,7 +366,7 @@ input:focus-visible { outline: none; }
 .kline + .kline { margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--line); }
 .kline p { margin: 1px 0 0; font-size: 11px; line-height: 1.4; color: var(--ink-3); }
 .summon { display: flex; align-items: center; gap: 12px; }
-.summon.recording .caps { color: var(--accent); font: 700 12px/1.25 var(--mono); letter-spacing: 0.06em; text-transform: uppercase; animation: blink 1s steps(2) infinite; }
+.summon.recording .caps { color: var(--accent); font: 700 12px/1.25 var(--mono); letter-spacing: 0.06em; text-transform: uppercase; animation: blink 1s cubic-bezier(0.2, 0.8, 0.2, 1) infinite; }
 @keyframes blink { 50% { opacity: 0.35; } }
 
 /* Type to me: five pairs beside the label, so its keys are the small ones (as in the "Try it" line), set close. */
@@ -394,7 +394,7 @@ input:focus-visible { outline: none; }
 .mb-me {
   display: grid; place-items: center; width: 26px; height: 22px;
   color: var(--accent); background: rgba(var(--accent-rgb), 0.14);
-  filter: drop-shadow(0 0 3px rgba(var(--accent-rgb), 0.8)); animation: ping 1.6s steps(2) infinite;
+  filter: drop-shadow(0 0 3px rgba(var(--accent-rgb), 0.8)); animation: ping 1.6s cubic-bezier(0.2, 0.8, 0.2, 1) infinite;
 }
 @keyframes ping { 50% { background: rgba(var(--accent-rgb), 0.34); } }
 .mb-clock { font: 700 12px/1 var(--mono); font-stretch: 87.5%; color: var(--ink-2); }
@@ -428,10 +428,10 @@ input:focus-visible { outline: none; }
 #step-chat:not([hidden]) { display: flex; flex-direction: column; }
 .chat-form { margin-top: auto; padding-top: 4px; }
 /* A turn's words: each comes in white and settles to the text colour, like the speech bubble's letters. */
-.chat-w.in { animation: word-in 240ms steps(4, end) both; }
+.chat-w.in { animation: word-in 240ms cubic-bezier(0.2, 0.8, 0.2, 1) both; }
 @keyframes word-in { 0% { opacity: 0; } 25% { opacity: 0.55; color: #ffffff; } 60% { opacity: 1; color: #ffffff; } 100% { opacity: 1; } }
 /* Last turn's question, waiting for the new one: it stays (no flash of an empty heading), dimmed. */
-#chat-q.stale { opacity: 0.35; transition: opacity 160ms steps(3, end); }
+#chat-q.stale { opacity: 0.35; transition: opacity 160ms cubic-bezier(0.2, 0.8, 0.2, 1); }
 @media (prefers-reduced-motion: reduce) { .chat-w.in { animation: none; } #chat-q.stale { transition: none; } }
 .chat-hint { margin: 8px 0 0; font-size: 11px; line-height: 1.45; color: var(--ink-3); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 .chat-hint { min-height: calc(2 * 1.45em); }
@@ -466,8 +466,10 @@ input:focus-visible { outline: none; }
 }
 .quip.on { opacity: 1; transform: translate(-50%, -100%) scale(1); }
 .quip-tail {
-  position: fixed; z-index: 6; width: 10px; height: 6px; margin-left: -5px; pointer-events: none;
-  background: var(--accent); clip-path: polygon(0 0, 100% 0, 100% 2px, 80% 2px, 80% 4px, 60% 4px, 60% 6px, 40% 6px, 40% 4px, 20% 4px, 20% 2px, 0 2px);
+  position: fixed; z-index: 6; width: 0; height: 0; margin-left: -5px; pointer-events: none;
+  border-left: 6px solid transparent;
+  border-right: 6px solid transparent;
+  border-top: 6px solid var(--accent);
   opacity: 0; transition: opacity .18s var(--ease);
 }
 .quip.on + .quip-tail { opacity: 1; }
@@ -488,7 +490,7 @@ input:focus-visible { outline: none; }
 .pen-demo .arrow { fill: #ffffff; stroke: #000000; stroke-width: 1.1; stroke-linejoin: round; }
 /* The talk keys, held down while the cursor moves: they ride along beside it. */
 .pen-keys { position: absolute; left: 0; top: 0; display: inline-flex; gap: 3px; }
-.pen-keys .cap { --bc: var(--line-hot); --fill: var(--panel-hi); min-width: 24px; height: 24px; padding: 0 5px 2px; font-size: 12px; transition: transform .08s steps(2); }
+.pen-keys .cap { --bc: var(--line-hot); --fill: var(--panel-hi); min-width: 24px; height: 24px; padding: 0 5px 2px; font-size: 12px; transition: transform .08s cubic-bezier(0.2, 0.8, 0.2, 1); }
 /* Held down: the thick bottom edge goes (the key sinks) and it lights up, like the real keys while drawing. */
 .pen-keys.down .cap { --bc: var(--accent); --fill: var(--panel-hi); --bw: 2px; transform: translateY(2px); color: var(--accent); filter: drop-shadow(0 0 5px rgba(var(--accent-rgb), 0.55)); }
 
@@ -500,6 +502,21 @@ html.eco .led.busy, html.eco .mb-me { animation: none; }
   .pen-demo .stroke.snapped .ink { animation: none; }
   .step, .mb-me, .summon.recording .caps, .led.busy { animation: none; }
   .px, .px::before, .link, .switch::after, .quip, .quip-tail, .progress li, .dl i, .pen-keys .cap { transition: none; }
+}
+
+@media (forced-colors: active) {
+  .px { border: 2px solid CanvasText; border-radius: 0; backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }
+  .px-in { border: 1px solid CanvasText; border-radius: 0; }
+  .led { background: CanvasText; box-shadow: none; border-radius: 0; }
+  .led.busy { background: CanvasText; animation: none; }
+  .switch { border: 2px solid CanvasText; border-radius: 0; background: Canvas; }
+  .switch::after { background: CanvasText; box-shadow: none; }
+  .switch[aria-checked="true"] { border-color: CanvasText; background: Highlight; }
+  .switch[aria-checked="true"]::after { background: CanvasText; box-shadow: none; }
+  .quip { border: 1px solid CanvasText; border-radius: 0; }
+  .quip-tail { border-top-color: CanvasText; }
+  .mb-me { background: Canvas; color: CanvasText; animation: none; }
+  .summon.recording .caps { animation: none; }
 }
 
 html[dir='rtl'], body[dir='rtl'] { direction: rtl; }

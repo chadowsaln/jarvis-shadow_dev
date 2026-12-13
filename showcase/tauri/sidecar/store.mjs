@@ -473,8 +473,22 @@ export async function addFact(text) {
 // what's being talked about, then the most recently used. Keeps the prompt small as memory grows.
 const STOP = new Set('the a an and or but to of in on at for with is are was were be it this that my me i you your his her its our their what how when where why can do does just like about from have has had will would should could not no yes so if then than'.split(' '));
 const words = (t) => new Set(String(t).toLowerCase().match(/[a-z0-9]{3,}/g)?.filter((w) => !STOP.has(w)) ?? []);
-export function pickFacts(context = '', limit = 40) {
-  const facts = loadMemory().facts;
+const factText = (t) => String(t ?? '').toLowerCase().replace(/\s+/g, ' ').trim();
+// A fact the rolling summary already states is not injected again: `summaryText` is the summary (or summaries)
+// the prompt carries, and anything already in it is left out.
+export function dedupeFactsAgainstSummary(facts, summaryText) {
+  if (!Array.isArray(facts) || !facts.length || summaryText == null) return (facts ?? []).slice();
+  const summaries = (Array.isArray(summaryText) ? summaryText : [summaryText]).map(factText).filter(Boolean);
+  if (!summaries.length) return facts.slice();
+  return facts.filter((f) => {
+    const text = factText(f?.text ?? f);
+    return !text || !summaries.some((s) => s.includes(text));
+  });
+}
+
+export function pickFacts(context = '', limit = 40, { summaryText = null } = {}) {
+  const all = loadMemory().facts;
+  const facts = dedupeFactsAgainstSummary(all, summaryText);
   if (facts.length <= limit) return facts.slice();
   const ctx = words(context), byNew = facts.slice().sort((a, b) => (b.updatedAt ?? b.createdAt) - (a.updatedAt ?? a.createdAt));
   const chosen = new Set(byNew.slice(0, 8).map((f) => f.id));

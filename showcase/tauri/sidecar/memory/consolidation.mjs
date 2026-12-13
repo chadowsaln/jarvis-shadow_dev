@@ -1,6 +1,12 @@
 // Memory Consolidation (V2.5): Automatic consolidation of episodic to semantic memory.
+// Each pass is recorded in the `consolidation_runs` table (what was scanned, what became a fact), episodes are
+// marked consolidated so they are not processed twice, and repeated episodes collapse into one fact entity
+// (`fact_<hash>`), so a week of "Used exa_search" turns into one piece of knowledge with a mention count.
 import { getEpisodicMemory } from './episodic.mjs';
 import { getSemanticMemory } from './semantic.mjs';
+import { factIdFor, recordConsolidationRun } from '../memory.mjs';
+
+const norm = (value) => String(value ?? '').toLowerCase().replace(/\s+/g, ' ').trim();
 
 export class MemoryConsolidator {
   constructor(opts = {}) {
@@ -9,6 +15,7 @@ export class MemoryConsolidator {
     this.intervalMs = opts.intervalMs || 3600000; // 1 hour default
     this.batchSize = opts.batchSize || 50;
     this.timer = null;
+    this.lastRun = null;
   }
 
   async initialize() {
@@ -31,30 +38,107 @@ export class MemoryConsolidator {
   }
 
   async consolidate() {
-    // Get recent episodic memories that haven't been consolidated
-    const stats = await this.episodic.stats();
-    if (stats.total === 0) return { processed: 0 };
+    const startedAt = Date.now();
+    const pending = await this.pending();
+    const episodes = pending.filter((e) => e && e.content);
+    if (!episodes.length) return { processed: 0, episodesScanned: pending.length };
 
-    const recent = await this.episodic.retrieve('', {
-      limit: this.batchSize,
-      since: Date.now() - this.intervalMs * 2,
-    });
-
-    let processed = 0;
-    for (const episode of recent) {
-      if (episode.metadata?.consolidated) continue;
-
-      try {
-        await this.extractKnowledge(episode);
-        // Mark as consolidated
-        // Note: In a real implementation, we'd update the episode metadata
-        processed++;
-      } catch (error) {
-        console.warn('Consolidation failed for episode:', episode.id, error.message);
-      }
+    // Identical episodes (same text, own timestamps) become one fact: group before writing anything.
+    const groups = new Map();
+    for (const episode of episodes) {
+      const key = norm(episode.content);
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(episode);
     }
 
-    return { processed };
+    let factsCreated = 0;
+    let factsMerged = 0;
+    let deduplicated = 0;
+    let processed = 0;
+    const errors = [];
+
+    try {
+      for (const [key, group] of groups) {
+        try {
+          const outcome = await this.consolidateGroup(key, group);
+          if (outcome.created) factsCreated++;
+          else factsMerged++;
+          deduplicated += Math.max(0, group.length - 1);
+          await this.extractKnowledge(group[0]);
+        } catch (error) {
+          errors.push(error.message);
+          console.warn('Consolidation failed for episodes:', group.map((e) => e.id).join(','), error.message);
+        }
+        if (typeof this.episodic.markConsolidated === 'function') {
+          await this.episodic.markConsolidated(group.map((e) => e.id));
+        }
+        processed += group.length;
+      }
+
+      const run = recordConsolidationRun({
+        startedAt,
+        finishedAt: Date.now(),
+        status: errors.length ? 'partial' : 'ok',
+        episodesScanned: pending.length,
+        episodesProcessed: processed,
+        factsCreated,
+        factsMerged,
+        deduplicated,
+      });
+      this.lastRun = run;
+      return { processed, episodesScanned: pending.length, groups: groups.size, factsCreated, factsMerged, deduplicated, runId: run.id };
+    } catch (error) {
+      recordConsolidationRun({
+        startedAt,
+        finishedAt: Date.now(),
+        status: 'error',
+        episodesScanned: pending.length,
+        episodesProcessed: processed,
+        factsCreated,
+        factsMerged,
+        deduplicated,
+        error: error.message,
+      });
+      throw error;
+    }
+  }
+
+  /** Episodes this run should look at: not yet consolidated, newest first. */
+  async pending() {
+    if (typeof this.episodic.pendingConsolidation === 'function') {
+      return this.episodic.pendingConsolidation({ limit: this.batchSize });
+    }
+    return this.episodic.retrieve('', { limit: this.batchSize, since: Date.now() - this.intervalMs * 2 });
+  }
+
+  /** Upserts the deduplicated fact for one group of identical episodes. */
+  async consolidateGroup(key, group) {
+    const newest = group.reduce((a, b) => (b.timestamp > a.timestamp ? b : a), group[0]);
+    const text = String(newest.content).trim().slice(0, 2000);
+    const id = factIdFor(key);
+    const existing = await this.semantic.getEntity(id);
+    const mentions = (existing?.properties?.mentions ?? 0) + group.length;
+    const episodeIds = [...new Set([...(existing?.properties?.episodeIds ?? []), ...group.map((e) => e.id)])].slice(-50);
+    const title = String(newest.metadata?.topic ?? text).replace(/\s+/g, ' ').slice(0, 80);
+
+    await this.semantic.upsertEntity({
+      id,
+      type: 'fact',
+      name: title || text.slice(0, 80),
+      properties: {
+        text,
+        mentions,
+        episodeIds,
+        episodeType: newest.type,
+        firstSeenAt: existing?.properties?.firstSeenAt ?? Math.min(...group.map((e) => e.timestamp)),
+        lastSeenAt: Math.max(existing?.properties?.lastSeenAt ?? 0, newest.timestamp),
+        tags: [...new Set([...(existing?.properties?.tags ?? []), ...group.flatMap((e) => e.tags ?? [])])].slice(0, 20),
+      },
+      confidence: Math.min(1, 0.5 + mentions * 0.05),
+      source: `episode:${newest.id}`,
+    });
+
+    return { created: !existing, id, mentions };
   }
 
   async extractKnowledge(episode) {
@@ -67,17 +151,21 @@ export class MemoryConsolidator {
     const relations = this.extractRelations(content, entities);
 
     // Store in semantic memory
+    const byName = new Map();
     for (const entity of entities) {
-      await this.semantic.upsertEntity({
+      const id = await this.semantic.upsertEntity({
         ...entity,
         source: `episode:${episode.id}`,
       });
+      byName.set(entity.name, id);
     }
 
     for (const relation of relations) {
       try {
         await this.semantic.addRelation({
           ...relation,
+          from: byName.get(relation.from) ?? relation.from,
+          to: byName.get(relation.to) ?? relation.to,
           source: `episode:${episode.id}`,
         });
       } catch {

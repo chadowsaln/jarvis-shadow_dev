@@ -31,61 +31,9 @@
   R.isArabic = isArabic;
   R.cleanSpoken = cleanSpoken;
 
-  // ---------- dot-matrix glyphs: real font, supersampled, thresholded to two brightness levels ----------
-  const CW = 6, CH = 10, SS = 4;
-  const glyphs = new Map();
-  let gcan = null, gctx = null;
-  const glyph = (ch) => {
-    let g = glyphs.get(ch);
-    if (g) return g;
-    if (!gcan) {
-      gcan = document.createElement('canvas'); gcan.width = CW * SS; gcan.height = CH * SS;
-      gctx = gcan.getContext('2d', { willReadFrequently: true });
-    }
-    gctx.clearRect(0, 0, gcan.width, gcan.height);
-    gctx.fillStyle = '#fff'; gctx.textAlign = 'center'; gctx.textBaseline = 'alphabetic';
-    gctx.font = `700 ${9 * SS}px Menlo, "SF Mono", ui-monospace, monospace`;
-    gctx.fillText(ch, 2.5 * SS, 8 * SS);
-    const px = gctx.getImageData(0, 0, gcan.width, gcan.height).data;
-    const pts = [];
-    for (let y = 0; y < CH; y++) for (let x = 0; x < CW - 1; x++) {
-      let a = 0;
-      for (let j = 0; j < SS; j++) for (let i = 0; i < SS; i++) a += px[((y * SS + j) * gcan.width + x * SS + i) * 4 + 3];
-      a /= SS * SS * 255;
-      if (a > 0.5) pts.push(x, y, 2); else if (a > 0.26) pts.push(x, y, 1);
-    }
-    g = pts; glyphs.set(ch, g);
-    return g;
-  };
-
-  // Emoji: drawn as two cells of coloured LED dots. They take two UTF-16 units (a surrogate pair, or a symbol
-  // plus its emoji selector), which is also two columns in the layout, so wrapping and streaming line up.
+  // ---------- text line metric & emoji cluster detection ----------
+  const CH = 10;
   const EMOJI = /\p{Extended_Pictographic}/u;
-  const emojis = new Map();
-  let ecan = null, ectx = null;
-  // Returns [x, y, r, g, b, ...] dots on a (2*CW-1) x CH grid, or null if this font can't draw it.
-  const emojiGlyph = (cluster) => {
-    if (emojis.has(cluster)) return emojis.get(cluster);
-    const EW = CW * 2 - 1, S = 8;
-    if (!ecan) { ecan = document.createElement('canvas'); ecan.width = EW * S; ecan.height = CH * S; ectx = ecan.getContext('2d', { willReadFrequently: true }); }
-    ectx.clearRect(0, 0, ecan.width, ecan.height);
-    ectx.textAlign = 'center'; ectx.textBaseline = 'middle';
-    ectx.font = `${CH * S * 0.82}px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif`;
-    ectx.fillText(cluster, (EW * S) / 2, (CH * S) / 2 + S * 0.3);
-    const px = ectx.getImageData(0, 0, ecan.width, ecan.height).data;
-    const pts = [];
-    for (let y = 0; y < CH; y++) for (let x = 0; x < EW; x++) {
-      let r = 0, g = 0, bl = 0, a = 0;
-      for (let j = 0; j < S; j++) for (let i = 0; i < S; i++) {
-        const o = ((y * S + j) * ecan.width + x * S + i) * 4, al = px[o + 3] / 255;
-        r += px[o] * al; g += px[o + 1] * al; bl += px[o + 2] * al; a += al;
-      }
-      if (a / (S * S) > 0.35) pts.push(x, y, Math.round(r / a), Math.round(g / a), Math.round(bl / a));
-    }
-    const g = pts.length ? pts : null;
-    emojis.set(cluster, g);
-    return g;
-  };
   // At index j of s: the emoji that starts there and how many units it covers, or null.
   const emojiAt = (s, j) => {
     const cp = s.codePointAt(j);
@@ -629,6 +577,21 @@
       return { x, y, w: X(bb.x.x + bb.w.x) - x, h: Y(bb.y.x + bb.h.x) - y };
     };
     const TAIL_SIDE = { above: 'bottom', below: 'top', right: 'left', left: 'right' };
+    const fillPill = (ctx, x, y, w, h, r = Math.min(w, h) / 2) => {
+      const rr = clamp(r, 0, Math.min(w, h) / 2);
+      ctx.beginPath();
+      if (typeof ctx.roundRect === 'function') {
+        ctx.roundRect(x, y, w, h, rr);
+      } else {
+        ctx.moveTo(x + rr, y);
+        ctx.lineTo(x + w - rr, y); ctx.arcTo(x + w, y, x + w, y + rr, rr);
+        ctx.lineTo(x + w, y + h - rr); ctx.arcTo(x + w, y + h, x + w - rr, y + h, rr);
+        ctx.lineTo(x + rr, y + h); ctx.arcTo(x, y + h, x, y + h - rr, rr);
+        ctx.lineTo(x, y + rr); ctx.arcTo(x, y, x + rr, y, rr);
+        ctx.closePath();
+      }
+      ctx.fill();
+    };
     const drawBubble = (ctx, bb) => {
       const fade = bb.closing ? clamp(1 - bb.closing / 0.3, 0, 1) : clamp(bb.age / 0.22, 0, 1);
       const f = (bb.frame = bubbleBox(bb));
@@ -652,20 +615,23 @@
       if (streaming && f.w > 40) {
         const run = f.w - 32, u = pen.reduced ? 0.4 : (now * 0.8) % 1;
         ctx.save(); ctx.shadowColor = G.rgba(G.ACC, 0.8); ctx.shadowBlur = 6; ctx.fillStyle = G.HOT;
-        ctx.fillRect(f.x + 8 + run * u, f.y - 0.25, 16, 1.5); ctx.restore();
+        fillPill(ctx, f.x + 8 + run * u, f.y - 0.25, 16, 1.8, 0.9); ctx.restore();
       }
-      // Thinking: three small squares, one lit at a time; before the words when there are any.
+      // Thinking: three smooth glowing circular dots, one pulsing at a time; before the words when there are any.
       if (bb.kind === 'thought' && bb.cloud.x > 0.3) {
         const dx = bb.text ? f.x + padX(bb) : f.x + (f.w - DOTS_W) / 2, cy = f.y + f.h / 2, lit = Math.floor(now * 5) % 3;
         for (let i = 0; i < 3; i++) {
           const on = i === lit;
           ctx.save();
-          if (on) { ctx.shadowColor = G.rgba(G.ACC, 0.8); ctx.shadowBlur = 6; } else ctx.globalAlpha *= 0.55;
-          ctx.fillStyle = on ? G.ACC : G.MID; ctx.fillRect(Math.round(dx + i * 10), Math.round(cy - 2 - (on ? 1.5 : 0)), 4, 4);
+          if (on) { ctx.shadowColor = G.rgba(G.ACC, 0.85); ctx.shadowBlur = 7; } else ctx.globalAlpha *= 0.55;
+          ctx.fillStyle = on ? G.ACC : G.MID;
+          ctx.beginPath();
+          ctx.arc(dx + i * 10 + 2, cy - (on ? 1.5 : 0), on ? 2.4 : 2.0, 0, Math.PI * 2);
+          ctx.fill();
           ctx.restore();
         }
       }
-      // Listening: the voice level as thin glowing bars under the transcript, a sweep while it's finished off.
+      // Listening: the voice level as smooth glowing pill bars under the transcript, a sweep while it's finished off.
       if (bb.input?.listen) {
         const inp = bb.input, mh = METER * P, x0 = f.x + padX(bb), x1 = f.x + f.w - padX(bb), bot = f.y + f.h - padY(bb);
         const n = Math.max(1, Math.floor((x1 - x0) / 5));
@@ -675,8 +641,8 @@
         for (let i = 0; i < n; i++) {
           let v = inp.levels[i];
           if (inp.processing) v = 0.15 + 0.7 * Math.max(0, Math.sin(now * 9 - i * 0.55)) ** 3;
-          const bh = Math.max(2, v * mh);
-          ctx.fillRect(x0 + i * 5, bot - bh, 2, bh);
+          const bh = Math.max(2.5, v * mh);
+          fillPill(ctx, x0 + i * 5, bot - bh, 2.4, bh, 1.2);
         }
         ctx.restore();
       }
@@ -695,17 +661,26 @@
           });
         }
       }
-      // Long text: a thin scrollbar, and a little chevron while there's more below.
+      // Long text: a sleek rounded scrollbar pill, and a smooth vector chevron while there's more below.
       if (bb.overflow && bb.kind === 'speech') {
-        const bx = f.x + f.w - 7, top = f.y + padY(bb), len = Math.max(4, f.h - padY(bb) * 2);
+        const bx = f.x + f.w - 7.5, top = f.y + padY(bb), len = Math.max(4, f.h - padY(bb) * 2);
         const total = bb.lines.length, frac = bb.rows / total, pos = bb.scroll.x / Math.max(1, total - bb.rows);
-        const tl = Math.max(6, len * frac), t0 = top + (len - tl) * clamp(pos, 0, 1);
-        ctx.fillStyle = G.rgba(G.ACC, 0.15); ctx.fillRect(bx, top, 2, len);
-        ctx.fillStyle = G.ACC; ctx.fillRect(bx, t0, 2, tl);
+        const tl = Math.max(8, len * frac), t0 = top + (len - tl) * clamp(pos, 0, 1);
+        ctx.fillStyle = G.rgba(G.ACC, 0.16); fillPill(ctx, bx, top, 2.6, len, 1.3);
+        ctx.fillStyle = G.ACC; fillPill(ctx, bx, t0, 2.6, tl, 1.3);
         if (bb.ended && bb.scroll.x < total - bb.rows - 0.05) {
-          const cx = f.x + f.w - 20, cy = f.y + f.h - 7 + (Math.sin(now * 6) > 0 ? 1 : 0);
-          ctx.fillStyle = G.HOT;
-          for (const [dx, dy] of [[-4, -2], [-2, 0], [0, 2], [2, 0], [4, -2]]) ctx.fillRect(cx + dx - 1, cy + dy - 1, 2, 2);
+          const cx = f.x + f.w - 20, cy = f.y + f.h - 7 + (pen.reduced ? 0 : Math.sin(now * 6) * 1.2);
+          ctx.save();
+          ctx.strokeStyle = G.HOT;
+          ctx.lineWidth = 1.8;
+          ctx.lineCap = 'round';
+          ctx.lineJoin = 'round';
+          ctx.beginPath();
+          ctx.moveTo(cx - 4, cy - 2);
+          ctx.lineTo(cx, cy + 2);
+          ctx.lineTo(cx + 4, cy - 2);
+          ctx.stroke();
+          ctx.restore();
         }
       }
       ctx.restore();
@@ -844,29 +819,60 @@ const ph = bb.input && !bb.text;
       if (alpha <= 0) return;
       ctx.save();
       ctx.globalAlpha *= alpha;
-      // It lands in three small steps.
-      ctx.translate(0, pen.reduced ? 0 : -Math.round((1 - u) * 3) * 3);
+      // Smooth cubic ease-out landing.
+      ctx.translate(0, pen.reduced ? 0 : -Math.pow(1 - u, 3) * 9);
       G.chrome(ctx, g.x, g.y, g.w, g.h, { edge: fail ? G.CORAL : G.ACC });
       const sx = g.x + 20, sy = g.y + g.h / 2;
       if (!st.status) {
-        const head = Math.floor(now * 14) % 8;
-        for (let i = 0; i < 8; i++) {
-          const a = (i / 8) * Math.PI * 2 - Math.PI / 2, d = (head - i + 8) % 8;
-          ctx.fillStyle = d === 0 ? G.HOT : d < 3 ? G.ACC : G.DEEP;
-          ctx.fillRect(Math.round(sx + Math.cos(a) * 5) - 1, Math.round(sy + Math.sin(a) * 5) - 1, 2, 2);
-        }
+        const a0 = pen.reduced ? -Math.PI / 2 : now * 5.2;
+        ctx.save();
+        ctx.strokeStyle = G.rgba(G.ACC, 0.22);
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.arc(sx, sy, 5.5, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.shadowColor = G.rgba(G.ACC, 0.8);
+        ctx.shadowBlur = 6;
+        ctx.strokeStyle = G.HOT;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.arc(sx, sy, 5.5, a0, a0 + Math.PI * 1.25);
+        ctx.stroke();
+        ctx.restore();
         // Its progress along the bottom edge when known, else a light running along it.
         const run = g.w - 32;
         ctx.save(); ctx.shadowColor = G.rgba(G.ACC, 0.8); ctx.shadowBlur = 6; ctx.fillStyle = G.ACC;
-        if (st.p != null) ctx.fillRect(g.x + 16, g.y + g.h - 1.5, run * clamp(st.p, 0, 1), 1.5);
-        else ctx.fillRect(g.x + 16 + (run - 14) * (pen.reduced ? 0.3 : (now * 0.9) % 1), g.y + g.h - 1.5, 14, 1.5);
+        if (st.p != null) fillPill(ctx, g.x + 16, g.y + g.h - 1.8, Math.max(2, run * clamp(st.p, 0, 1)), 1.8, 0.9);
+        else fillPill(ctx, g.x + 16 + (run - 14) * (pen.reduced ? 0.3 : (now * 0.9) % 1), g.y + g.h - 1.8, 14, 1.8, 0.9);
         ctx.restore();
       } else if (!fail) {
-        ctx.fillStyle = G.ACC;
-        for (const [dx, dy] of [[-4, 0], [-3, 1], [-2, 2], [-1, 3], [0, 4], [1, 3], [2, 2], [3, 1], [4, 0], [5, -1], [6, -2]]) ctx.fillRect(sx + dx - 1, sy + dy - 1, 2, 2);
+        ctx.save();
+        ctx.shadowColor = G.rgba(G.ACC, 0.65);
+        ctx.shadowBlur = 5;
+        ctx.strokeStyle = G.ACC;
+        ctx.lineWidth = 2;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.beginPath();
+        ctx.moveTo(sx - 4.5, sy + 0.4);
+        ctx.lineTo(sx - 1.2, sy + 3.6);
+        ctx.lineTo(sx + 5.2, sy - 3.2);
+        ctx.stroke();
+        ctx.restore();
       } else {
-        ctx.fillStyle = G.CORAL;
-        for (let q = -4; q <= 4; q += 2) { ctx.fillRect(sx + q - 1, sy + q - 1, 2, 2); ctx.fillRect(sx + q - 1, sy - q - 1, 2, 2); }
+        ctx.save();
+        ctx.shadowColor = G.rgba(G.CORAL, 0.6);
+        ctx.shadowBlur = 5;
+        ctx.strokeStyle = G.CORAL;
+        ctx.lineWidth = 2;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(sx - 3.8, sy - 3.8);
+        ctx.lineTo(sx + 3.8, sy + 3.8);
+        ctx.moveTo(sx + 3.8, sy - 3.8);
+        ctx.lineTo(sx - 3.8, sy + 3.8);
+        ctx.stroke();
+        ctx.restore();
       }
       let tx = g.x + 36;
       if (verb) tx += G.typed(ctx, verb, tx, sy + 0.5, TAG_VERB, G.DIM, (st.age - 0.08) / 0.25) + 7;
@@ -929,6 +935,26 @@ const ph = bb.input && !bb.text;
         return k.vanish(instant ? null : variant ?? nextVariant(), instant);
       },
       toggle: () => (visible() ? api.hide() : api.show({ summoned: true })),
+      // Spatial HUD Orb Docking: smoothly glides JARVIS between Center Summon and Bottom-Right Corner Dock.
+      dock: (anchor = 'auto') => {
+        station.docked = anchor === 'corner' || anchor === 'center' ? anchor : null;
+        if (!station.docked || pen.held) return false;
+        const S = bounds(), r = k.R;
+        const px = anchor === 'center' ? (S.l + S.r) / 2 : Math.max(S.l + r * 2, S.r - r * 2.5);
+        const py = anchor === 'center' ? (S.t + S.b) * 0.46 : Math.max(S.t + r * 2, S.b - r * 2.2);
+        presence.lastActive = now;
+        presence.summoned = true;
+        fol.on = false;
+        setStation(px, py, null);
+        if (!visible()) {
+          k.appear('materialize', px, py);
+        } else {
+          m.goTo(px, py);
+          station.moving = true;
+          station.rush = true;
+        }
+        return true;
+      },
       // First-run hello: drop in from the menu bar right under the tray icon (x in overlay px) and point up at it.
       intro: (x, text) => {
         // The raised hand (not the body) goes under the icon: the hand reaches HAND_DX radii right of
@@ -1216,7 +1242,8 @@ const ph = bb.input && !bb.text;
         const onStage = stage();
         if (presence.auto) {
           const hover = env.mouse?.active && Math.hypot(env.mouse.x - m.x, env.mouse.y - m.y) < k.R * 1.5;
-          const busyNow = b || dying.length || tool || pen.held || now < actUntil || m.dragging || m.flung || hover || k.presence === 'in' || R.panel?.working;
+          const hudDocked = station.docked === 'corner' && !!R.spatialHud?.hasWidgets;
+          const busyNow = b || dying.length || tool || pen.held || now < actUntil || m.dragging || m.flung || hover || k.presence === 'in' || R.panel?.working || hudDocked;
           if (busyNow) presence.lastActive = now;
           const idleFor = presence.summoned ? presence.summonIdle : presence.idle;
           if (k.presence === 'shown' && now - presence.lastActive > idleFor) { presence.summoned = false; k.vanish(nextVariant()); }

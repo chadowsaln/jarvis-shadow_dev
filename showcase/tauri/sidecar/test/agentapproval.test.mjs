@@ -396,12 +396,22 @@ const press = (request, decision, now = Date.now()) => answerFor(request, decisi
   // or running skills are sensitive and ask.
   const readOnlyDesktop = ['clipboard_read', 'monitors', 'proactive_suggestions', 'process_list', 'scheduled_tasks_list', 'screen_look', 'window_list'];
   const trustedDesktop = ['cancel_scheduled_task', 'clipboard_write', 'desktop_click', 'desktop_drag', 'desktop_key', 'desktop_type', 'execute_plan', 'schedule_task', 'volume_control', 'window_control'];
-  const assistDesktop = ['desktop_scroll'];
+  const assistDesktop = ['desktop_scroll', 'workspace_control', 'workspace_map', 'workspace_schematic'];
   const sensitiveDesktop = ['app_quit', 'delete_file', 'process_kill', 'skill_run'];
   const desktopControl = ['linux_act'];
   const browserControl = ['browser_interact'];
-  const expected = [...desktop, ...memoryWrites, ...shell, ...nativeHands, ...linuxNative, ...readOnly, ...observeAsk, ...mutating, ...readOnlyDesktop, ...trustedDesktop, ...assistDesktop, ...sensitiveDesktop, ...desktopControl, ...browserControl].sort();
+  // V2.5: background autonomous agents. Checking and stopping one is within the grant; starting one
+  // can write files and run commands, so it is sensitive and asks every time.
+  const observeAgents = ['agent_status'];
+  const trustedAgents = ['agent_cancel'];
+  const sensitiveAgents = ['agent_start'];
+  const expected = [...desktop, ...memoryWrites, ...shell, ...nativeHands, ...linuxNative, ...readOnly, ...observeAsk, ...mutating, ...readOnlyDesktop, ...trustedDesktop, ...assistDesktop, ...sensitiveDesktop, ...desktopControl, ...browserControl, ...observeAgents, ...trustedAgents, ...sensitiveAgents].sort();
   assert.deepEqual(names, expected, 'every tool is offered, and only the reviewed ones');
+  // V2.5 agent tools: exact permission level and requiresApproval for each.
+  const agentPerm = (n) => defaultToolPermission(rt.tools.find((t) => t.name === n));
+  assert.deepEqual([agentPerm('agent_status').level, agentPerm('agent_status').requiresApproval], ['observe', false], 'agent_status is observe, no approval');
+  assert.deepEqual([agentPerm('agent_cancel').level, agentPerm('agent_cancel').requiresApproval], ['trusted', false], 'agent_cancel is trusted, no approval');
+  assert.deepEqual([agentPerm('agent_start').level, agentPerm('agent_start').requiresApproval], ['sensitive', true], 'agent_start is sensitive, requires approval');
   // The desktop operator's own verbs are reachable at the default grant (trusted).
   for (const n of ['open', 'take_screenshot', 'draw', 'read_file']) {
     const t = rt.tools.find((x) => x.name === n);
@@ -444,10 +454,35 @@ const press = (request, decision, now = Date.now()) => answerFor(request, decisi
     assert.equal(defaultToolPermission(t).level, 'browser_control', `${n} is browser_control-level`);
     assert.equal(defaultToolPermission(t).requiresApproval, false, `${n} needs no approval at browser_control`);
   }
+  for (const n of observeAgents) {
+    const t = rt.tools.find((x) => x.name === n);
+    assert.ok(t, `${n} offered`);
+    assert.equal(defaultToolPermission(t).level, 'observe', `${n} only reads agent status`);
+    assert.equal(defaultToolPermission(t).requiresApproval, false, `${n} needs no approval`);
+  }
+  for (const n of trustedAgents) {
+    const t = rt.tools.find((x) => x.name === n);
+    assert.ok(t, `${n} offered`);
+    assert.equal(defaultToolPermission(t).level, 'trusted', `${n} stops a running agent`);
+    assert.equal(defaultToolPermission(t).requiresApproval, false, `${n} needs no approval at trusted`);
+  }
+  for (const n of sensitiveAgents) {
+    const t = rt.tools.find((x) => x.name === n);
+    assert.ok(t, `${n} offered`);
+    assert.equal(defaultToolPermission(t).level, 'sensitive', `${n} can write files and run commands`);
+    assert.equal(defaultToolPermission(t).requiresApproval, true, `${n} asks every time`);
+  }
   for (const n of assistDesktop) {
     const t = rt.tools.find((x) => x.name === n);
     assert.ok(t, `${n} offered`);
     assert.equal(defaultToolPermission(t).level, 'assist', `${n} is assist-level`);
+  }
+  // The Spatial HUD workspace tools are assist-level and need no approval.
+  for (const n of ['workspace_map', 'workspace_schematic', 'workspace_control']) {
+    const t = rt.tools.find((x) => x.name === n);
+    assert.ok(t, `${n} offered`);
+    assert.equal(defaultToolPermission(t).level, 'assist', `${n} is assist-level`);
+    assert.equal(defaultToolPermission(t).requiresApproval, false, `${n} needs no approval`);
   }
   for (const n of sensitiveDesktop) {
     const t = rt.tools.find((x) => x.name === n);

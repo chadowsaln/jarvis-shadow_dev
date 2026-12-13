@@ -145,6 +145,7 @@
   let hasOverlay = false;
   let toastTimer = null;
   let hidePillTimer = null;
+  let pillWasShowing = false;
 
   const MODE_LABELS = {
     command: 'أوامر · CMD',
@@ -163,6 +164,8 @@
     const persistent = mode === 'dictation' || mode === 'sleep';
     const show = listening || persistent || !!textEl.textContent;
     pill.classList.toggle('show', show);
+    if (show && !pillWasShowing && !listening && !persistent) Roamie.sfx?.play?.('hud_open');
+    pillWasShowing = show;
     if (show && !listening && !persistent) {
       hidePillTimer = setTimeout(() => {
         textEl.textContent = '';
@@ -237,6 +240,8 @@
     toastText.textContent = text;
     undoBtn.style.display = undoable ? '' : 'none';
     toast.classList.add('show');
+    if (tone === 'ok') Roamie.sfx?.play?.('confirm');
+    else if (tone === 'error') Roamie.sfx?.play?.('deny');
     notifyLayout();
     toastTimer = setTimeout(() => {
       toast.classList.remove('show');
