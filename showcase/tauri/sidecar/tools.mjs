@@ -374,7 +374,7 @@ const VERIFY_CONDITION_SCHEMA = VERIFY_CONDITION.optional();
 // `verify: true` re-reads the very element that was acted on and requires a real change (states,
 // value or text), so a click that did nothing is reported as doing nothing; a condition object
 // waits for that condition instead. Both are opt-in, so nothing existing changes behaviour.
-const POST_ACTION_VERIFY_SCHEMA = z.union([z.literal(true), VERIFY_CONDITION]).optional()
+const POST_ACTION_VERIFY_SCHEMA = z.union([z.boolean(), VERIFY_CONDITION]).optional()
   .describe('true to re-read the element and confirm the action changed it, or a condition to wait for');
 const verifyElementVisible = (el) => {
   const states = (el?.states || []).map((s) => String(s).replace(/^STATE_/, '').toUpperCase());

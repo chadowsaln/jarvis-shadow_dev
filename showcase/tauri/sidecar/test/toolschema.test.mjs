@@ -38,6 +38,24 @@ const walkPN = (name, node, at) => {
 };
 for (const t of tools) walkPN(t.name, resolveToolSchema(t), '');
 assert.deepEqual(propertyNames, [], 'no tool schema contains propertyNames (rejected by Gemini API)');
+
+// Regression: Zod v4 emits { type: 'boolean', const: true } for z.literal(true), which the Gemini API
+// rejects (HTTP 400: Unknown name 'const'). Guard that no resolved tool schema anywhere (outside a
+// 'properties' map) contains 'const', 'patternProperties', 'oneOf', 'allOf', 'not', 'if', 'then',
+// 'else', 'dependentRequired', or 'dependencies'.
+const BANNED_KEYS = new Set(['const', 'patternProperties', 'oneOf', 'allOf', 'not', 'if', 'then', 'else', 'dependentRequired', 'dependencies']);
+const banned = [];
+const walkBanned = (name, node, at, insideProperties) => {
+  if (Array.isArray(node)) return node.forEach((n, i) => walkBanned(name, n, `${at}/${i}`, insideProperties));
+  if (!node || typeof node !== 'object') return;
+  for (const [k, v] of Object.entries(node)) {
+    const hereInsideProps = insideProperties || k === 'properties';
+    if (!hereInsideProps && BANNED_KEYS.has(k)) banned.push(`${name}${at}/${k}`);
+    walkBanned(name, v, `${at}/${k}`, hereInsideProps);
+  }
+};
+for (const t of tools) walkBanned(t.name, resolveToolSchema(t), '', false);
+assert.deepEqual(banned, [], 'no tool schema contains a Gemini-rejected key (const, patternProperties, oneOf, allOf, not, if, then, else, dependentRequired, dependencies) outside a properties map');
 // draw replaced point_at, on every platform (pixels from a screenshot work everywhere).
 assert.ok(tools.some((t) => t.name === 'draw') && !tools.some((t) => t.name === 'point_at'), 'draw, not point_at');
 const drawSchema = JSON.stringify(resolveToolSchema(tools.find((t) => t.name === 'draw')));
