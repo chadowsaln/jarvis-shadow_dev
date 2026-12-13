@@ -1182,7 +1182,7 @@
         // Listening needs the speech model (Windows and Linux download it first), so it isn't offered before then.
         v.on && v.ready ? link('Listen', () => act('listen'), { k: 'listen', aria: 'Start listening' }) : null,
         v.download && v.download.status !== 'downloading' ? el('div', { className: 'links' }, link(v.download.status === 'error' ? 'Retry the download' : `Download (${v.download.size})`, () => act('voicedl'), { k: 'voicedl' })) : null,
-        v.mac ? toggle('Mute Mac while talking', 'Other sounds go quiet while you talk', v.mute, () => act('mutetalk'), 'mutetalk') : null) : null,
+        (v.mac || v.canMute) ? toggle(v.mac ? 'Mute Mac while talking' : 'Mute audio while talking', 'Other sounds go quiet while you talk', v.mute, () => act('mutetalk'), 'mutetalk') : null) : null,
       // Hearing: what turns a take into words. On-device is the default; Gemini identifies Arabic, English and the
       // two mixed in one sentence by itself, which the on-device model on Windows and Linux can't read at all.
       v && v.ready && h.cloud ? group('Hearing', 'What turns your voice into words.', null,

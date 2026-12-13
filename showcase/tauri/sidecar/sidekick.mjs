@@ -137,7 +137,7 @@ const DEFAULT_KEYS = process.platform === 'win32'
   : { talk: ['control', 'option'], talkKey: '', summon: 'Control+Alt+KeyS', snap: 'Control+Alt+KeyA', list: 'Control+Alt+KeyL' };
 const DEFAULTS = {
   provider: null, model: null, sound: true, allowActions: true, voice: true,
-  onboarded: false, onboardStep: 0, filesAsked: false, keys: DEFAULT_KEYS, muteWhileTalking: true, autoListen: false, wakeWord: false, setupVersion: 0, size: 'default', look: 'hybrid', introDone: false,
+  onboarded: false, onboardStep: 0, filesAsked: false, keys: DEFAULT_KEYS, muteWhileTalking: false, autoListen: false, wakeWord: false, setupVersion: 0, size: 'default', look: 'hybrid', introDone: false,
   replies: 'text', // 'voice': spoken (with Fish Audio or Gemini) as well as shown
   tts: 'fish', // which one speaks: 'fish' (Fish Audio), 'gemini' or 'voicestudio' (the VoiceStudio app on this computer)
   // The microphone to listen from ('' is the system default). Linux: a PipeWire source name, so a Bluetooth headset
@@ -2596,7 +2596,7 @@ function panelState() {
       model: config.sttModel, models: STT_MODELS, where: MAC ? 'this Mac' : 'this computer',
     },
     voice: VOICE_OK ? {
-      on: !!config.voice, keys: HOTKEYS_OK ? talkSymbols() : null, talkKey: keys().talkKey, ready: canHear(), mac: MAC, mute: config.muteWhileTalking !== false, autoListen: !!config.autoListen, wakeWord: !!config.wakeWord,
+      on: !!config.voice, keys: HOTKEYS_OK ? talkSymbols() : null, talkKey: keys().talkKey, ready: canHear(), mac: MAC, canMute: MAC || LINUX, mute: !!config.muteWhileTalking, autoListen: !!config.autoListen, wakeWord: !!config.wakeWord,
       // Whether the key works right now, and the words the panel shows for it (talkkey.mjs).
       locked: talk.locked, hint: talk.hint, summary: talk.summary, holdHint: talk.holdHint,
       // Offered only while it's what hearing needs: with Gemini hearing on, the model is optional.
@@ -2652,7 +2652,7 @@ function startupState() {
 // Listening needs a way to turn a take into words: the on-device model, or Gemini hearing (which needs no model at
 // all: the helper is only the recorder then).
 const canHear = () => voiceReady() || cloudHearing();
-const voiceConfig = () => send({ type: 'voice_config', enabled: VOICE_OK && config.voice && canHear(), mute: config.muteWhileTalking !== false, sound: !!config.sound, wake: MAC && !!config.wakeWord, mic: micName(), audio: cloudHearing(), ...(NEEDS_MODEL ? { model: MODEL_DIR } : {}) });
+const voiceConfig = () => send({ type: 'voice_config', enabled: VOICE_OK && config.voice && canHear(), mute: !!config.muteWhileTalking, sound: !!config.sound, wake: MAC && !!config.wakeWord, mic: micName(), audio: cloudHearing(), ...(NEEDS_MODEL ? { model: MODEL_DIR } : {}) });
 
 // Progress goes to the setup guide often and to the tray menu now and then.
 let modelShownAt = 0, modelMenuAt = 0;
@@ -3128,7 +3128,7 @@ async function onMenu(id, via) {
   else if (id === 'intro') send({ type: 'onboarding', mode: 'chat' });
   else if (id === 'snap') areaSnap();
   else if (id === 'list') showList({ seconds: 20 });
-  else if (id === 'mutetalk') { config.muteWhileTalking = config.muteWhileTalking === false; saveConfig(); voiceConfig(); menu(); }
+  else if (id === 'mutetalk') { config.muteWhileTalking = !config.muteWhileTalking; saveConfig(); voiceConfig(); menu(); }
   else if (id === 'autolisten') { config.autoListen = !config.autoListen; saveConfig(); menu(); }
   else if (id === 'listen') { send({ type: 'listen' }); }
   else if (id === 'wakeword' && MAC) { config.wakeWord = !config.wakeWord; saveConfig(); agentStale = true; voiceConfig(); menu(); }

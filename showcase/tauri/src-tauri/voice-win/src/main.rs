@@ -841,7 +841,7 @@ impl Voice {
                 }
                 Some("mic") => self.set_mic(msg.get("name").and_then(Value::as_str).map(str::to_owned)),
                 Some("audio") => self.set_take_audio(msg.get("on").and_then(Value::as_bool) == Some(true)),
-                Some("mute") => self.set_mute_output(msg.get("on").and_then(Value::as_bool).unwrap_or(true)),
+                Some("mute") => self.set_mute_output(msg.get("on").and_then(Value::as_bool).unwrap_or(false)),
                 Some("stream_start") => self.stream_start(parse_stream_chunk_ms(&msg)),
                 Some("stream_stop") => self.stream_stop(),
                 Some("tts_speaking") => {
@@ -861,6 +861,8 @@ impl Voice {
             Ev::StdinClosed => {
                 if self.streaming {
                     self.stream_stop();
+                } else {
+                    self.stop_audio();
                 }
                 return true;
             }
@@ -893,6 +895,12 @@ impl Voice {
             }
         }
         false
+    }
+}
+
+impl Drop for Voice {
+    fn drop(&mut self) {
+        self.unmute_output();
     }
 }
 
@@ -1231,6 +1239,40 @@ mod tests {
         v.cancel();
         assert_eq!(CALLS.load(Ordering::SeqCst), calls, "nothing is muted when the setting is off");
         let _ = std::fs::remove_file(wav);
+    }
+
+    #[test]
+    fn closing_or_dropping_voice_restores_muted_output() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static NOW_MUTED: AtomicBool = AtomicBool::new(false);
+        fn set(on: bool) -> bool {
+            NOW_MUTED.store(on, Ordering::SeqCst);
+            true
+        }
+        fn muted() -> Option<bool> {
+            Some(NOW_MUTED.load(Ordering::SeqCst))
+        }
+        NOW_MUTED.store(false, Ordering::SeqCst);
+        let (mut v, _jobs, wav) = voice();
+        v.speaker_set = set;
+        v.speaker_muted = muted;
+        v.handle(Ev::Cmd(json!({ "cmd": "mute", "on": true })));
+        v.toggle();
+        assert!(NOW_MUTED.load(Ordering::SeqCst), "output is muted during active take");
+        assert!(v.handle(Ev::StdinClosed), "stdin close requests exit");
+        assert!(!NOW_MUTED.load(Ordering::SeqCst), "stdin close restores muted output");
+
+        // Dropping directly while muted must also restore output.
+        let (mut v2, _jobs2, wav2) = voice();
+        v2.speaker_set = set;
+        v2.speaker_muted = muted;
+        v2.handle(Ev::Cmd(json!({ "cmd": "mute", "on": true })));
+        v2.toggle();
+        assert!(NOW_MUTED.load(Ordering::SeqCst), "output is muted again during take");
+        drop(v2);
+        assert!(!NOW_MUTED.load(Ordering::SeqCst), "Drop restores muted output");
+        let _ = std::fs::remove_file(wav);
+        let _ = std::fs::remove_file(wav2);
     }
 
     // The take handed to a hearing service elsewhere: a base64 WAV, its silent ends trimmed.
