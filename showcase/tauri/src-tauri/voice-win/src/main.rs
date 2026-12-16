@@ -29,7 +29,7 @@ use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -81,11 +81,26 @@ fn model_present(dir: &Path) -> bool {
     dir.join("vocab.txt").is_file() && dir.join("encoder-model.int8.onnx").is_file() && dir.join("decoder_joint-model.int8.onnx").is_file()
 }
 
+static ORT_ENV: OnceLock<parakeet_rs::ort::environment::Environment> = OnceLock::new();
+
+fn ort_environment() -> Result<parakeet_rs::ort::environment::Environment, String> {
+    if let Some(env) = ORT_ENV.get() {
+        return Ok(env.clone());
+    }
+    let built = parakeet_rs::ort::init()
+        .with_name("roamies-voice")
+        .build()
+        .map_err(|e| e.to_string())?;
+    // Another thread may have won the race; either way, reuse the single process-wide environment.
+    let _ = ORT_ENV.set(built.clone());
+    ORT_ENV.get().cloned().ok_or_else(|| "ort environment unavailable".to_string())
+}
+
 fn load_model(dir: &Path) -> Result<ParakeetTDT, String> {
     // Half the cores: quick enough to read a minute of speech in a second or two, without starving the PC.
     let threads = thread::available_parallelism().map(|n| n.get() / 2).unwrap_or(2).clamp(1, 8);
     let t0 = Instant::now();
-    let env = parakeet_rs::ort::init().with_name("roamies-voice").build().map_err(|e| e.to_string())?;
+    let env = ort_environment()?;
     let config = ExecutionConfig::new().with_environment(env).with_intra_threads(threads);
     let mut asr = ParakeetTDT::from_pretrained(dir, Some(config)).map_err(|e| e.to_string())?;
     // One short warm-up run, so the first real request doesn't pay for ONNX Runtime's setup.
