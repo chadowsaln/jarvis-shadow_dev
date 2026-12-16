@@ -1,0 +1,11 @@
+{
+  "version": "0.1.33",
+  "notes": "JARVIS V2 0.1.33",
+  "pub_date": "2026-12-16T23:12:35.025Z",
+  "platforms": {
+    "linux-x86_64": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSdEFnREVmSjM3cmhxM2xqMlJqRDkrdDFJODJ5c3NtYkI3cnMrTUVuZHhydVVBdXNwaitwdTJDbUR2allab0JwSjJ6WHMzblRtdEs1blY3Z1NtcUl4VTZzamNpdjZodkFZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NDYyNjU4CWZpbGU6amFydmlzXzAuMS4zM19hbWQ2NC5BcHBJbWFnZQl2ZXJzaW9uOjAuMS4zMwpmOU5oYmhrMHdDckJ1YmJoaUVDYWI2S0lQSU1yTHpRblNKNzJsRkhHYnRCaFVaUG9mcmVJZGhvaWYzQWhpYnEwV1lOUTBqT2pTaHJ3U0NWeXl2eCtBUT09Cg==",
+      "url": "https://api.github.com/repos/chadowsaln/jarvis-shadow_dev/releases/assets/892917607"
+    }
+  }
+}
