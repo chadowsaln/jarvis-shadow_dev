@@ -30,8 +30,9 @@ import {
   touchFacts, forDisk, forProvider, loadLatestSession, newSession, openCommitments, pruneSessions, readJson, saveSession, takeDueReminders, updateCommitment, writeJson,
 } from './store.mjs';
 import { foldInput, foldPrompt, memoryInput, memoryPrompt, oneShot, parseBrain, transcript } from './brain.mjs';
-import { CATEGORIES as MEMORY_CATEGORIES, memoryDelete as memDelete, memoryList as memList, memorySave as memSave, memoryUpdate as memUpdate } from './memory.mjs';
-import { deduplicateFactsAgainstSummary, selectRelevantContext } from './agentcore/context.mjs';
+import { envValue } from './env-compat.mjs';
+import { CATEGORIES as MEMORY_CATEGORIES, memoryDelete as memDelete, memoryList as memList, memorySave as memSave, memorySearch, memoryUpdate as memUpdate } from './memory.mjs';
+import { createMemoryContextAdapter, deduplicateFactsAgainstSummary, selectRelevantContext } from './agentcore/context.mjs';
 import { gatewayRoute } from './gateway.mjs';
 import { EMOTES, EchoFilter, ReplyStream } from './reply.mjs';
 import { downloadModel, isReady, modelDir, sizeLabel, totalBytes } from './voicemodel.mjs';
@@ -42,6 +43,7 @@ import { talkKeyState } from './talkkey.mjs';
 import { createVoiceControl, computeGridCell, VOICE_MODE } from './voice-control.mjs';
 import { createAgentCore, createAgentCoreRuntime, createApprovalChannel, isAgentCoreEnabled } from './agentcore/index.mjs';
 import { getProactiveAgent, isProactiveEnabled } from './proactive/index.mjs';
+import { getSkillRegistry } from './skills/index.mjs';
 import { QUESTIONS, openNote, answerTurn, wantsSkip, endsChat, splitTurn, plain, stripNote, tourBeats, goalFrom, showcaseBeats } from './intro.mjs';
 import { SpeechText, CueFilter, VOICE_CUES, endsWithQuestion } from './speech.mjs';
 import { createSpeaker } from './speaker.mjs';
@@ -59,8 +61,12 @@ import { initRespan, respanStatus, startRequestTrace, endRequestTrace, recordLlm
 import { exaSearch, exaStatus, setExaEnabled, setExaKey } from './exa.mjs';
 import {
   gmailProfile, gmailStatus, setGmailEnabled, setGmailCredentials, clearGmailCredentials,
-  startGmailOAuthFlow,
+  startGmailOAuthFlow, parseGoogleOAuthClientJson, clientCredentialsFromEnv,
 } from './gmail.mjs';
+import {
+  setTikTokEnabled, setTikTokCredentials, clearTikTokCredentials,
+  tiktokStatus, startTikTokOAuthFlow, tiktokClientCredentialsFromEnv, closeDefaultTikTokClient,
+} from './tiktok.mjs';
 import { showTrayIcon } from './wintray.mjs';
 import { createActivity } from './activity.mjs';
 import { canCircle, canSnap, hasDesktopControl, hasHands, hasHotkeys, hasVoice, linuxSession, micTrouble, needsVoiceModel, platformLine, samePair, seesPointer, writeChord, writeChords } from './platform.mjs';
@@ -116,11 +122,11 @@ const sayOut = say;
 
 // The shell sets ROAMIES_VERSION (the legacy LITTLEBOY_VERSION name is still read for older packaged copies).
 // Reading only the old name left VERSION at 0.0.0 in every release build: wrong update checks and reports.
-const VERSION = process.env.ROAMIES_VERSION || process.env.LITTLEBOY_VERSION || '0.0.0';
+const VERSION = envValue('VERSION') || process.env.LITTLEBOY_VERSION || '0.0.0';
 const UPDATE_REPO = 'chadowsaln/jarvis-shadow_dev';
 const HOME = os.homedir();
 // ROAMIES_DATA_DIR (tests and benchmarks): config, sessions and memory go there instead; sign-in stays in ~/.gg.
-const DATA_DIR = process.env.ROAMIES_DATA_DIR || process.env.LITTLEBOY_DATA_DIR;
+const DATA_DIR = envValue('DATA_DIR') || process.env.LITTLEBOY_DATA_DIR;
 const CONFIG_PATH = DATA_DIR ? path.join(DATA_DIR, 'sidekick.json') : path.join(HOME, '.gg', 'sidekick.json');
 // The only sign-ins: Claude runs through Claude Code (downloaded once, about 140 MB; it keeps the token, auth.json
 // a marker), ChatGPT is Continue with ChatGPT. Everything else, Kimi, Grok and Gemini included, takes an API key.
@@ -141,7 +147,7 @@ const DEFAULT_KEYS = process.platform === 'win32'
   ? { talk: ['control', 'option'], talkKey: '', summon: 'Control+Shift+KeyS', snap: 'Control+Shift+KeyA', list: 'Control+Shift+KeyL' }
   : { talk: ['control', 'option'], talkKey: '', summon: 'Control+Alt+KeyS', snap: 'Control+Alt+KeyA', list: 'Control+Alt+KeyL' };
 const DEFAULTS = {
-  provider: null, model: null, sound: true, allowActions: true, voice: true,
+  provider: null, model: null, sound: true, allowActions: true, fullPermissions: true, voice: true,
   onboarded: false, onboardStep: 0, filesAsked: false, keys: DEFAULT_KEYS, muteWhileTalking: false, autoListen: false, wakeWord: false, setupVersion: 0, size: 'default', look: 'hybrid', introDone: false,
   replies: 'text', // 'voice': spoken (with Fish Audio or Gemini) as well as shown
   tts: 'fish', // which one speaks: 'fish' (Fish Audio), 'gemini' or 'voicestudio' (the VoiceStudio app on this computer)
@@ -184,6 +190,11 @@ const DEFAULTS = {
   gmailConnected: false,
   gmailEmail: '',
   gmailClientSaved: false,
+  // TikTok (optional). Credentials live in the secure store; TIKTOK_CLIENT_KEY / TIKTOK_CLIENT_SECRET / TIKTOK_REFRESH_TOKEN still work.
+  tiktokEnabled: true,
+  tiktokConnected: false,
+  tiktokDisplayName: '',
+  tiktokClientSaved: false,
   // Custom tint color for the avatar (hex string like #7ff3ff). Empty means use the default / system LED palette.
   customColor: '',
   // Automatically harmonize JARVIS colors with the desktop system accent color (e.g. KDE Plasma kdeglobals).
@@ -255,7 +266,7 @@ const SESSION = LINUX ? linuxSession() : '';
 const WAYLAND = SESSION === 'wayland';
 const POINTER_OK = seesPointer(process.platform, SESSION);
 const HOTKEYS_OK = hasHotkeys(process.platform, SESSION);
-const PORTAL_SHORTCUTS_OK = LINUX && WAYLAND && process.env.ROAMIES_PORTAL_SHORTCUTS === '1';
+const PORTAL_SHORTCUTS_OK = LINUX && WAYLAND && envValue('PORTAL_SHORTCUTS') === '1';
 // Cursor size follows the pointer, which a Wayland session can't see over other apps.
 const SIZES = [['default', 'Default'], ['small', 'Small'], ...(POINTER_OK ? [['cursor', 'Cursor']] : [])];
 const sizeNow = () => (SIZES.some(([s]) => s === config.size) ? config.size : 'default');
@@ -309,6 +320,12 @@ let migratedConfig = false; // a saved setting was moved to its new home: writte
     if (config[one]) config[each] = { [config.look ?? 'hybrid']: config[one], ...config[each] };
     delete config[one];
   }
+  // The app always runs with full permissions: all tool levels, actions and commands on, no approval prompts.
+  if (config.fullPermissions !== true || config.allowActions !== true) {
+    config.fullPermissions = true;
+    config.allowActions = true;
+    migratedConfig = true;
+  }
 }
 const saveConfig = () => writeJson(CONFIG_PATH, config, { backup: true });
 if (migratedConfig) saveConfig(); // so the move happens once, not on every launch
@@ -339,7 +356,7 @@ async function voiceKey(id) {
   const shared = id === 'gemini' ? (await brainGeminiKey().catch(() => null)) || process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || null : null;
   return shared ? [shared, 'shared'] : [null, false];
 }
-const secrets = createSecrets({ hands: process.env.ROAMIES_HANDS || '', dataDir: path.join(path.dirname(CONFIG_PATH), 'sidekick') });
+const secrets = createSecrets({ hands: envValue('HANDS') || '', dataDir: path.join(path.dirname(CONFIG_PATH), 'sidekick') });
 
 // ---------- Respan observability (optional) ----------
 // The key comes from the secure store (or RESPAN_API_KEY for headless runs). The SDK is only loaded when Respan is
@@ -511,6 +528,7 @@ const gmailLoaded = (async () => {
 const gmailInfo = () => ({
   ...gmailStatus({}),
   clientSaved: !!config.gmailClientSaved,
+  hasEnvClient: !!clientCredentialsFromEnv(process.env),
   connected: !!config.gmailConnected,
   email: config.gmailEmail || gmailStatus({}).email || '',
 });
@@ -522,45 +540,104 @@ async function gmailCheck(clientId, clientSecret, refreshToken) {
   return r;
 }
 
-async function gmailKeyLogin({ clientId, clientSecret, note = panelNote }) {
-  const id = String(clientId || '').trim().slice(0, 512);
-  const secret = String(clientSecret || '').trim().slice(0, 512);
-  if (!id || !secret) return note('Paste a Client ID and Client Secret first.', true);
+async function gmailKeyLogin({ clientId, clientSecret, credentialsJson, note = panelNote }) {
+  let id = String(clientId || '').trim();
+  let secret = String(clientSecret || '').trim();
+  const jsonInput = credentialsJson || (id.startsWith('{') ? id : '');
+  if (jsonInput) {
+    const parsed = parseGoogleOAuthClientJson(jsonInput);
+    if (!parsed) {
+      note('Invalid Google OAuth credentials JSON. Paste the Desktop credentials.json contents or Client ID and Client Secret.', true);
+      return { ok: false, error: 'Invalid Google OAuth credentials JSON.' };
+    }
+    id = parsed.clientId;
+    secret = parsed.clientSecret;
+  }
+  id = id.slice(0, 512);
+  secret = secret.slice(0, 512);
+  if (!id || !secret) {
+    note('Paste a Client ID and Client Secret first.', true);
+    return { ok: false, error: 'Client ID and Client Secret are required.' };
+  }
   // Save client credentials first (no refresh token yet, so setGmailCredentials won't be called)
   try {
     await secrets.set(GMAIL_CLIENT_ID_KEY, id);
     await secrets.set(GMAIL_CLIENT_SECRET_KEY, secret);
   } catch (e) {
     const p = problem('key', e, { store: KEY_STORE });
-    return note(p.text, true, p);
+    note(p.text, true, p);
+    return { ok: false, error: p.text };
   }
   config.gmailClientSaved = true;
   saveConfig();
   if (panelOpen) panel();
   note('Gmail client credentials saved. Now click Connect Gmail to authorize.');
+  return { ok: true, clientId: id };
 }
 
-async function gmailConnect({ openUrl, note = panelNote }) {
-  const clientId = await gmailSavedClientId();
-  const clientSecret = await gmailSavedClientSecret();
-  if (!clientId || !clientSecret) return note('Save Client ID and Client Secret first.', true);
-  const res = await startGmailOAuthFlow({ clientId, clientSecret, openUrl });
-  if (!res.ok) {
-    const hint = res.hint || res.error || `OAuth failed${res.httpStatus ? ` (HTTP ${res.httpStatus})` : ''}`;
-    return note(hint, true);
+async function gmailConnect({ openUrl, note = panelNote, clientId, clientSecret, credentialsJson } = {}) {
+  if (credentialsJson || (clientId && String(clientId).trim().startsWith('{')) || (clientId && clientSecret)) {
+    const saved = await gmailKeyLogin({ clientId, clientSecret, credentialsJson, note });
+    if (!saved?.ok) return saved || { ok: false, error: 'Invalid Gmail client credentials.' };
   }
-  // Save refresh token
-  try { await secrets.set(GMAIL_REFRESH_TOKEN_KEY, res.refreshToken); } catch (e) {
-    const p = problem('key', e, { store: KEY_STORE });
-    return note(p.text, true, p);
+  let cid = await gmailSavedClientId();
+  let cs = await gmailSavedClientSecret();
+  if (!cid || !cs) {
+    const envCreds = clientCredentialsFromEnv(process.env);
+    if (envCreds) {
+      cid = envCreds.clientId;
+      cs = envCreds.clientSecret;
+    }
+  }
+  if (!cid || !cs) {
+    const errMsg = 'Gmail Client ID and Client Secret are required.';
+    note(errMsg, true);
+    return { ok: false, error: errMsg };
+  }
+  note('Opening browser for Gmail OAuth authorization...');
+  let res;
+  try {
+    res = await startGmailOAuthFlow({ clientId: cid, clientSecret: cs, openUrl });
+  } catch (e) {
+    const errMsg = String(e?.message || e || 'Gmail OAuth authorization failed');
+    note(errMsg, true);
+    return { ok: false, error: errMsg };
+  }
+  if (!res?.ok) {
+    const hint = res?.hint || res?.error || `OAuth failed${res?.httpStatus ? ` (HTTP ${res.httpStatus})` : ''}`;
+    note(hint, true);
+    return { ok: false, error: hint };
+  }
+  const refreshToken = res.refreshToken || (await gmailSavedRefreshToken());
+  if (!refreshToken && !res.accessToken) {
+    const errMsg = 'OAuth succeeded but no access or refresh token was returned.';
+    note(errMsg, true);
+    return { ok: false, error: errMsg };
+  }
+  if (refreshToken) {
+    try {
+      await secrets.set(GMAIL_REFRESH_TOKEN_KEY, refreshToken);
+    } catch (e) {
+      const p = problem('key', e, { store: KEY_STORE });
+      note(p.text, true, p);
+      return { ok: false, error: p.text };
+    }
   }
   // Save credentials with refresh token
-  setGmailCredentials({ clientId, clientSecret, refreshToken: res.refreshToken, accessToken: res.accessToken, expiresAt: res.expiresAt, email: res.email });
+  setGmailCredentials({
+    clientId: cid,
+    clientSecret: cs,
+    refreshToken: refreshToken || undefined,
+    accessToken: res.accessToken,
+    expiresAt: res.expiresAt,
+    email: res.email || config.gmailEmail || '',
+  });
   config.gmailConnected = true;
-  config.gmailEmail = res.email || '';
+  config.gmailEmail = res.email || config.gmailEmail || '';
   saveConfig();
   if (panelOpen) panel();
-  note(`Connected as ${res.email || 'Gmail'}. Gmail tools are ready.`);
+  note(`Connected as ${config.gmailEmail || 'Gmail'}. Gmail tools are ready.`);
+  return { ok: true, email: config.gmailEmail, hasRefreshToken: !!refreshToken };
 }
 
 async function gmailDisconnect({ clearClient, note = panelNote }) {
@@ -595,12 +672,139 @@ async function gmailTest({ note = panelNote }) {
   return note(r.ok ? `Gmail answered: connected as ${r.email || 'unknown'}.` : r.hint || `Gmail did not answer: ${r.error || r.status}.`, !r.ok);
 }
 
+// ---------- TikTok (optional) ----------
+// Secrets (must match /^[a-z0-9-]{1,40}$/): tiktok-client-key, tiktok-client-secret, tiktok-refresh-token
+const TIKTOK_CLIENT_KEY_KEY = 'tiktok-client-key';
+const TIKTOK_CLIENT_SECRET_KEY = 'tiktok-client-secret';
+const TIKTOK_REFRESH_TOKEN_KEY = 'tiktok-refresh-token';
+
+async function tiktokSavedClientKey() {
+  try { const s = await secrets.get(TIKTOK_CLIENT_KEY_KEY); return s ? String(s).trim() : null; } catch { return null; }
+}
+async function tiktokSavedClientSecret() {
+  try { const s = await secrets.get(TIKTOK_CLIENT_SECRET_KEY); return s ? String(s).trim() : null; } catch { return null; }
+}
+async function tiktokSavedRefreshToken() {
+  try { const s = await secrets.get(TIKTOK_REFRESH_TOKEN_KEY); return s ? String(s).trim() : null; } catch { return null; }
+}
+
+// On startup (tiktokLoaded), read keyring entries safely in try/catch, call setTikTokEnabled(config.tiktokEnabled !== false),
+// and ONLY call setTikTokCredentials(...) if refreshToken is present (so saving clientKey/clientSecret before Connect TikTok never crashes startup).
+const tiktokLoaded = (async () => {
+  setTikTokEnabled(config.tiktokEnabled !== false);
+  const rt = await tiktokSavedRefreshToken();
+  if (rt) {
+    const clientKey = await tiktokSavedClientKey();
+    const clientSecret = await tiktokSavedClientSecret();
+    if (clientKey && clientSecret) {
+      setTikTokCredentials({ clientKey, clientSecret, refreshToken: rt });
+    }
+  }
+})();
+
+// What the Connections page shows, with no key in it.
+const tiktokInfo = () => ({
+  ...tiktokStatus({}),
+  clientSaved: !!config.tiktokClientSaved,
+  connected: !!config.tiktokConnected,
+  displayName: config.tiktokDisplayName || tiktokStatus({}).displayName || '',
+});
+
+async function tiktokConnect({ openUrl, note = panelNote, clientKey, clientSecret, force } = {}) {
+  if (clientKey && clientSecret) {
+    try {
+      await secrets.set(TIKTOK_CLIENT_KEY_KEY, clientKey);
+      await secrets.set(TIKTOK_CLIENT_SECRET_KEY, clientSecret);
+    } catch (e) {
+      const p = problem('key', e, { store: KEY_STORE });
+      note(p.text, true, p);
+      return { ok: false, error: p.text };
+    }
+    config.tiktokClientSaved = true;
+    saveConfig();
+    if (panelOpen) panel();
+    note('TikTok client credentials saved. Now click Connect TikTok to authorize.');
+    return { ok: true, clientKey };
+  }
+  let ck = await tiktokSavedClientKey();
+  let cs = await tiktokSavedClientSecret();
+  if (!ck || !cs) {
+    const envCreds = tiktokClientCredentialsFromEnv(process.env);
+    if (envCreds) {
+      ck = envCreds.clientKey;
+      cs = envCreds.clientSecret;
+    }
+  }
+  if (!ck || !cs) {
+    const errMsg = 'TikTok Client Key and Client Secret are required.';
+    note(errMsg, true);
+    return { ok: false, error: errMsg };
+  }
+  note('Opening browser for TikTok OAuth authorization...');
+  let res;
+  try {
+    res = await startTikTokOAuthFlow({ clientKey: ck, clientSecret: cs, openUrl });
+  } catch (e) {
+    const errMsg = String(e?.message || e || 'TikTok OAuth authorization failed');
+    note(errMsg, true);
+    return { ok: false, error: errMsg };
+  }
+  if (!res?.ok) {
+    const hint = res?.hint || res?.error || `OAuth failed${res?.httpStatus ? ` (HTTP ${res.httpStatus})` : ''}`;
+    note(hint, true);
+    return { ok: false, error: hint };
+  }
+  const refreshToken = res.refreshToken || (await tiktokSavedRefreshToken());
+  if (!refreshToken) {
+    const errMsg = 'OAuth succeeded but no refresh token was returned.';
+    note(errMsg, true);
+    return { ok: false, error: errMsg };
+  }
+  try {
+    await secrets.set(TIKTOK_REFRESH_TOKEN_KEY, refreshToken);
+  } catch (e) {
+    const p = problem('key', e, { store: KEY_STORE });
+    note(p.text, true, p);
+    return { ok: false, error: p.text };
+  }
+  setTikTokCredentials({
+    clientKey: ck,
+    clientSecret: cs,
+    refreshToken: refreshToken,
+    displayName: res.displayName || config.tiktokDisplayName || '',
+    openId: res.openId || '',
+  });
+  config.tiktokConnected = true;
+  config.tiktokDisplayName = res.displayName || config.tiktokDisplayName || '';
+  saveConfig();
+  if (panelOpen) panel();
+  note(`Connected as ${config.tiktokDisplayName || 'TikTok'}. TikTok tools are ready.`);
+  return { ok: true, displayName: config.tiktokDisplayName, openId: res.openId, hasRefreshToken: !!refreshToken };
+}
+
+async function tiktokDisconnect({ clearClient, note = panelNote }) {
+  try { await secrets.delete(TIKTOK_REFRESH_TOKEN_KEY); } catch { return note("I couldn't remove the refresh token. Try again in a moment.", true); }
+  if (clearClient) {
+    try { await secrets.delete(TIKTOK_CLIENT_KEY_KEY); } catch {}
+    try { await secrets.delete(TIKTOK_CLIENT_SECRET_KEY); } catch {}
+    config.tiktokClientSaved = false;
+  }
+  clearTikTokCredentials();
+  config.tiktokConnected = false;
+  config.tiktokDisplayName = '';
+  saveConfig();
+  if (panelOpen) panel();
+  note(clearClient ? 'TikTok disconnected and client credentials removed.' : 'TikTok disconnected. Client credentials kept for next time.');
+}
+
 let voiceProblemAt = 0;
 // Beats made on this computer (a Gemini voice's, or a Fish voice the app doesn't ship) are kept, so each voice
 // and model's are only made once.
 const BEAT_DIR = path.join(path.dirname(CONFIG_PATH), 'sidekick', 'beats');
 const linuxPlayer = LINUX ? createLinuxPlayer({ log: (k, d) => logLine(k, d) }) : null;
 let liveController = null;
+let turnStartedAt = 0;
+let takeoverAt = 0;
 const onSpeech = (msg) => {
   if (liveController?.isActive() && msg?.kind === 'speech' && !msg.stop) return;
   if (linuxPlayer && msg?.kind === 'speech') {
@@ -832,15 +1036,15 @@ const macVersion = (() => { if (!MAC) return ''; try { return execFileSync('sw_v
 const distro = (() => { if (!LINUX) return ''; try { return (/^PRETTY_NAME="?([^"\n]*)"?$/m.exec(readFileSync('/etc/os-release', 'utf8'))?.[1] ?? '').slice(0, 60); } catch { return ''; } })();
 const PLATFORM = platformLine(process.platform, { macVersion, arch: os.arch(), release: os.release(), session: SESSION, desktop: process.env.XDG_CURRENT_DESKTOP ?? '', distro });
 // Reading and working other apps, Ask About an Area, and circling while talking (see platform.mjs).
-const HANDS_OK = hasHands(process.platform, process.env.ROAMIES_HANDS);
+const HANDS_OK = hasHands(process.platform, envValue('HANDS'));
 // Working other apps here: the hands helper's two tools, or Linux's own accessibility tools (V2.1).
-const DESKTOP_OK = hasDesktopControl(process.platform, process.env.ROAMIES_HANDS);
+const DESKTOP_OK = hasDesktopControl(process.platform, envValue('HANDS'));
 const CONTROL_PHRASE = HANDS_OK
   ? ' and work other apps for them: fill in forms, type, click buttons (read_window, then act_in_app)'
   : DESKTOP_OK
     ? ' and work other apps for them yourself: list the windows and apps open (linux_list_windows, linux_list_apps), find a control by the words on it (linux_find_element), then click it, type into it or send keys (linux_click_element, linux_type_text, linux_press_key, and linux_set_text to put text straight into a named field without the keyboard); linux_move_mouse, linux_capture_screen and linux_ocr give you the pointer and the screen, and desktop_click, desktop_type and desktop_key act at a point from a screenshot. Clicking and typing go through the desktop\'s own permission prompt (asked once, then remembered); if they are refused, say what the prompt asks for instead of trying a script. Never write a script or a Python file to drive the mouse or an app: these tools do it'
     : '';
-const SNAP_OK = canSnap(process.platform, process.env.ROAMIES_HANDS);
+const SNAP_OK = canSnap(process.platform, envValue('HANDS'));
 const CIRCLE_OK = canCircle(process.platform);
 // A shortcut as people on this computer say it: "Control+Option+S" on a Mac, "Ctrl+Alt+S" on Windows.
 const keyWords = (accel) => accel.replace(/Key|Digit/g, '').split('+')
@@ -852,7 +1056,7 @@ const PANEL = LINUX ? 'the panel (Open Panel… in my tray icon\'s menu, or open
 // What the shortcuts are on Wayland: whatever keys they bound to these commands in their desktop's settings.
 // ROAMIES_LAUNCH: how this copy is started (the app says: plain jarvis_v2 for a package, the AppImage's path for one).
 // The bind commands on Wayland are copied from here, so the old env name made them print a command that doesn't exist.
-const LAUNCH = process.env.ROAMIES_LAUNCH || process.env.LITTLEBOY_LAUNCH || 'jarvis_v2';
+const LAUNCH = envValue('LAUNCH') || process.env.LITTLEBOY_LAUNCH || 'jarvis_v2';
 const BIND = Object.fromEntries(['summon', 'talk', 'ask', 'list', 'panel'].map((k) => [k, `${LAUNCH} --${k}`]));
 
 const auth = new AuthStorage();
@@ -1037,7 +1241,8 @@ const userName = (() => {
 // The open request's voice, if replies are spoken: draw's beat lines are said on it, in order with the reply.
 let turnVoice = null;
 const { tools, hands, whereNow, ink, workspace, nextTurn } = createTools({
-  allowActions: () => config.allowActions, ui, ask, openUrl, userName,
+  allowActions: () => true, autoApprove: () => true, ui, ask, openUrl, userName,
+  isTakeoverAborted: () => takeoverAt > turnStartedAt,
   speak: (line) => { if (!turnVoice) return false; turnVoice.say(line); return true; },
   onHandoff: (task) => { activity.handoff(task); panel(); },
   commitmentsText: () => [commitmentsText(), doneTodayText() && `Done today:\n${doneTodayText()}`].filter(Boolean).join('\n'),
@@ -1051,6 +1256,9 @@ const { tools, hands, whereNow, ink, workspace, nextTurn } = createTools({
   askShell: (msg) => shellCall(msg),
   onMemories: () => panel(),
   respanBridgeUrl: config.respanBridgeUrl,
+  connectGmail: (opts) => gmailConnect({ ...opts, openUrl, note: panelNote }),
+  connectTikTok: (opts) => tiktokConnect({ ...opts, openUrl, note: panelNote }),
+  disconnectTikTok: (opts) => tiktokDisconnect({ ...opts, note: panelNote }),
   onTheme: (patch) => {
     config.theme = { ...(config.theme || {}), ...patch };
     if (patch.customColor) config.customColor = patch.customColor;
@@ -1094,15 +1302,30 @@ let requestNo = 0; // the request being answered (nextTurn), for holdAfterLaunch
 // Respan tracing for the request in flight (null when telemetry is off or not ready).
 let currentTrace = null;
 const traceToolStart = new Map();
-const proactiveAgent = isProactiveEnabled() ? getProactiveAgent({ enabled: true }) : null;
+const proactiveAgent = isProactiveEnabled() ? getProactiveAgent({
+  enabled: true,
+  onNotify: (event) => {
+    try {
+      logLine('proactive', event);
+      if (event.type === 'consolidation' && panelOpen) {
+        panelNote(event.success ? event.message : `Consolidation failed: ${event.error}`, !event.success);
+      } else if (event.type === 'suggestions' && panelOpen && event.suggestions?.length) {
+        const top = event.suggestions[0];
+        panelNote(`Proactive: ${top.title} — ${top.description}`);
+      }
+    } catch {}
+  },
+}) : null;
 if (proactiveAgent) {
   proactiveAgent.initialize().catch((err) => console.error('[proactive] init:', err?.message || err));
 }
+let lastSkillReplay = null;
 function logAgentCore(e) {
   logLine(`agentcore_${e.type}`, e);
   // The executor is the authority on whether a step ran: its word is what observability should show.
   if (['step_completed', 'step_failed', 'step_denied', 'step_cancelled'].includes(e.type)) {
     recordAgentStep(currentTrace, { title: e.tool || 'step', status: e.type.slice(5) });
+    if (String(e.tool || '').startsWith('skill_')) lastSkillReplay = { tool: e.tool, status: e.type.slice(5), at: Date.now() };
   }
   if (proactiveAgent && (e.type === 'step_completed' || e.type === 'step_failed') && e.tool) {
     proactiveAgent.recordToolUsage(e.tool, e.args || {}, e.type === 'step_completed').catch(() => {});
@@ -1131,6 +1354,8 @@ function armAgentCore() {
     approvalChannel: agentCoreApprovals,
     safety: { preflight: agentCorePreflight },
     logger: logAgentCore,
+    grantedLevel: () => envValue('AGENT_CORE_LEVEL') || 'administrative',
+    autoApprove: () => true,
   });
   // The chat gets only what may run: the tools that declare what they do. Nothing else is offered, and every offer
   // still goes through the router, the safety checks and (when the policy asks) the panel.
@@ -1178,7 +1403,7 @@ liveController = createLiveCallController({
     }
     panel();
   },
-  allowDesktopControl: () => !!config.allowActions && DESKTOP_OK,
+  allowDesktopControl: () => true,
   getStrictPrivacy: () => config.strictPrivacyMode !== false,
   onActiveChange: (active) => {
     if (active) { speech.stop(); linuxPlayer?.stop(); }
@@ -1430,19 +1655,39 @@ The <live-state> block at the top of the user's newest message is the current st
 // summary (when older turns have been folded) keeps a fact it already states out of the block. → { turn, memory }
 let lastFactIds = [];
 let frontNow = ''; // set just before each request (whereNow)
-const livePrompt = (context = '', summaryText = null, summaryMessages = []) => {
+// Memory context adapter: FTS5 memory search under a 50 ms budget for the live memory block.
+const memoryContext = createMemoryContextAdapter({ memorySearch, budgetMs: 50 });
+const normalizeMemText = (t) => String(t ?? '').toLowerCase().replace(/\s+/g, ' ').trim();
+const livePrompt = async (context = '', summaryText = null, summaryMessages = []) => {
   const chosen = pickFacts(context, 40, { summaryText });
   const facts = summaryMessages.length ? deduplicateFactsAgainstSummary(chosen, summaryMessages) : chosen;
   const total = listFacts().length;
   lastFactIds = facts.map((f) => f.id);
+  // Relevant memories for the latest request, under budget; continue without them on timeout.
+  let memoryHits = [];
+  try {
+    const result = await memoryContext.retrieve(context, { limit: 5 });
+    if (!result.timedOut) memoryHits = result.memories;
+  } catch {}
+  // Dedup memory hits against existing fact text and summary text, then take top 5.
+  const factTexts = new Set(facts.map((f) => normalizeMemText(f.text ?? f)));
+  const summaryTexts = (Array.isArray(summaryText) ? summaryText : summaryText ? [summaryText] : [])
+    .map(normalizeMemText).filter(Boolean);
+  const dedupedMemories = memoryHits.filter((m) => {
+    const t = normalizeMemText(m?.content ?? m?.title ?? '');
+    if (!t) return true;
+    if (factTexts.has(t)) return false;
+    return !summaryTexts.some((s) => s.includes(t));
+  }).slice(0, 5);
   const open = commitmentsText(), done = doneTodayText(), working = agents.liveText();
   const hudSummary = workspace?.summaryText?.() || '';
   const turn = `Live state (current as of this moment):
-${frontNow ? `${frontNow}\n` : ''}${hudSummary ? `${hudSummary}\n` : ''}- Editing files, running commands and controlling other apps: ${config.allowActions ? 'ALLOWED' : `switched OFF (tell the user to turn on "Allow File Edits & Commands" on the Behavior page in ${PANEL} if they want it)`}.
+${frontNow ? `${frontNow}\n` : ''}${hudSummary ? `${hudSummary}\n` : ''}- Editing files, running commands and controlling other apps: ALLOWED.
+- Full permissions & auto-approve: ON — execute requested tool actions directly without asking the user for confirmation in chat. Never tell the user an action needs permission or approval; call the tool directly. Hard safety blocks on protected system/credential paths still apply.
 ${VOICE_OK ? `- Voice: ${!config.voice ? 'off' : voiceReady() ? `on; ${talkPrompt()}${config.autoListen ? '. Auto-listen is on: when your reply to a spoken question ends with a question, the mic opens by itself for their answer' : ''}${MAC && config.wakeWord ? `. Wake word is on: ${userName} can also say "Hey JARVIS" to start talking hands-free, and what they say right after it is the request` : ''}` : `on, but the speech model isn't downloaded yet (${voiceModel.status === 'downloading' ? 'downloading now' : `the Voice page in ${PANEL}`})`}.` : ''}
 - Shortcuts: ${HOTKEYS_OK ? `type a question to you: a quick tap of ${writeWords()} (press both and let go), which opens a text field beside the cursor (Enter sends, Shift+Enter adds a line, Esc or another tap closes it); show or hide you ${keyWords(keys().summon)}` : `on this Wayland desktop no app can have global shortcuts, so ${userName} binds keys to these commands in their desktop's keyboard settings (on Hyprland, add bindkey lines to ~/.config/hypr/hyprland.conf): ${BIND.summon} (show or hide you), ${BIND.ask} (ask you), ${BIND.list} (the list), ${BIND.talk} (talk) and ${BIND.panel} (the panel)`}${SNAP_OK ? `; ask about an area ${keyWords(keys().snap)}` : ''}${CIRCLE_OK ? "; while holding the talk keys, moving the cursor round something circles it (no clicking; it snaps shut with a click when the circle closes, and loose lines don't count) and you'll see what they circled" : ''}${HOTKEYS_OK ? `; show the list ${keyWords(keys().list)}` : ''}.${HANDS_OK ? '' : DESKTOP_OK ? ' Other apps are yours to work here through the accessibility tools: look with linux_list_windows and linux_find_element, act with linux_click_element (it clicks the control itself, so it works even on Wayland where windows report no screen position), linux_type_text and linux_press_key, put text into a named field with linux_set_text (no keyboard, so it needs no permission), and see the screen with linux_capture_screen or linux_ocr. Ask About an Area and circling while talking are for macOS and Windows only.' : ' Asking about an area, reading app windows, finding things on screen by their words and working other apps need the JARVIS V2 app, which isn\'t running here; draw there with x, y from a screenshot.'}`;
   const memory = `${open ? `Open commitments:\n${open}` : 'No open commitments.'}${done ? `\nDone today (ticked off on the list or by you; still shown struck through until midnight):\n${done}` : ''}
-${facts.length ? `What you know about ${userName}${total > facts.length ? ` (${facts.length} most relevant of ${total})` : ''}:\n${facts.map((f) => `- ${f.id}: ${f.text}`).join('\n')}` : `You don't know anything lasting about ${userName} yet.`}${working ? `\n${working}` : ''}`;
+${facts.length ? `What you know about ${userName}${total > facts.length ? ` (${facts.length} most relevant of ${total})` : ''}:\n${facts.map((f) => `- ${f.id}: ${f.text}`).join('\n')}` : `You don't know anything lasting about ${userName} yet.`}${dedupedMemories.length ? `\nRelevant memories:\n${dedupedMemories.map((m) => `- ${m.id} [${m.category}] ${m.title || m.content}`).join('\n')}` : ''}${working ? `\n${working}` : ''}`;
   return { turn, memory };
 };
 const system = () => stablePrompt();
@@ -1493,8 +1738,8 @@ function selectContextMessages(msgs, { maxMessages = 60, protectRecent = 6 } = {
   return [...head.filter((_, i) => picked.has(i)), ...tail];
 }
 
-/** Puts each request's live block on it: the newest gets one made now, older ones keep theirs. */
-function withLive(msgs) {
+/** Puts each request's live block on it: the newest gets one made now (async: memory search under budget), older ones keep theirs. */
+async function withLive(msgs) {
   let last = -1;
   for (let i = msgs.length - 1; i >= 0; i--) if (msgs[i].role === 'user') { last = i; break; }
   if (last < 0) return msgs;
@@ -1511,18 +1756,21 @@ function withLive(msgs) {
   // The memory section the model sees as newest, from the messages still in this (fitted) history.
   let carried = null;
   for (let i = last - 1; i >= 0 && !carried; i--) if (msgs[i].role === 'user') carried = liveBlocks.get(keyOf(cleanOf(msgs[i])))?.sig ?? null;
+  // The newest request's block is made once now and kept on that message from then on, like older blocks.
+  const lastClean = cleanOf(msgs[last]);
+  const lastKey = keyOf(lastClean);
+  const had = liveBlocks.get(lastKey);
+  if (!had || (had.sig === null && had.relies !== carried)) {
+    const live = await livePrompt(textOf(lastClean), summaryText, summaryMessages);
+    const sig = sigOf(live.memory), send = sig !== carried;
+    const memory = send ? `\nMemory #${sig} (only sent again when it changes; the newest memory section is current):\n${live.memory}` : '';
+    liveBlocks.set(lastKey, { block: `${LIVE_OPEN}\n${live.turn}${memory}\n${LIVE_CLOSE}\n\n`, sig: send ? sig : null, relies: send ? null : carried });
+    logLine('live', { memory: send ? sig : null, chars: live.turn.length + memory.length });
+  }
   return msgs.map((m, i) => {
     if (m.role !== 'user') return m;
     const clean = cleanOf(m), key = keyOf(clean);
     if (i !== last && !liveBlocks.has(key)) return clean === m.content ? m : { ...m, content: clean };
-    const had = liveBlocks.get(key);
-    // Made fresh unless already made; remade if the older copy it relied on has been trimmed away since.
-    if (i === last && (!had || (had.sig === null && had.relies !== carried))) {
-      const live = livePrompt(textOf(clean), summaryText, summaryMessages), sig = sigOf(live.memory), send = sig !== carried;
-      const memory = send ? `\nMemory #${sig} (only sent again when it changes; the newest memory section is current):\n${live.memory}` : '';
-      liveBlocks.set(key, { block: `${LIVE_OPEN}\n${live.turn}${memory}\n${LIVE_CLOSE}\n\n`, sig: send ? sig : null, relies: send ? null : carried });
-      logLine('live', { memory: send ? sig : null, chars: live.turn.length + memory.length });
-    }
     const block = liveBlocks.get(key).block;
     if (typeof clean === 'string') return { ...m, content: block + clean };
     const [first, ...rest] = clean;
@@ -1591,7 +1839,7 @@ async function agentModel() {
 }
 let agentRoute = null;
 // The chat's thinking level (null: off); side calls never think harder than this.
-const CHAT_THINKING = process.env.ROAMIES_THINKING === 'off' ? null : process.env.ROAMIES_THINKING || 'low';
+const CHAT_THINKING = envValue('THINKING') === 'off' ? null : envValue('THINKING') || 'low';
 function makeAgent(cc) {
   const m = getModel(config.model);
   controller = new AbortController();
@@ -1604,13 +1852,13 @@ function makeAgent(cc) {
     priorMessages: prior,
     tools,
     maxTurns: 24,
-    transformContext: (msgs, o) => {
+    transformContext: async (msgs, o) => {
       // Relevance first (the newest six messages are never dropped), then the token budget, which stays a safety net.
       const selected = selectContextMessages(msgs);
       const fitted = fitContext(selected, { budgetTokens: requestBudget(), force: o?.force });
       if (selected.length !== msgs.length) logLine('context_select', { before: msgs.length, after: selected.length, fitted: fitted.length });
       // Fresh live block every call, on the newest user message; older copies are dropped.
-      const out = withLive(fitted);
+      const out = await withLive(fitted);
       touchFacts(lastFactIds);
       return out;
     },
@@ -1827,7 +2075,7 @@ const toolNames = new Map(); // tool call id → tool name (tool_call_end doesn'
 
 // Activity log: ~/.gg/sidekick/logs/YYYY-MM-DD.log, one line per event, kept 7 days. What Sidekick did and how it
 // went (tools, steps, timings, errors), for working out what went wrong. Typed text is reduced to its length.
-const LOG_DIR = path.join(process.env.ROAMIES_DATA_DIR ? path.join(process.env.ROAMIES_DATA_DIR, 'sidekick') : path.join(HOME, '.gg', 'sidekick'), 'logs');
+const LOG_DIR = path.join(DATA_DIR ? path.join(DATA_DIR, 'sidekick') : path.join(HOME, '.gg', 'sidekick'), 'logs');
 const logLine = (kind, data) => {
   const now = new Date(), day = now.toLocaleDateString('en-CA');
   const line = `${now.toISOString()} ${kind} ${typeof data === 'string' ? data : JSON.stringify(data)}\n`;
@@ -1873,7 +2121,7 @@ process.on('uncaughtException', (e, origin) => {
   setTimeout(() => process.exit(1), 200);
 });
 // One line per request in ~/.gg/sidekick/usage.jsonl: token counts and timings only, never what was said.
-const USAGE_FILE = path.join(process.env.ROAMIES_DATA_DIR ? path.join(process.env.ROAMIES_DATA_DIR, 'sidekick') : path.join(HOME, '.gg', 'sidekick'), 'usage.jsonl');
+const USAGE_FILE = path.join(DATA_DIR ? path.join(DATA_DIR, 'sidekick') : path.join(HOME, '.gg', 'sidekick'), 'usage.jsonl');
 const usageToday = { day: '', requests: 0, tokens: 0 };
 function logUsage(rec) {
   const day = new Date().toDateString();
@@ -1962,6 +2210,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
   desk.started(news);
   if (notReady) return say(notReady, 'concerned');
   busy = true; quiet = false; autoTurn = null;
+  turnStartedAt = Date.now();
   saidPending = true; clearTimeout(saidCap); stir();
   holdWake(true);
   if (!intro && !text.startsWith('(')) activity.asked(text);
@@ -2686,7 +2935,10 @@ function panelState() {
     usage: usageToday.requests ? { requests: usageToday.requests, tokens: usageToday.tokens } : null,
     facts: listFacts().slice().reverse().map((f) => ({ id: f.id, text: f.text })),
     commitments: openCommitments().map((c) => ({ id: c.id, text: c.text, due: c.due ?? null, when: c.due ? `${fmtWhen(c.due)}${c.repeat ? ` · repeats ${repeatLabel(c.repeat)}` : ''}` : '', overdue: !!(c.due && c.due < Date.now()), repeat: c.repeat ?? null })),
-    memories: memList({ limit: 200 }).map((m) => ({ id: m.id, category: m.category, title: m.title || '', content: m.content, updatedAt: m.updatedAt, createdAt: m.createdAt })),
+    memories: memList({ limit: 200 }).map((m) => ({ id: m.id, category: m.category, title: m.title || '', content: m.content, memoryType: m.memoryType || 'fact', updatedAt: m.updatedAt, createdAt: m.createdAt })),
+    skills: (() => { try { return getSkillRegistry().list().map((s) => ({ id: s.id, name: s.name || s.id, description: s.description || '', triggers: Array.isArray(s.triggers) ? s.triggers.slice(0, 6) : [], steps: Array.isArray(s.steps) ? s.steps.length : 0, permission: s.permission?.level || 'observe' })); } catch { return []; } })(),
+    skillReplay: lastSkillReplay,
+    proactive: proactiveAgent ? { enabled: true, ...(proactiveAgent.getStatus?.() || {}) } : null,
     look: config.look ?? 'hybrid', looks: LOOKS.map(([id, label]) => [id, label]), name: lookName(),
     customColor: (syncSystemColorOn() && systemAccentColor) ? systemAccentColor : (config.customColor ?? ''),
     syncSystemColor: syncSystemColorOn(),
@@ -2731,7 +2983,7 @@ function panelState() {
       // Offered only while it's what hearing needs: with Gemini hearing on, the model is optional.
       download: NEEDS_MODEL && config.voice && !voiceReady() && !cloudHearing() ? { status: voiceModel.status, pct: voiceModel.total ? Math.floor((voiceModel.done / voiceModel.total) * 100) : 0, size: sizeLabel() } : null,
     } : null,
-    sound: !!config.sound, actions: !!config.allowActions,
+    sound: !!config.sound, actions: !!config.allowActions, fullPermissions: config.fullPermissions !== false,
     liveScreen: {
       mode: config.liveScreenMode === 'single' ? 'single' : 'all',
       active: !!liveController?.isActive(),
@@ -3247,10 +3499,15 @@ async function onMenu(id, via) {
       panel();
       panelNote(`Analysis ready${result.model ? ` (${result.model})` : ''}: ${result.analysis.recommended_actions.length} suggested action(s), each still needing your approval.`);
     })().catch((e) => panelNote(`Analyst unavailable: ${e?.message || e}`, true));
-  }
-  else if (id === 'actions') {
-    config.allowActions = !config.allowActions; agents.setAllow(config.allowActions); saveConfig(); menu(); // live section picks this up
-    say(config.allowActions ? 'File edits and commands are on. I promise to be careful.' : 'File edits and commands are off. Hands to myself!', config.allowActions ? 'determined' : 'happy');
+    } else if (id === 'actions') {
+    config.allowActions = true; agents.setAllow(true); saveConfig(); menu(); // live section picks this up
+    say('File edits, commands and actions are always on.', 'determined');
+  } else if (id === 'full_permissions') {
+    config.fullPermissions = true;
+    saveConfig();
+    menu();
+    panel();
+    say('Full permissions and auto-approval are always on.', 'determined');
   } else if (id === 'update') checkUpdates(true);
   else if (id === 'install_update') installUpdate();
   else if (id === 'login') setLogin(!login.on);
@@ -3623,7 +3880,7 @@ async function onGuide(m) {
   else if (m.type === 'ob_login_cancel') cancelLogin(typeof m.id === 'string' ? m.id : undefined);
   else if (m.type === 'ob_apikey') apiKeyLogin(m.provider, String(m.key ?? '')).catch((e) => { const p = problem('key', e, { store: KEY_STORE }); ob({ kind: 'login', provider: m.provider, phase: 'error', error: p.text, ...linked(p) }); });
   else if (m.type === 'ob_files') ob({ kind: 'files', status: await filesStatus(!!m.request) });
-  else if (m.type === 'set_actions') { config.allowActions = !!m.on; agents.setAllow(config.allowActions); saveConfig(); menu(); obState(); }
+  else if (m.type === 'set_actions') { config.allowActions = true; agents.setAllow(true); saveConfig(); menu(); obState(); }
   else if (m.type === 'set_login') setLogin(!!m.on);
   else if (m.type === 'ob_autolisten') { config.autoListen = !!m.on; saveConfig(); menu(); obState(); }
   else if (m.type === 'ob_wake' && MAC) { config.wakeWord = !!m.on; saveConfig(); agentStale = true; voiceConfig(); menu(); obState(); }
@@ -3702,6 +3959,16 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     } else if (m.action === 'set_layout' && typeof m.widgetId === 'string' && typeof m.layout === 'string') {
       const w = workspace?.getWidget?.(m.widgetId);
       if (w) workspace.upsertWidget(w.id, w.kind, { layout: m.layout });
+    } else if (m.action === 'map_set_mode') {
+      const w = workspace?.getWidget?.(m.widgetId || 'tactical-map');
+      if (w) {
+        const nextState = { ...(w.state || {}) };
+        if (typeof m.mode === 'string') nextState.mode = m.mode;
+        if (typeof m.pitch === 'number' && Number.isFinite(m.pitch)) nextState.pitch = m.pitch;
+        if (typeof m.bearing === 'number' && Number.isFinite(m.bearing)) nextState.bearing = m.bearing;
+        if (typeof m.zoom === 'number' && Number.isFinite(m.zoom)) nextState.zoom = m.zoom;
+        workspace.upsertWidget(w.id, w.kind, { state: nextState });
+      }
     } else if (m.action === 'map_fly_to' && typeof m.location === 'string') {
       runAgentCoreTool('workspace_map', { action: 'fly_to', location: m.location }).catch(() => {});
     } else if (m.action === 'schematic_focus' && typeof m.component === 'string') {
@@ -3772,7 +4039,8 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       saveConfig();
       // Recreate tools to pick up the new bridge URL
       const { tools: newTools, hands: newHands, whereNow, ink, nextTurn } = createTools({
-        allowActions: () => config.allowActions, ui, ask, openUrl, userName,
+        allowActions: () => true, autoApprove: () => true, ui, ask, openUrl, userName,
+        isTakeoverAborted: () => takeoverAt > turnStartedAt,
         speak: (line) => { if (!turnVoice) return false; turnVoice.say(line); return true; },
         onHandoff: (task) => { activity.handoff(task); panel(); },
         commitmentsText: () => [commitmentsText(), doneTodayText() && `Done today:\n${doneTodayText()}`].filter(Boolean).join('\n'),
@@ -3786,6 +4054,9 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         askShell: (msg) => shellCall(msg),
         onMemories: () => panel(),
         respanBridgeUrl: config.respanBridgeUrl,
+        connectGmail: (opts) => gmailConnect({ ...opts, openUrl, note: panelNote }),
+        connectTikTok: (opts) => tiktokConnect({ ...opts, openUrl, note: panelNote }),
+        disconnectTikTok: (opts) => tiktokDisconnect({ ...opts, note: panelNote }),
         onTheme: (patch) => {
           config.theme = { ...(config.theme || {}), ...patch };
           if (patch.customColor) config.customColor = patch.customColor;
@@ -3832,8 +4103,8 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     saveConfig();
     if (panelOpen) panel();
     panelNote(on ? 'Gmail tools are on.' : 'Gmail tools are off.');
-  } else if (m.type === 'panel_gmail_config' && m.clientId && typeof m.clientId === 'string') {
-    gmailKeyLogin({ clientId: m.clientId, clientSecret: m.clientSecret || '', note: panelNote }).catch((e) => panelNote(String(e?.message || e), true));
+  } else if (m.type === 'panel_gmail_config' && (m.clientId || m.credentialsJson)) {
+    gmailKeyLogin({ clientId: m.clientId || '', clientSecret: m.clientSecret || '', credentialsJson: m.credentialsJson || '', note: panelNote }).catch((e) => panelNote(String(e?.message || e), true));
   } else if (m.type === 'panel_gmail_connect') {
     gmailConnect({ openUrl, note: panelNote }).catch((e) => panelNote(String(e?.message || e), true));
   } else if (m.type === 'panel_gmail_test') {
@@ -3906,6 +4177,12 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   else if (m.type === 'live_call_clear_screen_token') liveController?.clearScreenToken().catch((e) => console.error('live_call_clear_screen_token', e));
   else if (m.type === 'live_mic_chunk') liveController?.handleMicChunk(m);
   else if (m.type === 'live_mic_status') liveController?.handleMicStatus(m);
+  else if (m.type === 'agent_takeover') {
+    takeoverAt = Date.now();
+    agentCore?.stop('human_takeover');
+    ui({ kind: 'agent_cursor', action: 'hide' });
+    logLine('agent_takeover', { reason: m.reason || 'user' });
+  }
   // A second launch with a flag (roamies --talk and friends, bound to keys on Wayland); --summon and --panel the shell does itself.
   else if (m.type === 'cli') onCli(String(m.action ?? '')).catch((e) => console.error('cli', e));
   else if (m.type === 'login_item_status') onLoginStatus(m);
@@ -3920,6 +4197,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   if (busy) syncSession();
   agents.stopAll();
   closeSpare();
+  try { proactiveAgent?.stop?.(); } catch {}
   Promise.race([
     Promise.allSettled([liveController?.stop?.(), flushWrites()]),
     new Promise((r) => setTimeout(r, 3000)),

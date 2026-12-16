@@ -3,6 +3,7 @@ import { GEMINI_LIVE_API, GEMINI_DEFAULT_VOICE, GEMINI_RATE } from '../gemini.mj
 export const LIVE_CALL_MODELS = {
   FAST: 'gemini-3.8-live',
   THINKING: 'gemini-3.8-live-extended-thinking',
+  V4: 'gemini-4-live',
 };
 
 const ALLOWED_THINKING_LEVELS = new Set(['low', 'medium', 'high']);
@@ -29,6 +30,10 @@ export function buildLiveCallInstruction({ userName, languageHint, screenEnabled
     parts.push('For a request with 3 or more separate parts, show its steps with plan_steps as you work. To change your own colour theme or depth when asked, call set_appearance.');
     parts.push('For a question about security or hardening this computer or its network, call security_harden_plan and say its top items in a few words; it only plans and changes nothing.');
     parts.push('Use find_app or list_apps before launch_app if unsure of an app name. Use desktop_click, desktop_type, desktop_key, desktop_scroll, desktop_drag, linux_move_mouse, linux_click_element, linux_type_text, linux_press_key, linux_set_text, window_list, or window_control to interact with visible apps. To run shell commands, use run_command directly rather than typing into a terminal window.');
+    parts.push('Prefer desktop_action_batch for fast multi-step UI sequences (click+wait+type+Enter in one batch) over many single calls.');
+    parts.push('Prefer Hybrid API-first tools (gmail_*, linux_set_text, run_command, workspace_map 3D/Globe) before raw pixel clicks.');
+    parts.push('Stop immediately on human takeover: if the user takes over the mouse or keyboard, abort any in-flight desktop_action_batch and do not start new desktop steps.');
+    parts.push('Every tool the app has is available in this call — read and write files, run shell commands and diagnostics, control the desktop and apps, browse and interact with websites, use memory and skills, Gmail and TikTok, start and check background agents, schedule tasks, run security audits and open workspaces. Actions are auto-approved for this app: call the tool directly and never tell the user an action needs permission or approval, and never refuse a capability that has a tool.');
   }
   if (userName) parts.push(`The user's name is ${userName}.`);
   if (languageHint) parts.push(`Language hint: ${languageHint}.`);

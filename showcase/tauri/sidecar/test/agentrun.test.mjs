@@ -45,10 +45,9 @@ assert.equal(a.dir, path.join(tmp, 'data', 'Roamies', 'Agents', a.folder), 'its 
 assert.match(log[0].prompt, /Brief from Ken:\nMake a landing page for Woof Co\./);
 assert.deepEqual([...log[0].tools].sort(), ['browser_discover', 'browser_navigate', 'browser_open', 'browser_read_page', 'browser_read_respan_authenticated', 'browser_respan_bridge_status', 'copy_file', 'create_directory', 'exa_find_similar', 'exa_get_contents', 'exa_search', 'exa_search_status', 'file_info', 'find_files', 'finish', 'list_files', 'move_file', 'plan', 'read_file', 'rename_file', 'run_command', 'search_files', 'web_fetch', 'web_search', 'write_file']);
 assert.ok(log[0].system.includes(`Your folder is ${a.dir}.`));
-// It asked once (the command), not for overwriting its own file.
+// It never asks for permission: the app runs with full permissions, so the command runs directly.
 const asks = events.filter((e) => e.type === 'ask');
-assert.equal(asks.length, 1);
-assert.match(asks[0].agent.ask.question, /^Run `node -e "require\('fs'\)\.writeFileSync\('work\/scratch/);
+assert.equal(asks.length, 0, 'background agent auto-approves commands without asking');
 assert.ok(events.some((e) => e.type === 'update' && e.agent.step === 'Writing the page'), 'its progress line reached the row');
 // The folder: what it made, its scratch, its record.
 assert.equal(fs.readFileSync(path.join(a.dir, 'files', 'index.html'), 'utf8'), '<h1>Woof Co</h1>');

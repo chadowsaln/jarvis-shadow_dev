@@ -11,16 +11,14 @@ import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
+import { baseDir } from './env-compat.mjs';
 
 export const CATEGORIES = Object.freeze(['preferences', 'projects', 'conversations', 'tasks']);
 /** Kinds of memory, per the V2.5 memory model. Old rows migrate as facts. */
 export const MEMORY_TYPES = Object.freeze(['fact', 'episode', 'procedure', 'preference', 'commitment']);
 /** The schema this module understands; stored in `PRAGMA user_version`. */
 export const SCHEMA_VERSION = 2;
-export const MEMORY_DB_PATH = () => process.env.ROAMIES_DATA_DIR
-  ? path.join(process.env.ROAMIES_DATA_DIR, 'sidecar', 'memory.sqlite')
-  : path.join(os.homedir(), '.gg', 'sidecar', 'memory.sqlite');
+export const MEMORY_DB_PATH = () => path.join(baseDir(), 'sidecar', 'memory.sqlite');
 
 let db = null;
 const embeddingCache = new Map();

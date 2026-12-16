@@ -4,10 +4,10 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, renameSync } from 'node:fs';
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
+import { dataDir, envValue } from './env-compat.mjs';
 
-export const DIR = process.env.ROAMIES_DATA_DIR ? path.join(process.env.ROAMIES_DATA_DIR, 'sidekick') : path.join(os.homedir(), '.gg', 'sidekick');
+export const DIR = dataDir();
 const SESSIONS = path.join(DIR, 'sessions');
 const MEMORY = path.join(DIR, 'memory.json');
 const SESSION_FILE = /^\d{8}-\d{6}-[a-z0-9]{6}\.json$/;
@@ -183,7 +183,7 @@ export const SUMMARY_HEAD = '[Summary of the earlier conversation, written by th
 export const isSummary = (m) => m?.role === 'user' && typeof m.content === 'string' && m.content.startsWith(SUMMARY_HEAD);
 
 /** Input tokens at which the conversation is folded: 75 % of the request budget, or ROAMIES_COMPACT_AT. */
-export function compactTrigger(budgetTokens, override = process.env.ROAMIES_COMPACT_AT) {
+export function compactTrigger(budgetTokens, override = envValue('COMPACT_AT')) {
   const n = Number(override);
   return n > 0 ? n : Math.round(budgetTokens * 0.75);
 }

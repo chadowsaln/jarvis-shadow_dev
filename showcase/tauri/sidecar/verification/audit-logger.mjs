@@ -2,11 +2,12 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { envValue } from '../env-compat.mjs';
 import { redactArgs, redactLiveEvent } from '../safety.mjs';
 
 export class AuditLogger {
   constructor(opts = {}) {
-    const envDir = process.env.ROAMIES_DATA_DIR || process.env.JARVIS_DATA_DIR;
+    const envDir = envValue('DATA_DIR');
     this.logDir = opts.logDir || (envDir ? path.join(envDir, 'audit') : path.join(os.homedir(), '.local', 'share', 'jarvis-v2', 'audit'));
     this.sessionId = opts.sessionId || `session_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     this.logFile = path.join(this.logDir, `${this.sessionId}.jsonl`);

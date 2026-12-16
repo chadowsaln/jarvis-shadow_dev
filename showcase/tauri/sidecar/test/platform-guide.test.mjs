@@ -59,9 +59,16 @@ describe('platform-guide: skill content', () => {
     assert.ok(content.includes('LINUX & DESKTOP CONTROL'));
     assert.ok(content.includes('WEB SEARCH & BROWSER INTELLIGENCE'));
     assert.ok(content.includes('PERSISTENT MEMORY, COMMITMENTS & SKILLS'));
+    assert.ok(content.includes('TIKTOK CONNECTOR'));
     assert.ok(content.includes('SECURITY GUARDIAN'));
     assert.ok(content.includes('AUTONOMOUS BACKGROUND AGENTS'));
     assert.ok(content.includes('APPEARANCE, PLANNING & SHORTCUTS'));
+    assert.ok(content.includes('PERMISSIONS & AUTO-APPROVE'));
+    assert.ok(content.includes('3D'));
+    assert.ok(content.includes('globe'));
+    assert.ok(content.includes('fullPermissions'));
+    assert.ok(content.includes('gmail_connect'));
+    assert.ok(content.includes('gmail_labels'));
     assert.ok(content.includes(PLATFORM_GUIDE_VERSION));
   });
 
@@ -77,6 +84,19 @@ describe('platform-guide: skill content', () => {
     assert.ok(content.includes('memory_save'));
     assert.ok(content.includes('security_harden_plan'));
     assert.ok(content.includes('about_littleboy'));
+    assert.ok(content.includes('desktop_action_batch'));
+    assert.ok(content.includes('tiktok_status'));
+    assert.ok(content.includes('tiktok_video'));
+    assert.ok(content.includes('tiktok_connect'));
+    assert.ok(content.includes('tiktok_disconnect'));
+    assert.ok(content.includes('tiktok_profile'));
+    assert.ok(content.includes('tiktok_videos'));
+    assert.ok(content.includes('tiktok_analytics'));
+    assert.ok(content.includes('Instant Human Takeover'));
+    assert.ok(content.includes('agent_cursor'));
+    assert.ok(content.includes('JARVIS Ghost Cursor'));
+    assert.ok(content.includes('gemini-4-live'));
+    assert.ok(content.includes('JARVIS_LIVE_MODEL'));
   });
 });
 
@@ -196,7 +216,7 @@ describe('platform-guide: sidekick wiring', () => {
   it('PLATFORM_SKILL_ID, PLATFORM_MEMORY_TITLE, PLATFORM_GUIDE_VERSION are exported', () => {
     assert.strictEqual(PLATFORM_SKILL_ID, 'jarvis-platform-capabilities');
     assert.strictEqual(PLATFORM_MEMORY_TITLE, 'JARVIS V2 Platform Capabilities & Tool Guide');
-    assert.strictEqual(PLATFORM_GUIDE_VERSION, '1.1.0');
+    assert.strictEqual(PLATFORM_GUIDE_VERSION, '1.4.0');
   });
 
   it('sidekick.mjs contains seedPlatformCapabilities call', async () => {

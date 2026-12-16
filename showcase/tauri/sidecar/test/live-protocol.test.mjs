@@ -24,6 +24,8 @@ import {
   assert.ok(instr.includes('Alex'));
   assert.ok(instr.includes('ar/en'));
   assert.ok(instr.includes('tools'));
+  assert.ok(instr.includes('Every tool the app has is available in this call'), 'live call instruction states every tool is available');
+  assert.ok(instr.includes('never tell the user an action needs permission'), 'live call instruction forbids permission prompts');
 
   const multiInstr = buildLiveCallInstruction({
     userName: 'Alex',

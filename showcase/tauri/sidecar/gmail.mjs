@@ -45,6 +45,36 @@ export function keyFromEnv(env = process.env) {
   return null;
 }
 
+export function clientCredentialsFromEnv(env = process.env) {
+  const clientId = typeof env?.GMAIL_CLIENT_ID === 'string' ? env.GMAIL_CLIENT_ID.trim() : '';
+  const clientSecret = typeof env?.GMAIL_CLIENT_SECRET === 'string' ? env.GMAIL_CLIENT_SECRET.trim() : '';
+  if (clientId && clientSecret) return { clientId, clientSecret };
+  return null;
+}
+
+export function parseGoogleOAuthClientJson(raw) {
+  if (!raw) return null;
+  let obj = raw;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith('{')) return null;
+    try {
+      obj = JSON.parse(trimmed);
+    } catch {
+      return null;
+    }
+  }
+  if (!obj || typeof obj !== 'object') return null;
+  const src = obj.installed || obj.web || obj;
+  if (!src || typeof src !== 'object') return null;
+  const rawId = src.client_id ?? src.clientId;
+  const rawSecret = src.client_secret ?? src.clientSecret;
+  const clientId = typeof rawId === 'string' ? rawId.trim() : '';
+  const clientSecret = typeof rawSecret === 'string' ? rawSecret.trim() : '';
+  if (!clientId || !clientSecret) return null;
+  return { clientId, clientSecret };
+}
+
 export function credsOf(env = process.env) {
   if (!enabled) return null;
   if (savedCreds) return savedCreds;
@@ -164,7 +194,29 @@ export async function gmailProfile(opts = {}) {
   return { ok: true, email: data.emailAddress, messagesTotal: data.messagesTotal, threadsTotal: data.threadsTotal, historyId: data.historyId };
 }
 
-export async function gmailListMessages({ query = '', labelIds = [], maxResults = 10 } = {}, opts = {}) {
+export async function gmailListLabels(opts = {}) {
+  const { fetchImpl, signal, timeoutMs = 30000, env } = opts;
+  const creds = credsOf(env);
+  if (!creds) return { ok: false, error: 'Gmail not configured', status: 'not_configured', labels: [] };
+  const res = await gmailFetch('/labels', { method: 'GET' }, { fetchImpl, signal, timeoutMs, env });
+  if (!res.ok) {
+    const txt = await res.text().catch(() => '');
+    return { ok: false, error: safeError(`${res.status}: ${txt}`), status: res.status === 401 ? 'unauthorized' : 'error', labels: [] };
+  }
+  const data = await res.json();
+  return {
+    ok: true,
+    labels: (data.labels || []).map((l) => ({
+      id: l.id,
+      name: l.name,
+      type: l.type,
+      messagesUnread: l.messagesUnread ?? 0,
+      messagesTotal: l.messagesTotal ?? 0,
+    })),
+  };
+}
+
+export async function gmailListMessages({ query = '', labelIds = [], maxResults = 10, includeMetadata = true } = {}, opts = {}) {
   const { fetchImpl, signal, timeoutMs = 30000, env } = opts;
   const creds = credsOf(env);
   if (!creds) return { ok: false, error: 'Gmail not configured', status: 'not_configured', messages: [] };
@@ -177,11 +229,49 @@ export async function gmailListMessages({ query = '', labelIds = [], maxResults 
     return { ok: false, error: safeError(`${res.status}: ${txt}`), status: res.status === 401 ? 'unauthorized' : 'error', messages: [] };
   }
   const data = await res.json();
-  return { ok: true, messages: data.messages || [], nextPageToken: data.nextPageToken || null, resultSizeEstimate: data.resultSizeEstimate || 0 };
+  const messages = Array.isArray(data.messages) ? data.messages.map((m) => ({ ...m })) : [];
+  if (includeMetadata !== false && messages.length > 0) {
+    const limit = Math.min(15, messages.length);
+    const batchSize = 5;
+    for (let i = 0; i < limit; i += batchSize) {
+      const slice = messages.slice(i, i + batchSize);
+      const enriched = await Promise.all(slice.map(async (m) => {
+        if (!m?.id) return m;
+        try {
+          const metaRes = await gmailFetch(
+            `/messages/${encodeURIComponent(m.id)}?format=metadata&metadataHeaders=Subject&metadataHeaders=From&metadataHeaders=Date`,
+            { method: 'GET' },
+            { fetchImpl, signal, timeoutMs, env },
+          );
+          if (!metaRes.ok) return m;
+          const meta = await metaRes.json();
+          if (!meta || (!Array.isArray(meta.payload?.headers) && typeof meta.snippet !== 'string')) {
+            return m;
+          }
+          const headers = Array.isArray(meta.payload?.headers) ? meta.payload.headers : [];
+          const getHeader = (name) => headers.find((h) => String(h?.name || '').toLowerCase() === name)?.value || '';
+          return {
+            ...m,
+            subject: getHeader('subject'),
+            from: getHeader('from'),
+            date: getHeader('date'),
+            snippet: typeof meta.snippet === 'string' ? meta.snippet : '',
+            ...(Array.isArray(meta.labelIds) ? { labelIds: meta.labelIds } : {}),
+          };
+        } catch {
+          return m;
+        }
+      }));
+      for (let j = 0; j < enriched.length; j++) {
+        messages[i + j] = enriched[j];
+      }
+    }
+  }
+  return { ok: true, messages, nextPageToken: data.nextPageToken || null, resultSizeEstimate: data.resultSizeEstimate || 0 };
 }
 
-export async function gmailSearchMessages({ query = '', labelIds = [], maxResults = 10 } = {}, opts = {}) {
-  return gmailListMessages({ query, labelIds, maxResults }, opts);
+export async function gmailSearchMessages({ query = '', labelIds = [], maxResults = 10, includeMetadata = true } = {}, opts = {}) {
+  return gmailListMessages({ query, labelIds, maxResults, includeMetadata }, opts);
 }
 
 export async function gmailReadMessage({ id, maxChars = 8000 } = {}, opts = {}) {
@@ -342,15 +432,33 @@ export async function gmailSendMessage({ to, cc, bcc, subject, body, threadId, i
   return { ok: true, message: data };
 }
 
-export async function gmailModifyMessage({ id, action } = {}, opts = {}) {
+export async function gmailModifyMessage({ id, action, labelId } = {}, opts = {}) {
   const { fetchImpl, signal, timeoutMs = 30000, env } = opts;
   const creds = credsOf(env);
   if (!creds) return { ok: false, error: 'Gmail not configured', status: 'not_configured' };
   if (!id || !/^[A-Za-z0-9_-]{4,128}$/.test(id)) return { ok: false, error: 'Invalid message ID', status: 'invalid_argument' };
-  const validActions = { mark_read: { removeLabelIds: ['UNREAD'] }, mark_unread: { addLabelIds: ['UNREAD'] }, archive: { removeLabelIds: ['INBOX'] }, star: { addLabelIds: ['STARRED'] }, unstar: { removeLabelIds: ['STARRED'] }, trash: { addLabelIds: ['TRASH'] } };
-  const op = validActions[action];
+  const validActions = {
+    mark_read: { removeLabelIds: ['UNREAD'] },
+    mark_unread: { addLabelIds: ['UNREAD'] },
+    archive: { removeLabelIds: ['INBOX'] },
+    star: { addLabelIds: ['STARRED'] },
+    unstar: { removeLabelIds: ['STARRED'] },
+    trash: { addLabelIds: ['TRASH'] },
+  };
+  let endpoint = `/messages/${id}/modify`;
+  let op = validActions[action];
+  if (action === 'untrash') {
+    endpoint = `/messages/${id}/untrash`;
+    op = {};
+  } else if (!op && (action === 'add_label' || action === 'remove_label')) {
+    const lid = typeof labelId === 'string' ? labelId.trim() : '';
+    if (!lid || /[\r\n]/.test(lid)) {
+      return { ok: false, error: `${action} requires a valid non-empty labelId`, status: 'invalid_argument' };
+    }
+    op = action === 'add_label' ? { addLabelIds: [lid] } : { removeLabelIds: [lid] };
+  }
   if (!op) return { ok: false, error: `Unknown or disallowed action: ${action}`, status: 'invalid_argument' };
-  const res = await gmailFetch(`/messages/${id}/modify`, {
+  const res = await gmailFetch(endpoint, {
     method: 'POST',
     body: JSON.stringify(op),
   }, { fetchImpl, signal, timeoutMs, env });
@@ -485,13 +593,26 @@ export async function startGmailOAuthFlow({ clientId, clientSecret, openUrl, tim
     throw e;
   }
   const tokenData = await exchangeGmailAuthCode({ code, clientId, clientSecret, redirectUri, codeVerifier: verifier, fetchImpl });
-  const userRes = await (fetchImpl || fetch)(OAUTH_USERINFO_URL, {
-    headers: { Authorization: `Bearer ${tokenData.accessToken}` },
-  });
   let email = null;
-  if (userRes.ok) {
-    const userData = await userRes.json();
-    email = userData.email;
+  try {
+    const profRes = await (fetchImpl || fetch)(`${GMAIL_API_BASE}/profile`, {
+      headers: { Authorization: `Bearer ${tokenData.accessToken}` },
+    });
+    if (profRes.ok) {
+      const profData = await profRes.json();
+      email = profData.emailAddress || null;
+    }
+  } catch {}
+  if (!email) {
+    try {
+      const userRes = await (fetchImpl || fetch)(OAUTH_USERINFO_URL, {
+        headers: { Authorization: `Bearer ${tokenData.accessToken}` },
+      });
+      if (userRes.ok) {
+        const userData = await userRes.json();
+        email = userData.email || null;
+      }
+    } catch {}
   }
-  return { ...tokenData, email };
+  return { ok: true, ...tokenData, email };
 }

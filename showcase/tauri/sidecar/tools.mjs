@@ -12,14 +12,14 @@ import { BROWSER_ACTIONS, browserDiscover, browserOpenUrl, browserStatusText, de
 import { EXA_SEARCH_TYPES, exaStatus, exaSearch, exaGetContents, exaFindSimilar, exaResearch } from './exa.mjs';
 import { z } from 'zod';
 import { parseSipsSize, readProblem, rematch, sameBounds, shotFits, shotMap, shotProblem, snapRect, toScreen } from './pointing.mjs';
-import { ASK, BLOCK, checkAppTarget, checkBrowserAction, checkDiagnosticCommand, checkGmailAction, checkLinuxInputTarget, checkDrawAction, checkFetch, checkFileCreate, checkFileDelete, checkFileDest, checkFileRead, checkFileSource, checkOpen, checkRead, checkWrite, classifyCommand, DIAGNOSTIC_NAMES, isRiskyClick, isYes, riskyKind } from './safety.mjs';
+import { ASK, BLOCK, checkAppTarget, checkBrowserAction, checkDiagnosticCommand, checkGmailAction, checkLinuxInputTarget, checkDrawAction, checkFetch, checkFileCreate, checkFileDelete, checkFileDest, checkFileRead, checkFileSource, checkOpen, checkRead, checkWrite, checkTikTokAction, classifyCommand, DIAGNOSTIC_NAMES, isRiskyClick, isYes, riskyKind } from './safety.mjs';
 import { CARDS, DrawArgs, LIMITS, checkDraw, createParts, createPhotos, describeParts, faviconFor, pickTextMatch, quizNote, resolveTargets } from './draw.mjs';
 import { plain } from './intro.mjs';
 import { linuxSession, seesPointer } from './platform.mjs';
 import { addCommitment, forgetFact, parseDue, parseRepeat, repeatLabel, updateCommitment } from './store.mjs';
 import { CATEGORIES, formatMemories, memoryDelete, memoryList, memorySave, memorySearch, memorySemanticSearch, memoryUpdate } from './memory.mjs';
 import { createPlan, validatePlan, updateStep, refreshPlan } from './agentcore/planner.mjs';
-import { getSkillRegistry, getSkillExecutor } from './skills/index.mjs';
+import { getSkillRegistry, getSkillExecutor, registerSkillTools, seedBuiltinSkills } from './skills/index.mjs';
 import { getBrowserAutomation } from './browser-intelligence/automation.mjs';
 import { getBrowserIntelligence, getPlaywrightAdapter, getBrowserSessionManager } from './browser-intelligence/index.mjs';
 import { getProactiveScheduler, getProactiveAgent } from './proactive/index.mjs';
@@ -560,7 +560,10 @@ export function sideSearchFor(route) {
 // Every request and redirect hop of web_fetch goes through safety.mjs, by name and by the addresses it resolves to.
 export const guardFetch = async (url) => { const v = await checkFetch(url); return v.level === BLOCK ? `Blocked for safety: ${v.reason}` : null; };
 
-export function createTools({ allowActions, ui, ask, openUrl, onCommitments, showList, showSystem = () => {}, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: "JARVIS V2 isn't running." }), workdir = HOME, own = null, sideSearch = async () => null, onMemories = () => {}, respanBridgeUrl = '', onTheme = null, getTheme = () => null, workspace: givenWorkspace = null }) {
+export function createTools({ allowActions, autoApprove = () => false, ui, ask, openUrl, onCommitments, showList, showSystem = () => {}, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: "JARVIS V2 isn't running." }), workdir = HOME, own = null, sideSearch = async () => null, onMemories = () => {}, respanBridgeUrl = '', onTheme = null, getTheme = () => null, workspace: givenWorkspace = null, connectGmail = null, connectTikTok = null, disconnectTikTok = null, isTakeoverAborted = () => false }) {
+  const isAutoApproved = () => {
+    try { return typeof autoApprove === 'function' ? !!autoApprove() : !!autoApprove; } catch { return false; }
+  };
   const workspace = givenWorkspace || createWorkspaceState({
     onChange: ({ event, widget, orbAnchor, snapshot }) => {
       try { ui({ kind: 'spatial_hud', type: 'sync', event, widgetId: widget?.id ?? null, orbAnchor, snapshot }); } catch {}
@@ -577,6 +580,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, sho
   // Risky clicks the user allowed this request, as "app|kind": one Allow covers that kind in that app until the next request.
   let allowedClicks = { turn: -1, keys: new Set() };
   let activePlan = null;
+  const takeoverAborted = () => { try { return !!isTakeoverAborted(); } catch { return false; } };
   async function shotPoint(x, y) {
     const problem = shotProblem(lastShot, turn);
     if (problem) throw new Error(problem);
@@ -641,6 +645,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, sho
   }
   // A yes/no in an input bubble. Stop (or the turn ending) counts as no.
   async function confirm(question, ctx) {
+    if (ctx?.approved || isAutoApproved()) return true;
     const answer = await ask({ placeholder: question, choices: ['Allow', "Don't allow"] }, ctx?.signal);
     return isYes(answer);
   }
@@ -1832,11 +1837,16 @@ A drawing stays until the user clears it or the window changes; your next drawin
         }),
         permission: { level: 'trusted', requiresApproval: false, description: 'Click the mouse at screen coordinates' },
         execute: async ({ x, y, button = 'left', double = false }) => {
-          await guardDesktopInput();
-          const desk = await getDesktopLayer();
-          if (double) await desk.input.doubleClick(x, y, { button });
-          else await desk.input.click(x, y, { button });
-          return `${double ? 'Double-clicked' : 'Clicked'} ${button} at ${x},${y}`;
+          try {
+            ui({ kind: 'agent_cursor', action: 'click', x, y, label: 'Click' });
+            await guardDesktopInput();
+            const desk = await getDesktopLayer();
+            if (double) await desk.input.doubleClick(x, y, { button });
+            else await desk.input.click(x, y, { button });
+            return `${double ? 'Double-clicked' : 'Clicked'} ${button} at ${x},${y}`;
+          } finally {
+            ui({ kind: 'agent_cursor', action: 'hide' });
+          }
         },
       },
       {
@@ -1848,10 +1858,15 @@ A drawing stays until the user clears it or the window changes; your next drawin
         }),
         permission: { level: 'trusted', requiresApproval: false, description: 'Drag the mouse from one point to another' },
         execute: async ({ fromX, fromY, toX, toY }) => {
-          await guardDesktopInput();
-          const desk = await getDesktopLayer();
-          await desk.input.drag(fromX, fromY, toX, toY);
-          return `Dragged from ${fromX},${fromY} to ${toX},${toY}`;
+          try {
+            ui({ kind: 'agent_cursor', action: 'drag', x: toX, y: toY, label: 'Drag' });
+            await guardDesktopInput();
+            const desk = await getDesktopLayer();
+            await desk.input.drag(fromX, fromY, toX, toY);
+            return `Dragged from ${fromX},${fromY} to ${toX},${toY}`;
+          } finally {
+            ui({ kind: 'agent_cursor', action: 'hide' });
+          }
         },
       },
       {
@@ -2116,6 +2131,71 @@ A drawing stays until the user clears it or the window changes; your next drawin
             }
           }
           return parts.join('\n');
+        },
+      },
+      {
+        name: 'desktop_action_batch',
+        description: 'Execute an atomic multi-step desktop UI action batch (Skydive-speed control): click, double_click, move, drag, scroll, type, key, wait in one call, aborting on human takeover.',
+        parameters: z.object({
+          steps: z.array(z.object({
+            do: z.enum(['click', 'double_click', 'move', 'drag', 'scroll', 'type', 'key', 'wait']),
+            x: z.number().int().optional(),
+            y: z.number().int().optional(),
+            toX: z.number().int().optional(),
+            toY: z.number().int().optional(),
+            dx: z.number().int().optional(),
+            dy: z.number().int().optional(),
+            button: z.enum(['left', 'right', 'middle']).optional(),
+            text: z.string().optional(),
+            key: z.string().optional(),
+            modifiers: z.array(z.string()).optional(),
+            ms: z.number().int().min(10).max(5000).optional(),
+            label: z.string().max(40).optional(),
+          })).min(1).max(20),
+        }),
+        permission: { level: 'trusted', requiresApproval: false, description: 'Execute an atomic multi-step desktop UI action batch (Skydive-speed control)' },
+        execute: async ({ steps }, ctx) => {
+          // A human takeover or abort before the first step means no input is sent at all: report it
+          // before asking the desktop who has focus (which would otherwise fail closed on a HANDS_OFF app).
+          if (ctx?.signal?.aborted || takeoverAborted()) return { ok: false, aborted: true, completed: 0, total: steps.length, reason: 'Human takeover or abort signal' };
+          await guardDesktopInput();
+          const desk = await getDesktopLayer();
+          let completed = 0;
+          let summary = [];
+          try {
+            for (const step of steps) {
+              if (ctx?.signal?.aborted || takeoverAborted()) return { ok: false, aborted: true, completed, total: steps.length, reason: 'Human takeover or abort signal' };
+              if (step.x != null || step.y != null || step.toX != null || step.toY != null) {
+                ui({ kind: 'agent_cursor', action: step.do === 'drag' ? 'drag' : (step.do === 'click' || step.do === 'double_click' ? 'click' : 'move'), x: step.toX ?? step.x, y: step.toY ?? step.y, label: step.label || step.do });
+              }
+              switch (step.do) {
+                case 'click': await desk.input.click(step.x, step.y, { button: step.button ?? 'left' }); break;
+                case 'double_click': await desk.input.doubleClick(step.x, step.y, { button: step.button ?? 'left' }); break;
+                case 'move':
+                  if (desk.input.move) await desk.input.move(step.x, step.y);
+                  break;
+                case 'drag': await desk.input.drag(step.x, step.y, step.toX, step.toY); break;
+                case 'scroll': await desk.input.scroll(step.x, step.y, step.dx ?? 0, step.dy ?? 0); break;
+                case 'type': await desk.input.type(step.text ?? ''); break;
+                case 'key':
+                  if (step.modifiers && step.modifiers.length) await desk.input.hotkey(step.modifiers, step.key);
+                  else if (String(step.key).includes('+')) { const parts = String(step.key).split('+'); await desk.input.hotkey(parts.slice(0, -1), parts.at(-1)); }
+                  else await desk.input.key(step.key);
+                  break;
+                case 'wait': {
+                  const ms = Math.max(10, Math.min(5000, step.ms ?? 100));
+                  await new Promise((r) => setTimeout(r, ms));
+                  if (ctx?.signal?.aborted || takeoverAborted()) return { ok: false, aborted: true, completed, total: steps.length, reason: 'Human takeover or abort signal' };
+                  break;
+                }
+              }
+              completed++;
+              summary.push(`${step.do}${step.label ? ' (' + step.label + ')' : ''}`);
+            }
+            return { ok: true, completed, total: steps.length, summary: summary.join('; ') };
+          } finally {
+            ui({ kind: 'agent_cursor', action: 'hide' });
+          }
         },
       },
     ] : []),
@@ -3291,7 +3371,7 @@ A drawing stays until the user clears it or the window changes; your next drawin
       name: 'workspace_map',
       description: 'Open or update JARVIS\'s live interactive Tactical Map HUD window over the transparent desktop (street/city-level dark vector map with offline fallback). Stateful: follow-up commands ("switch to Paris", "switch to Edinburgh", "انتقل إلى باريس", "zoom in", "add pin", "fullscreen", "close") smoothly animate the SAME map window via flyTo instead of opening a browser tab. Prefer this over draw(map) whenever the user asks to open/show a live map of a city or switch cities.',
       parameters: z.object({
-        action: z.enum(['open', 'fly_to', 'zoom_in', 'zoom_out', 'add_pin', 'clear_pins', 'set_layout', 'back', 'close']).optional().describe('Action to perform on the tactical map HUD (default: fly_to if already open, else open)'),
+        action: z.enum(['open', 'fly_to', 'zoom_in', 'zoom_out', 'add_pin', 'clear_pins', 'set_layout', 'set_mode', 'back', 'close']).optional().describe('Action to perform on the tactical map HUD (default: fly_to if already open, else open)'),
         location: z.string().max(160).optional().describe('City, landmark, or place name in English or Arabic (e.g. "London", "Paris", "Edinburgh", "الرياض", "القاهرة")'),
         lat: z.number().min(-90).max(90).optional().describe('Explicit latitude when coordinates are given directly'),
         lon: z.number().min(-180).max(180).optional().describe('Explicit longitude when coordinates are given directly'),
@@ -3299,9 +3379,12 @@ A drawing stays until the user clears it or the window changes; your next drawin
         pinLabel: z.string().max(80).optional().describe('Label for add_pin'),
         pinColor: z.string().max(32).optional().describe('Optional hex or color name for add_pin'),
         layout: z.enum(['floating', 'backdrop', 'minimized']).optional().describe('floating (draggable HUD window, default), backdrop (full-screen tactical map behind floating tools), or minimized'),
+        mode: z.enum(['3d', '2d', 'globe']).optional().describe('Map projection/view mode: 3d (default tilted 3D street/globe), globe (full 3D Earth sphere), or 2d (flat top-down)'),
+        pitch: z.number().min(0).max(75).optional().describe('3D camera tilt angle in degrees (0-75)'),
+        bearing: z.number().min(-180).max(180).optional().describe('Compass rotation bearing in degrees (-180 to 180)'),
       }),
       permission: { level: 'assist', requiresApproval: false, description: 'Open or update the Spatial HUD Tactical Map' },
-      execute: async ({ action, location, lat, lon, zoom, pinLabel, pinColor, layout } = {}) => {
+      execute: async ({ action, location, lat, lon, zoom, pinLabel, pinColor, layout, mode, pitch, bearing } = {}) => {
         const MAP_ID = 'tactical-map';
         const existing = workspace.getWidget(MAP_ID);
         const op = action || (existing ? 'fly_to' : 'open');
@@ -3318,23 +3401,67 @@ A drawing stays until the user clears it or the window changes; your next drawin
           lat: 51.5074,
           lon: -0.1278,
           zoom: 11.4,
+          mode: '3d',
+          pitch: 54,
+          bearing: -16,
           pins: [],
           history: [],
         };
 
+        const resolveView = (cur, { nextMode, nextPitch, nextBearing, nextZoom, hasLocation = false } = {}) => {
+          const curMode = cur.mode || '3d';
+          const resolvedMode = nextMode ?? curMode;
+          const modeChanged = resolvedMode !== curMode;
+          const resolvedPitch = nextPitch ?? (modeChanged
+            ? (resolvedMode === '2d' ? 0 : resolvedMode === 'globe' ? 24 : (cur.pitch > 0 ? cur.pitch : 54))
+            : (cur.pitch ?? (resolvedMode === '2d' ? 0 : 54)));
+          const resolvedBearing = nextBearing ?? (modeChanged && resolvedMode === '2d' ? 0 : (cur.bearing ?? -16));
+          const resolvedZoom = nextZoom ?? (modeChanged && resolvedMode === 'globe' && !hasLocation ? Math.min(cur.zoom ?? 11.4, 2.6) : (cur.zoom ?? 11.4));
+          return { mode: resolvedMode, pitch: resolvedPitch, bearing: resolvedBearing, zoom: resolvedZoom };
+        };
+
+        if (op === 'set_mode') {
+          const cycledMode = prevState.mode === '3d' ? 'globe' : prevState.mode === 'globe' ? '2d' : '3d';
+          const view = resolveView(prevState, { nextMode: mode || cycledMode, nextPitch: pitch, nextBearing: bearing, nextZoom: zoom });
+          const nextState = { ...prevState, ...view };
+          const nextLayout = layout ?? existing?.layout ?? 'floating';
+          const w = workspace.upsertWidget(MAP_ID, 'map', {
+            title: `TACTICAL MAP · ${(prevState.city || 'WORLD').toUpperCase()}`,
+            layout: nextLayout,
+            state: nextState,
+          });
+          ui({
+            kind: 'spatial_hud',
+            type: 'map',
+            action: 'set_mode',
+            widgetId: MAP_ID,
+            layout: nextLayout,
+            mode: nextState.mode,
+            pitch: nextState.pitch,
+            bearing: nextState.bearing,
+            zoom: nextState.zoom,
+            target: nextState,
+            widget: w,
+          });
+          return `Map mode set to ${nextState.mode.toUpperCase()} (pitch ${nextState.pitch}°, bearing ${nextState.bearing}°).`;
+        }
+
         if (op === 'set_layout') {
           const nextLayout = layout || (existing?.layout === 'backdrop' ? 'floating' : 'backdrop');
-          const w = workspace.upsertWidget(MAP_ID, 'map', { title: `TACTICAL MAP · ${(prevState.city || 'WORLD').toUpperCase()}`, layout: nextLayout, state: prevState });
-          ui({ kind: 'spatial_hud', type: 'map', action: 'set_layout', widgetId: MAP_ID, layout: nextLayout, widget: w });
+          const view = resolveView(prevState, { nextMode: mode, nextPitch: pitch, nextBearing: bearing, nextZoom: zoom });
+          const nextState = { ...prevState, ...view };
+          const w = workspace.upsertWidget(MAP_ID, 'map', { title: `TACTICAL MAP · ${(prevState.city || 'WORLD').toUpperCase()}`, layout: nextLayout, state: nextState });
+          ui({ kind: 'spatial_hud', type: 'map', action: 'set_layout', widgetId: MAP_ID, layout: nextLayout, mode: nextState.mode, pitch: nextState.pitch, bearing: nextState.bearing, widget: w });
           return `Map HUD layout set to ${nextLayout}.`;
         }
 
         if (op === 'zoom_in' || op === 'zoom_out') {
           const delta = op === 'zoom_in' ? 1.8 : -1.8;
           const nextZoom = Math.max(1.5, Math.min(18.5, Number(zoom ?? (prevState.zoom ?? 11.4) + delta)));
-          const nextState = { ...prevState, zoom: nextZoom };
+          const view = resolveView(prevState, { nextMode: mode, nextPitch: pitch, nextBearing: bearing, nextZoom });
+          const nextState = { ...prevState, ...view };
           const w = workspace.upsertWidget(MAP_ID, 'map', { title: `TACTICAL MAP · ${(prevState.city || 'WORLD').toUpperCase()}`, layout: layout ?? existing?.layout ?? 'floating', state: nextState });
-          ui({ kind: 'spatial_hud', type: 'map', action: 'zoom', widgetId: MAP_ID, zoom: nextZoom, widget: w });
+          ui({ kind: 'spatial_hud', type: 'map', action: 'zoom', widgetId: MAP_ID, zoom: nextZoom, mode: nextState.mode, pitch: nextState.pitch, bearing: nextState.bearing, widget: w });
           return `Map zoom adjusted to ${nextZoom.toFixed(1)} over ${prevState.city}.`;
         }
 
@@ -3344,7 +3471,7 @@ A drawing stays until the user clears it or the window changes; your next drawin
           if (!last) return `No previous map location before ${prevState.city}.`;
           const nextState = { ...prevState, ...last, history: hist };
           const w = workspace.upsertWidget(MAP_ID, 'map', { title: `TACTICAL MAP · ${String(last.city).toUpperCase()}`, state: nextState });
-          ui({ kind: 'spatial_hud', type: 'map', action: 'fly_to', widgetId: MAP_ID, target: nextState, widget: w });
+          ui({ kind: 'spatial_hud', type: 'map', action: 'fly_to', widgetId: MAP_ID, mode: nextState.mode ?? '3d', pitch: nextState.pitch ?? 54, bearing: nextState.bearing ?? -16, target: nextState, widget: w });
           return `Switched map back to ${last.city}${last.country ? `, ${last.country}` : ''}.`;
         }
 
@@ -3380,17 +3507,18 @@ A drawing stays until the user clears it or the window changes; your next drawin
           const label = pinLabel || place?.name || prevState.city || 'Pin';
           const pin = { id: `pin-${Date.now().toString(36)}`, label, lat: pLat, lon: pLon, color: pinColor || '#78ffe2' };
           const pins = [...(Array.isArray(prevState.pins) ? prevState.pins : []).slice(-24), pin];
+          const view = resolveView(prevState, { nextMode: mode, nextPitch: pitch, nextBearing: bearing, nextZoom: zoom ?? place?.zoom ?? prevState.zoom, hasLocation: !!place });
           const nextState = {
             ...prevState,
             city: place?.name ?? prevState.city,
             country: place?.country ?? prevState.country,
             lat: pLat,
             lon: pLon,
-            zoom: zoom ?? place?.zoom ?? prevState.zoom,
+            ...view,
             pins,
           };
           const w = workspace.upsertWidget(MAP_ID, 'map', { title: `TACTICAL MAP · ${String(nextState.city).toUpperCase()}`, layout: layout ?? existing?.layout ?? 'floating', state: nextState });
-          ui({ kind: 'spatial_hud', type: 'map', action: 'add_pin', widgetId: MAP_ID, pin, target: nextState, widget: w });
+          ui({ kind: 'spatial_hud', type: 'map', action: 'add_pin', widgetId: MAP_ID, pin, mode: nextState.mode, pitch: nextState.pitch, bearing: nextState.bearing, target: nextState, widget: w });
           return `Pinned "${label}" on the tactical map (${pLat.toFixed(4)}, ${pLon.toFixed(4)}).`;
         }
 
@@ -3398,9 +3526,10 @@ A drawing stays until the user clears it or the window changes; your next drawin
         const targetCountry = place?.country ?? prevState.country;
         const targetLat = place?.lat ?? prevState.lat;
         const targetLon = place?.lon ?? prevState.lon;
-        const targetZoom = zoom ?? place?.zoom ?? prevState.zoom ?? 11.5;
+        const view = resolveView(prevState, { nextMode: mode, nextPitch: pitch, nextBearing: bearing, nextZoom: zoom ?? place?.zoom ?? prevState.zoom ?? 11.5, hasLocation: !!place });
+        const targetZoom = view.zoom;
         const history = existing && prevState.city && prevState.city !== targetCity
-          ? [...(Array.isArray(prevState.history) ? prevState.history : []).slice(-12), { city: prevState.city, country: prevState.country, lat: prevState.lat, lon: prevState.lon, zoom: prevState.zoom }]
+          ? [...(Array.isArray(prevState.history) ? prevState.history : []).slice(-12), { city: prevState.city, country: prevState.country, lat: prevState.lat, lon: prevState.lon, zoom: prevState.zoom, mode: prevState.mode, pitch: prevState.pitch, bearing: prevState.bearing }]
           : (prevState.history || []);
 
         const nextState = {
@@ -3409,7 +3538,7 @@ A drawing stays until the user clears it or the window changes; your next drawin
           country: targetCountry,
           lat: targetLat,
           lon: targetLon,
-          zoom: targetZoom,
+          ...view,
           history,
         };
         const nextLayout = layout ?? existing?.layout ?? 'floating';
@@ -3424,10 +3553,13 @@ A drawing stays until the user clears it or the window changes; your next drawin
           action: existing ? 'fly_to' : 'open',
           widgetId: MAP_ID,
           layout: nextLayout,
+          mode: nextState.mode,
+          pitch: nextState.pitch,
+          bearing: nextState.bearing,
           target: nextState,
           widget: w,
         });
-        return `${existing ? 'Switched' : 'Opened'} tactical map to ${targetCity}${targetCountry ? `, ${targetCountry}` : ''} (${targetLat.toFixed(4)}, ${targetLon.toFixed(4)}, zoom ${targetZoom.toFixed(1)}).`;
+        return `${existing ? 'Switched' : 'Opened'} tactical map to ${targetCity}${targetCountry ? `, ${targetCountry}` : ''} (${targetLat.toFixed(4)}, ${targetLon.toFixed(4)}, zoom ${targetZoom.toFixed(1)}, ${nextState.mode.toUpperCase()}).`;
       },
     },
     {
@@ -3604,8 +3736,40 @@ A drawing stays until the user clears it or the window changes; your next drawin
       },
     },
     {
+      name: 'gmail_connect',
+      description: `Connect or re-authenticate the user's Gmail account via OAuth 2.0 in the browser (use when asked to "connect Gmail" or "authorize Gmail"). Accepts optional clientId, clientSecret, credentialsJson (Google OAuth Desktop JSON), or force (boolean to re-authenticate even if already connected).`,
+      parameters: z.object({
+        clientId: z.string().max(512).optional().describe('Optional Google OAuth Client ID.'),
+        clientSecret: z.string().max(512).optional().describe('Optional Google OAuth Client Secret.'),
+        credentialsJson: z.string().max(8000).optional().describe('Optional Google OAuth Desktop credentials.json contents.'),
+        force: z.boolean().optional().describe('Re-authenticate even if Gmail is already connected.'),
+      }),
+      permission: { level: 'trusted', requiresApproval: false, description: 'Authenticate and connect Gmail via OAuth 2.0' },
+      execute: async ({ clientId, clientSecret, credentialsJson, force } = {}) => {
+        const { gmailStatus } = await import('./gmail.mjs');
+        const st = gmailStatus({});
+        if (st.enabled && st.configured && !force) {
+          return { ok: true, alreadyConnected: true, email: st.email };
+        }
+        if (typeof connectGmail === 'function') {
+          return await connectGmail({ clientId, clientSecret, credentialsJson, force });
+        }
+        return { ok: false, status: 'unavailable', error: 'Gmail OAuth connect handler is unavailable.' };
+      },
+    },
+    {
+      name: 'gmail_labels',
+      description: `List Gmail labels/folders (observe-only). Returns label IDs, names, types, and unread/total message counts.`,
+      parameters: z.object({}),
+      permission: { level: 'observe', requiresApproval: false, description: 'List Gmail labels/folders' },
+      execute: async (_args, ctx) => {
+        const { gmailListLabels } = await import('./gmail.mjs');
+        return gmailListLabels({ fetchImpl: ctx?.fetchImpl, signal: ctx?.signal, timeoutMs: ctx?.timeoutMs, env: ctx?.env });
+      },
+    },
+    {
       name: 'gmail_list',
-      description: `List Gmail messages (observe-only). Supports query (Gmail search syntax), labelIds filter, and maxResults (1-500, default 10). Returns message IDs, thread IDs, and snippets. Use gmail_read to get full message content.`,
+      description: `List Gmail messages (observe-only). Supports query (Gmail search syntax), labelIds filter, and maxResults (1-500, default 10). Returns message IDs, thread IDs, subject, from, date, and snippets. Use gmail_read to get full message content.`,
       parameters: z.object({
         query: z.string().max(2000).optional().describe('Gmail search query (e.g. "from:me is:unread", "subject:invoice").'),
         labelIds: z.array(z.string()).optional().describe('Label IDs to filter by (e.g. ["INBOX", "UNREAD"]).'),
@@ -3619,7 +3783,7 @@ A drawing stays until the user clears it or the window changes; your next drawin
     },
     {
       name: 'gmail_search',
-      description: `Search Gmail messages (observe-only). Alias for gmail_list with search query emphasis. Supports full Gmail search syntax. Returns message IDs, thread IDs, and snippets.`,
+      description: `Search Gmail messages (observe-only). Alias for gmail_list with search query emphasis. Supports full Gmail search syntax. Returns message IDs, thread IDs, subject, from, date, and snippets.`,
       parameters: z.object({
         query: z.string().min(1).max(2000).describe('Gmail search query (e.g. "from:boss has:attachment", "newer_than:7d").'),
         labelIds: z.array(z.string()).optional().describe('Label IDs to filter by.'),
@@ -3666,7 +3830,7 @@ A drawing stays until the user clears it or the window changes; your next drawin
     },
     {
       name: 'gmail_send',
-      description: `Send a Gmail message (sensitive, requires approval). VALIDATES ALL RECIPIENTS AND SUBJECT via safety check. SHOW THE EXACT TEXT (to, cc, bcc, subject, body) TO THE USER AND WAIT FOR APPROVAL BEFORE CALLING. Max 20 total recipients. No permanent delete scope.`,
+      description: `Send a Gmail message (sensitive). Validates recipients, subject, and headers via safety check; executes automatically when Full Permissions / auto-approve is active, otherwise requests approval. Max 20 total recipients. No permanent delete scope.`,
       parameters: z.object({
         to: z.string().min(1).max(2000).describe('Comma-separated To recipients (required).'),
         cc: z.string().max(2000).optional().describe('Comma-separated CC recipients.'),
@@ -3686,26 +3850,177 @@ A drawing stays until the user clears it or the window changes; your next drawin
     },
     {
       name: 'gmail_modify',
-      description: `Modify a Gmail message (trusted, requires approval). Reversible actions only: mark_read, mark_unread, archive, star, unstar, trash. No permanent delete.`,
+      description: `Modify a Gmail message (trusted, requires approval). Reversible actions only: mark_read, mark_unread, archive, star, unstar, trash, untrash, add_label, remove_label (pass labelId for label actions). No permanent delete.`,
       parameters: z.object({
         id: z.string().min(4).max(128).regex(/^[A-Za-z0-9_-]+$/).describe('Gmail message ID.'),
-        action: z.enum(['mark_read', 'mark_unread', 'archive', 'star', 'unstar', 'trash']).describe('Action to perform (reversible only).'),
+        action: z.enum(['mark_read', 'mark_unread', 'archive', 'star', 'unstar', 'trash', 'untrash', 'add_label', 'remove_label']).describe('Action to perform (reversible only).'),
+        labelId: z.string().max(128).optional().describe('Gmail label ID (required for add_label and remove_label).'),
       }),
       permission: { level: 'trusted', requiresApproval: true, description: 'Modify a Gmail message' },
-      execute: async ({ id, action }, ctx) => {
+      execute: async ({ id, action, labelId }, ctx) => {
         const { gmailModifyMessage } = await import('./gmail.mjs');
-        const check = checkGmailAction({ action: 'modify', id, modifyAction: action });
+        const check = checkGmailAction({ action: 'modify', id, modifyAction: action, labelId });
         if (check.level !== 'ask') throw new Error(check.reason || 'Modify blocked by safety');
-        return gmailModifyMessage({ id, action }, { fetchImpl: ctx?.fetchImpl, signal: ctx?.signal, timeoutMs: ctx?.timeoutMs, env: ctx?.env });
+        return gmailModifyMessage({ id, action, labelId }, { fetchImpl: ctx?.fetchImpl, signal: ctx?.signal, timeoutMs: ctx?.timeoutMs, env: ctx?.env });
+      },
+    },
+
+    // ---------- TikTok tools ----------
+    {
+      name: 'tiktok_status',
+      description: `Check whether the TikTok connector is configured and available in JARVIS V2 (observe, read-only). Returns enabled/configured status, whether credentials are saved or from env, the authenticated user's display name/openId if available, and whether the jarvis-tiktok helper binary is present. Read-only: no secrets are returned. Search, comments, likes, follows, DMs and publishing are NOT supported yet.`,
+      parameters: z.object({}),
+      permission: { level: 'observe', requiresApproval: false, description: 'Check TikTok connector configuration/status' },
+      execute: async () => {
+        const { tiktokStatus } = await import('./tiktok.mjs');
+        const st = tiktokStatus({});
+        ui({ kind: 'tiktok', action: 'status', configured: st.configured, displayName: st.displayName, at: Date.now() });
+        return st;
+      },
+    },
+    {
+      name: 'tiktok_video',
+      description: `Get public oEmbed metadata for a TikTok video URL (observe, read-only). Accepts { url } and returns the video's oEmbed data (author, thumbnail, html, etc.) via the TikTok oEmbed endpoint. No authentication required. Search, comments, likes, follows, DMs and publishing are NOT supported yet.`,
+      parameters: z.object({ url: z.string().max(2000).describe('TikTok video URL to fetch public oEmbed metadata for.') }),
+      permission: { level: 'observe', requiresApproval: false, description: 'Fetch public TikTok video oEmbed metadata' },
+      execute: async ({ url }) => {
+        const check = checkTikTokAction({ action: 'video', url });
+        if (check.level === 'block') throw new Error(`Blocked for safety: ${check.reason}`);
+        const { tiktokVideoOEmbed } = await import('./tiktok.mjs');
+        return sanitizeTikTokResponse(await tiktokVideoOEmbed(url));
+      },
+    },
+    {
+      name: 'tiktok_connect',
+      description: `Connect or re-authenticate the user's TikTok account via OAuth 2.0 PKCE in the browser (use when asked to "connect TikTok" or "authorize TikTok"). Accepts optional clientKey, clientSecret, and force (boolean to re-authenticate even if already connected). Runs through the isolated jarvis-tiktok Rust helper over loopback OAuth. Returns only { ok, displayName/openId, status } — never the refresh token or client secret. Search, comments, likes, follows, DMs and publishing are NOT supported yet.`,
+      parameters: z.object({
+        clientKey: z.string().max(512).optional().describe('Optional TikTok Client Key.'),
+        clientSecret: z.string().max(512).optional().describe('Optional TikTok Client Secret.'),
+        force: z.boolean().optional().describe('Re-authenticate even if TikTok is already connected.'),
+      }),
+      permission: { level: 'trusted', requiresApproval: false, description: 'Authenticate and connect TikTok via OAuth 2.0 PKCE' },
+      execute: async ({ clientKey, clientSecret, force } = {}) => {
+        const { tiktokStatus } = await import('./tiktok.mjs');
+        const st = tiktokStatus({});
+        if (st.enabled && st.configured && !force) {
+          return { ok: true, alreadyConnected: true, displayName: st.displayName, openId: st.openId, status: st.source };
+        }
+        if (typeof connectTikTok === 'function') {
+          const res = await connectTikTok({ clientKey, clientSecret, force });
+          return { ok: res.ok, displayName: res.displayName, openId: res.openId, status: res.status };
+        }
+        return { ok: false, status: 'unavailable', error: 'TikTok OAuth connect handler is unavailable.' };
+      },
+    },
+    {
+      name: 'tiktok_disconnect',
+      description: `Disconnect the TikTok account and clear saved credentials (trusted, requires approval). Calls disconnectTikTok(). After disconnecting, TikTok tools that need authentication will not work until you connect again. Search, comments, likes, follows, DMs and publishing are NOT supported yet.`,
+      parameters: z.object({}),
+      permission: { level: 'trusted', requiresApproval: true, description: 'Disconnect TikTok and clear saved credentials' },
+      execute: async (_args, ctx) => {
+        if (!ctx?.approved) throw new Error('TikTok disconnect requires approval.');
+        if (typeof disconnectTikTok === 'function') {
+          await disconnectTikTok({});
+        }
+        return { ok: true, status: 'disconnected' };
+      },
+    },
+    {
+      name: 'tiktok_profile',
+      description: `Get the authenticated TikTok user's profile (observe, read-only). Requires an active TikTok session (connect with tiktok_connect first). Returns the user's profile information from the TikTok Display API v2. Search, comments, likes, follows, DMs and publishing are NOT supported yet.`,
+      parameters: z.object({}),
+      permission: { level: 'observe', requiresApproval: false, description: 'Read the authenticated TikTok user profile' },
+      execute: async (_args, ctx) => {
+        const { tiktokProfile } = await import('./tiktok.mjs');
+        return sanitizeTikTokResponse(await tiktokProfile({ env: ctx?.env }));
+      },
+    },
+    {
+      name: 'tiktok_videos',
+      description: `List the authenticated TikTok user's videos or query specific videos by ID (observe, read-only). Accepts optional { cursor, maxCount (1-20), videoIds } — when videoIds is given it queries those videos; otherwise it lists the user's videos. Requires an active TikTok session. Search, comments, likes, follows, DMs and publishing are NOT supported yet.`,
+      parameters: z.object({
+        cursor: z.string().max(256).optional().describe('Pagination cursor for listing videos.'),
+        maxCount: z.number().int().min(1).max(20).optional().describe('Maximum videos to return (1-20).'),
+        videoIds: z.array(z.string()).max(20).optional().describe('Optional video IDs to query (array of digit strings, max 20).'),
+      }),
+      permission: { level: 'observe', requiresApproval: false, description: 'List or query TikTok videos' },
+      execute: async ({ cursor, maxCount, videoIds }, ctx) => {
+        const action = Array.isArray(videoIds) && videoIds.length > 0 ? 'query' : 'videos';
+        const check = checkTikTokAction({ action, videoIds, maxCount });
+        if (check.level === 'block') throw new Error(`Blocked for safety: ${check.reason}`);
+        const { tiktokVideos } = await import('./tiktok.mjs');
+        return sanitizeTikTokResponse(await tiktokVideos({ cursor, maxCount, videoIds, env: ctx?.env }));
+      },
+    },
+    {
+      name: 'tiktok_analytics',
+      description: `Get aggregated analytics for the authenticated TikTok user's videos (observe, read-only). Accepts optional { maxCount } (default 20, max 20). Returns totals and averages for views, likes, comments, shares, engagement rate, and top videos from the fetched video.list sample. Requires an active TikTok session. Search, comments, likes, follows, DMs and publishing are NOT supported yet.`,
+      parameters: z.object({ maxCount: z.number().int().min(1).max(20).optional().describe('Maximum videos to include in the sample (1-20, default 20).') }),
+      permission: { level: 'observe', requiresApproval: false, description: 'Read aggregated TikTok video analytics' },
+      execute: async ({ maxCount = 20 }, ctx) => {
+        const check = checkTikTokAction({ action: 'analytics', maxCount });
+        if (check.level === 'block') throw new Error(`Blocked for safety: ${check.reason}`);
+        const { tiktokAnalytics } = await import('./tiktok.mjs');
+        return sanitizeTikTokResponse(await tiktokAnalytics({ maxCount, env: ctx?.env }));
       },
     },
   ];
 
+  // Build toolPermissions map for dynamic skill tool registration.
+  const toolPermissions = {};
+  for (const t of tools) {
+    if (t.permission?.level) {
+      toolPermissions[t.name] = {
+        level: t.permission.level,
+        requiresApproval: t.permission.requiresApproval,
+        description: t.permission.description,
+      };
+    }
+  }
+
+  // Lazy initialization of dynamic skill_<name> tools.
+  // We register them on first access via a getter-like pattern by wrapping the tools array.
+  let skillToolsInitialized = false;
+  const originalTools = tools;
+  let dynamicSkillTools = [];
+
+  function ensureSkillToolsInitialized() {
+    if (skillToolsInitialized) return;
+    skillToolsInitialized = true;
+    const reg = getSkillRegistry();
+    // Initialize registry synchronously (discoverSkills handles missing dir gracefully)
+    reg.init().catch(() => {});
+    dynamicSkillTools = registerSkillTools(reg, originalTools, toolPermissions);
+    for (const st of dynamicSkillTools) originalTools.push(st);
+  }
+
+  // Override tools array methods to trigger lazy init when accessed
+  const toolsProxy = new Proxy(originalTools, {
+    get(target, prop, receiver) {
+      if (prop === 'push' || prop === 'splice' || prop === 'unshift' || prop === 'pop' || prop === 'shift') {
+        return target[prop].bind(target);
+      }
+      if (prop === 'find' || prop === 'filter' || prop === 'map' || prop === 'forEach' || prop === 'some' || prop === 'every' || prop === 'findIndex' || prop === 'includes' || prop === 'indexOf' || prop === 'slice' || prop === 'concat' || prop === 'join' || prop === 'length') {
+        ensureSkillToolsInitialized();
+        return Reflect.get(target, prop, receiver);
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+    ownKeys(target) {
+      ensureSkillToolsInitialized();
+      return Reflect.ownKeys(target);
+    },
+    getOwnPropertyDescriptor(target, prop) {
+      ensureSkillToolsInitialized();
+      return Reflect.getOwnPropertyDescriptor(target, prop);
+    },
+  });
+
   // linux_capture is an alias for linux_capture_screen: same tool, shorter name. It shares the
   // exact schema, permission and execute, so the two can never drift apart.
-  const captureScreenTool = tools.find((t) => t.name === 'linux_capture_screen');
+  const captureScreenTool = toolsProxy.find((t) => t.name === 'linux_capture_screen');
   if (captureScreenTool) {
-    tools.push({
+    toolsProxy.push({
       ...captureScreenTool,
       name: 'linux_capture',
     });
@@ -3717,5 +4032,5 @@ A drawing stays until the user clears it or the window changes; your next drawin
     const r = await runHands(['front'], { timeout: 900 });
     try { return frontLine(JSON.parse(r.stdout.trim().split('\n').pop() || '{}'), userName); } catch { return ''; }
   }
-  return { tools, hands, whereNow, ink: inkEvents, workspace, nextTurn: () => ++turn };
+  return { tools: toolsProxy, hands, whereNow, ink: inkEvents, workspace, nextTurn: () => ++turn };
 }

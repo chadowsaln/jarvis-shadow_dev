@@ -2,6 +2,7 @@
 import assert from 'node:assert';
 import { describe, it } from 'node:test';
 import { createHash } from 'node:crypto';
+import http from 'node:http';
 import {
   GMAIL_SCOPES,
   setGmailEnabled,
@@ -9,6 +10,7 @@ import {
   clearGmailCredentials,
   gmailStatus,
   gmailProfile,
+  gmailListLabels,
   gmailListMessages,
   gmailSearchMessages,
   gmailReadMessage,
@@ -21,6 +23,8 @@ import {
   buildGmailAuthUrl,
   exchangeGmailAuthCode,
   startGmailOAuthFlow,
+  clientCredentialsFromEnv,
+  parseGoogleOAuthClientJson,
   refreshAccessToken,
   ensureAccessToken,
   safeError,
@@ -203,6 +207,72 @@ describe('gmail: PKCE & OAuth flow', () => {
   it('startGmailOAuthFlow throws without openUrl', async () => {
     await assert.rejects(startGmailOAuthFlow({ clientId: 'cid', clientSecret: 'cs' }), /openUrl function required/);
   });
+
+  it('startGmailOAuthFlow returns ok: true and email from /profile', async () => {
+    const seenUrls = [];
+    const fetchImpl = async (url) => {
+      seenUrls.push(url);
+      if (url.includes('oauth2.googleapis.com/token')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ access_token: 'oauth-at', refresh_token: 'oauth-rt', expires_in: 3600, scope: GMAIL_SCOPES.join(' '), token_type: 'Bearer' }),
+          text: async () => '',
+        };
+      }
+      if (url.endsWith('/profile')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ emailAddress: 'alice@gmail.com' }),
+          text: async () => '',
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}), text: async () => 'unexpected' };
+    };
+    const res = await startGmailOAuthFlow({
+      clientId: 'cid',
+      clientSecret: 'cs',
+      timeoutMs: 5000,
+      fetchImpl,
+      openUrl: (authUrl) => {
+        const u = new URL(authUrl);
+        const cb = `${u.searchParams.get('redirect_uri')}?code=auth-code-1&state=${u.searchParams.get('state')}`;
+        http.get(cb, (r) => r.resume());
+      },
+    });
+    assert.strictEqual(res.ok, true);
+    assert.strictEqual(res.accessToken, 'oauth-at');
+    assert.strictEqual(res.refreshToken, 'oauth-rt');
+    assert.strictEqual(res.email, 'alice@gmail.com');
+    assert.ok(seenUrls.some((u) => u.includes('/gmail/v1/users/me/profile')));
+    assert.ok(!seenUrls.some((u) => u.includes('/oauth2/v3/userinfo')));
+  });
+
+  it('parseGoogleOAuthClientJson parses installed, web, top-level, and rejects invalid inputs', () => {
+    const installed = parseGoogleOAuthClientJson(JSON.stringify({ installed: { client_id: 'id-inst', client_secret: 'sec-inst' } }));
+    assert.deepStrictEqual(installed, { clientId: 'id-inst', clientSecret: 'sec-inst' });
+
+    const web = parseGoogleOAuthClientJson({ web: { client_id: 'id-web', client_secret: 'sec-web' } });
+    assert.deepStrictEqual(web, { clientId: 'id-web', clientSecret: 'sec-web' });
+
+    const top = parseGoogleOAuthClientJson(JSON.stringify({ clientId: 'id-top', clientSecret: 'sec-top' }));
+    assert.deepStrictEqual(top, { clientId: 'id-top', clientSecret: 'sec-top' });
+
+    assert.strictEqual(parseGoogleOAuthClientJson('not-json'), null);
+    assert.strictEqual(parseGoogleOAuthClientJson('{bad json'), null);
+    assert.strictEqual(parseGoogleOAuthClientJson({ installed: { client_id: 'only-id' } }), null);
+    assert.strictEqual(parseGoogleOAuthClientJson(null), null);
+  });
+
+  it('clientCredentialsFromEnv reads GMAIL_CLIENT_ID and GMAIL_CLIENT_SECRET', () => {
+    assert.deepStrictEqual(
+      clientCredentialsFromEnv({ GMAIL_CLIENT_ID: ' env-id ', GMAIL_CLIENT_SECRET: ' env-sec ' }),
+      { clientId: 'env-id', clientSecret: 'env-sec' },
+    );
+    assert.strictEqual(clientCredentialsFromEnv({ GMAIL_CLIENT_ID: 'only-id' }), null);
+    assert.strictEqual(clientCredentialsFromEnv({}), null);
+  });
 });
 
 describe('gmail: MIME helpers', () => {
@@ -322,7 +392,73 @@ describe('gmail: API operations (mocked)', () => {
     const res = await gmailListMessages({ query: 'is:unread', maxResults: 5 }, { fetchImpl });
     assert.strictEqual(res.ok, true);
     assert.strictEqual(res.messages.length, 2);
+    assert.strictEqual(res.messages[0].id, 'msg1');
     assert.strictEqual(res.nextPageToken, 'next');
+  });
+
+  it('gmailListMessages hydrates metadata safely and falls back gracefully on metadata errors', async () => {
+    setGmailCredentials(MOCK_CREDS);
+    const fetchImpl = async (url) => {
+      if (url.includes('/messages?')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ messages: [{ id: 'm1', threadId: 't1' }, { id: 'm2', threadId: 't2' }] }),
+          text: async () => '',
+        };
+      }
+      if (url.includes('/messages/m1?format=metadata')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: 'm1',
+            snippet: 'Hello snippet',
+            labelIds: ['INBOX', 'UNREAD'],
+            payload: {
+              headers: [
+                { name: 'Subject', value: 'Weekly Sync' },
+                { name: 'From', value: 'boss@example.com' },
+                { name: 'Date', value: 'Mon, 1 Jan 2026 10:00:00 +0000' },
+              ],
+            },
+          }),
+          text: async () => '',
+        };
+      }
+      if (url.includes('/messages/m2?format=metadata')) {
+        return { ok: false, status: 500, json: async () => ({}), text: async () => 'err' };
+      }
+      return { ok: false, status: 404, json: async () => ({}), text: async () => '' };
+    };
+    const res = await gmailListMessages({ maxResults: 5 }, { fetchImpl });
+    assert.strictEqual(res.ok, true);
+    assert.strictEqual(res.messages.length, 2);
+    assert.strictEqual(res.messages[0].subject, 'Weekly Sync');
+    assert.strictEqual(res.messages[0].from, 'boss@example.com');
+    assert.strictEqual(res.messages[0].date, 'Mon, 1 Jan 2026 10:00:00 +0000');
+    assert.strictEqual(res.messages[0].snippet, 'Hello snippet');
+    assert.deepStrictEqual(res.messages[0].labelIds, ['INBOX', 'UNREAD']);
+    assert.deepStrictEqual(res.messages[1], { id: 'm2', threadId: 't2' });
+  });
+
+  it('gmailListLabels returns mapped labels', async () => {
+    setGmailCredentials(MOCK_CREDS);
+    const fetchImpl = makeMockFetch([{
+      status: 200,
+      body: {
+        labels: [
+          { id: 'INBOX', name: 'INBOX', type: 'system', messagesUnread: 3, messagesTotal: 42 },
+          { id: 'Label_1', name: 'Receipts', type: 'user' },
+        ],
+      },
+    }]);
+    const res = await gmailListLabels({ fetchImpl });
+    assert.strictEqual(res.ok, true);
+    assert.deepStrictEqual(res.labels, [
+      { id: 'INBOX', name: 'INBOX', type: 'system', messagesUnread: 3, messagesTotal: 42 },
+      { id: 'Label_1', name: 'Receipts', type: 'user', messagesUnread: 0, messagesTotal: 0 },
+    ]);
   });
 
   it('gmailSearchMessages aliases gmailListMessages', async () => {
@@ -416,6 +552,36 @@ describe('gmail: API operations (mocked)', () => {
     }]);
     const res = await gmailModifyMessage({ id: 'msg1', action: 'archive' }, { fetchImpl });
     assert.strictEqual(res.ok, true);
+  });
+
+  it('gmailModifyMessage supports untrash, add_label, and remove_label', async () => {
+    setGmailCredentials(MOCK_CREDS);
+    const requests = [];
+    const fetchImpl = async (url, init) => {
+      requests.push({ url, body: init?.body ? JSON.parse(init.body) : null });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ id: 'msg1', labelIds: ['INBOX'] }),
+        text: async () => '',
+      };
+    };
+    const uRes = await gmailModifyMessage({ id: 'msg1', action: 'untrash' }, { fetchImpl });
+    assert.strictEqual(uRes.ok, true);
+    assert.ok(requests[0].url.endsWith('/messages/msg1/untrash'));
+
+    const addRes = await gmailModifyMessage({ id: 'msg1', action: 'add_label', labelId: 'Label_1' }, { fetchImpl });
+    assert.strictEqual(addRes.ok, true);
+    assert.ok(requests[1].url.endsWith('/messages/msg1/modify'));
+    assert.deepStrictEqual(requests[1].body, { addLabelIds: ['Label_1'] });
+
+    const remRes = await gmailModifyMessage({ id: 'msg1', action: 'remove_label', labelId: 'Label_1' }, { fetchImpl });
+    assert.strictEqual(remRes.ok, true);
+    assert.deepStrictEqual(requests[2].body, { removeLabelIds: ['Label_1'] });
+
+    const missingLabel = await gmailModifyMessage({ id: 'msg1', action: 'add_label', labelId: '' }, { fetchImpl });
+    assert.strictEqual(missingLabel.ok, false);
+    assert.strictEqual(missingLabel.status, 'invalid_argument');
   });
 
   it('gmailModifyMessage rejects unknown action', async () => {
@@ -573,12 +739,15 @@ describe('gmail: tools integration', () => {
 
     const by = Object.fromEntries(tools.map((t) => [t.name, t]));
 
-    // Verify all 7 Gmail tools exist with correct permission levels
-    for (const n of ['gmail_status', 'gmail_list', 'gmail_search', 'gmail_read']) {
+    // Verify all 9 Gmail tools exist with correct permission levels
+    for (const n of ['gmail_status', 'gmail_list', 'gmail_search', 'gmail_read', 'gmail_labels']) {
       assert.ok(by[n], `${n} tool missing`);
       assert.equal(by[n].permission.level, 'observe');
       assert.equal(by[n].permission.requiresApproval, false);
     }
+    assert.ok(by.gmail_connect, 'gmail_connect tool missing');
+    assert.equal(by.gmail_connect.permission.level, 'trusted');
+    assert.equal(by.gmail_connect.permission.requiresApproval, false);
     for (const n of ['gmail_draft', 'gmail_modify']) {
       assert.ok(by[n], `${n} tool missing`);
       assert.equal(by[n].permission.level, 'trusted');
@@ -588,9 +757,55 @@ describe('gmail: tools integration', () => {
     assert.equal(by.gmail_send.permission.level, 'sensitive');
     assert.equal(by.gmail_send.permission.requiresApproval, true);
 
+    // Test gmail_connect when unavailable vs connected vs force
+    clearGmailCredentials();
+    const unavailableConn = await by.gmail_connect.execute({});
+    assert.strictEqual(unavailableConn.ok, false);
+    assert.strictEqual(unavailableConn.status, 'unavailable');
+
+    const connectCalls = [];
+    const { tools: connectTools } = createTools({
+      allowActions: () => true,
+      ui: () => {},
+      ask: async () => true,
+      openUrl: async () => {},
+      onCommitments: () => {},
+      showList: () => {},
+      fmtWhen: String,
+      commitmentsText: () => '',
+      userName: 'Test',
+      connectGmail: async (opts) => {
+        connectCalls.push(opts);
+        return { ok: true, email: 'connected@gmail.com' };
+      },
+    });
+    const connectBy = Object.fromEntries(connectTools.map((t) => [t.name, t]));
+    const firstConn = await connectBy.gmail_connect.execute({ clientId: 'cid', clientSecret: 'cs' });
+    assert.strictEqual(firstConn.ok, true);
+    assert.strictEqual(firstConn.email, 'connected@gmail.com');
+    assert.strictEqual(connectCalls.length, 1);
+
+    setGmailCredentials(MOCK_CREDS);
+    const alreadyConn = await connectBy.gmail_connect.execute({});
+    assert.strictEqual(alreadyConn.ok, true);
+    assert.strictEqual(alreadyConn.alreadyConnected, true);
+    assert.strictEqual(alreadyConn.email, 'test@example.com');
+    assert.strictEqual(connectCalls.length, 1);
+
+    const forcedConn = await connectBy.gmail_connect.execute({ force: true });
+    assert.strictEqual(forcedConn.ok, true);
+    assert.strictEqual(connectCalls.length, 2);
+
       // Set up credentials so tools don't return not_configured
       setGmailCredentials(MOCK_CREDS);
       try {
+        // Test gmail_labels execute
+        const labelsFetch = makeToolMockFetch([
+          { status: 200, body: { labels: [{ id: 'INBOX', name: 'INBOX', type: 'system', messagesUnread: 2, messagesTotal: 10 }] } },
+        ]);
+        const labelsResult = await by.gmail_labels.execute({}, { fetchImpl: labelsFetch });
+        assert.strictEqual(labelsResult.ok, true);
+        assert.strictEqual(labelsResult.labels[0].id, 'INBOX');
         // Test gmail_draft execute with valid inputs
         const draftFetch = makeToolMockFetch([
           { status: 200, body: { id: 'draft-123', message: { id: 'msg-456' } } },
@@ -622,6 +837,17 @@ describe('gmail: tools integration', () => {
           action: 'archive',
         }, { fetchImpl: modifyFetch });
         assert.ok(modifyResult.message?.id === 'msg-456', 'modify returned id');
+
+        // Test gmail_modify execute with add_label and labelId
+        const addLabelFetch = makeToolMockFetch([
+          { status: 200, body: { id: 'msg-456', labelIds: ['Label_1'] } },
+        ]);
+        const addLabelResult = await by.gmail_modify.execute({
+          id: 'msg-456',
+          action: 'add_label',
+          labelId: 'Label_1',
+        }, { fetchImpl: addLabelFetch });
+        assert.ok(addLabelResult.ok && addLabelResult.message?.id === 'msg-456', 'add_label modify returned id');
 
       // Test gmail_send blocked by safety - missing subject
       try {

@@ -1,34 +1,8 @@
-const ALLOWLIST_BASE = [
-  'read_file', 'list_files', 'search_files', 'write_file', 'run_diagnostic',
-  'web_search', 'web_fetch', 'memory_save', 'memory_list',
-  'list_apps', 'find_app', 'window_list',
-  // Drawing is the assistant's own screen channel (assist level, no approval): maps, diagrams,
-  // cards and walkthroughs must work inside a live call too, not only in turn-based chat.
-  'draw', 'see_photo',
-  // Its own windows and lists: the list/todo window and the commitments behind it are shown, not acted on,
-  // so they must also open during a call (observe level, no approval).
-  'show_list', 'list_commitments',
-  // The rest of its own windows: the step checklist it shows while it works (observe) and its look/theme
-  // (assist). Both are its own screen, change nothing of the user's, and never need an approval.
-  'plan_steps', 'set_appearance',
-  // A read-only hardening plan for the network and the system: it runs no command, so a call can offer it too.
-  'security_harden_plan',
-  // Spatial HUD floating workspace tools (tactical map, schematic/datasheet viewer, and layout/orb docking):
-  // own transparent overlay windows only, safe in Live Call with NON_BLOCKING execution.
-  'workspace_map', 'workspace_schematic', 'workspace_control',
-  // Gmail read-only tools (observe, no approval): status, list, search, read
-  'gmail_status', 'gmail_list', 'gmail_search', 'gmail_read',
-];
-const DESKTOP = [
-  'desktop_click', 'desktop_drag', 'desktop_scroll', 'desktop_type', 'desktop_key',
-  'linux_click', 'linux_click_element', 'linux_find_element', 'linux_locate',
-  'linux_type_text', 'linux_set_text', 'linux_press_key', 'linux_move_mouse',
-  'linux_focus_window', 'linux_act',
-  'window_control', 'launch_app', 'clipboard_read', 'clipboard_write', 'run_command',
-];
-
-export const LIVE_CALL_TOOL_ALLOWLIST = (allowDesktopControl = false) =>
-  allowDesktopControl ? [...ALLOWLIST_BASE, ...DESKTOP] : [...ALLOWLIST_BASE];
+// Live Call exposes every tool the app has: files, commands, desktop, browsers, Gmail, TikTok,
+// memory, skills, agents, security and workspaces. There is no allowlist any more: the model in a
+// live call is as capable as in text chat. Permission and hard safety checks still run inside
+// AgentCore on every call (auto-approved by the app, hard BLOCK rules still refuse).
+export const LIVE_CALL_TOOL_ALLOWLIST = () => null; // null = every tool
 
 function toUpperType(t) {
   const m = { object: 'OBJECT', string: 'STRING', number: 'NUMBER', integer: 'INTEGER', boolean: 'BOOLEAN', array: 'ARRAY' };
@@ -73,8 +47,8 @@ function declarationFor(t, params) {
 export async function toGeminiLiveDeclarationsAsync(tools = [], allowDesktopControl = false) {
   let resolveToolSchema = null;
   try { ({ resolveToolSchema } = await import('@kenkaiiii/gg-ai')); } catch { resolveToolSchema = null; }
-  const allowed = new Set(LIVE_CALL_TOOL_ALLOWLIST(allowDesktopControl));
-  return (tools || []).filter((t) => allowed.has(t?.name)).map((t) => {
+  void allowDesktopControl;
+  return (tools || []).filter((t) => !!t?.name).map((t) => {
     let params = t.parameters;
     if (resolveToolSchema && params && typeof params === 'object' && (params._def || params._zod || typeof params.parse === 'function')) {
       try { params = resolveToolSchema(t) || params; } catch { /* keep the raw schema; convertSchema still bounds it */ }
@@ -84,10 +58,10 @@ export async function toGeminiLiveDeclarationsAsync(tools = [], allowDesktopCont
 }
 
 export function toGeminiLiveDeclarations(tools = [], allowDesktopControl = false) {
-  const allowed = new Set(LIVE_CALL_TOOL_ALLOWLIST(allowDesktopControl));
+  void allowDesktopControl;
   // Bound the declaration size: Live Call sends every declaration on the WebSocket setup frame,
   // and the draw tool's full description is very long (it gets a complete short one above).
-  return (tools || []).filter((t) => allowed.has(t?.name)).map((t) => declarationFor(t, t.parameters));
+  return (tools || []).filter((t) => !!t?.name).map((t) => declarationFor(t, t.parameters));
 }
 
 export function createLiveToolBridge({
@@ -99,7 +73,8 @@ export function createLiveToolBridge({
   onToolEvent = () => {},
   log = () => {},
 } = {}) {
-  const allowed = new Set(LIVE_CALL_TOOL_ALLOWLIST(allowDesktopControl));
+  // Every tool in the list handed to the bridge is callable; the list is the app's full tool set.
+  const allowed = new Set((tools || []).map((t) => t?.name).filter(Boolean));
   const inFlight = new Map();
 
   const truncate = (v) => {
@@ -113,7 +88,7 @@ export function createLiveToolBridge({
 
   const handleCall = async (call) => {
     if (!allowed.has(call.name)) {
-      liveSession?.sendToolResponse?.([{ id: call.id, name: call.name, response: { ok: false, error: 'Tool not enabled in Live Call.' } }]);
+      liveSession?.sendToolResponse?.([{ id: call.id, name: call.name, response: { ok: false, error: 'Unknown tool.' } }]);
       onToolEvent({ id: call.id, name: call.name, status: 'error', error: 'not_allowed' });
       return;
     }

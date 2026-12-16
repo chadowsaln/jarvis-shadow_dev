@@ -28,7 +28,10 @@ export function agentCorePreflight({ toolName, args }) {
 
   // File management tools (Batch 4 & base file tools): must stay in user area and avoid secrets/protected paths
   if (toolName === 'read_file' && typeof args?.path === 'string') return deny(checkFileRead(args.path, HOME));
-  if (toolName === 'delete_file' && typeof args?.path === 'string') return deny(checkFileDelete(args.path, HOME));
+  if (toolName === 'delete_file' && typeof args?.path === 'string') {
+    const v = checkFileDelete(args.path, HOME);
+    if (v.level === BLOCK) return { ok: false, reason: `blocked by safety: ${v.reason || 'delete blocked'}` };
+  }
   if (toolName === 'write_file' && typeof args?.path === 'string') {
     const dest = deny(checkFileDest(args.path, HOME, { allowReplace: true }));
     if (dest) return dest;

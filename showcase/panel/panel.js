@@ -16,7 +16,7 @@
   let state = null, tab = 'home', deferred = false;
   // What's open in the panel itself: a key field (provider id, 'fish' or 'gemini'), the row action waiting for its
   // Confirm, each long list's page (pg) and how many rows fit on one (per, measured), Memory's tab and its search.
-  const ui = { key: null, kind: {}, arm: null, pg: {}, per: {}, mtab: 'facts', q: '', qg: '', qm: '', manual: '', geminiManual: '', recordTalk: false, bindShown: new Set(), editMem: null, newMem: false, secTab: 'overview', secArm: null };
+  const ui = { key: null, kind: {}, arm: null, pg: {}, per: {}, mtab: 'facts', q: '', qg: '', qm: '', mtype: 'all', manual: '', geminiManual: '', recordTalk: false, bindShown: new Set(), editMem: null, newMem: false, secTab: 'overview', secArm: null };
   let armTimer = 0;
   const disarm = () => { clearTimeout(armTimer); if (ui.arm) { ui.arm = null; return true; } return false; };
   // Waiting for a talk key: it must end as soon as this page or the panel stops being the thing in front. A cancel
@@ -553,7 +553,11 @@
   }
 
   // ---------------------------------------------------------------- Memory
-  // Two tabs, What I remember and Commitments, each a page at a time; Get to know me at the end of the tab row.
+  // Tabs: What I remember, Commitments, Saved memory (typed) and Skills. Get to know me sits at the end of the row.
+  const MEM_TYPES = ['fact', 'episode', 'procedure', 'preference', 'commitment'];
+  const MEM_TYPE_LABEL = { all: 'All', fact: 'Fact', episode: 'Episode', procedure: 'Procedure', preference: 'Preference', commitment: 'Commitment' };
+  const memTypeOf = (m) => MEM_TYPES.includes(m?.memoryType) ? m.memoryType : 'fact';
+
   function memory() {
     const on = ui.mtab;
     const tabBtn = (id, label) => el('button', {
@@ -562,9 +566,9 @@
     }, label);
     return [
       el('div', { className: 'mhead' },
-        el('div', { className: 'tabs', role: 'tablist', 'aria-label': 'Memory' }, tabBtn('facts', 'What I remember'), tabBtn('commits', 'Commitments'), tabBtn('saved', 'Saved memory')),
+        el('div', { className: 'tabs', role: 'tablist', 'aria-label': 'Memory' }, tabBtn('facts', 'What I remember'), tabBtn('commits', 'Commitments'), tabBtn('saved', 'Saved memory'), tabBtn('skills', 'Skills')),
         link('Get to know me', () => act('intro', true), { k: 'intro', disabled: state.intro })),
-      ...(on === 'commits' ? commitList() : on === 'saved' ? savedMemoryList() : factList()),
+      ...(on === 'commits' ? commitList() : on === 'saved' ? savedMemoryList() : on === 'skills' ? skillList() : factList()),
     ];
   }
   function factList() {
@@ -605,16 +609,18 @@
   const refresh = (focusKey) => (tab === 'memory' && ui.mtab === 'facts' && document.activeElement?.id === 'find-facts' ? refreshFacts() : tab === 'memory' && ui.mtab === 'saved' && (document.activeElement?.id === 'find-saved' || document.activeElement?.closest?.('#saved-box')) ? refreshSaved() : render(focusKey));
 
 
-  function memText(m) { return [m.title, m.content, m.category].filter(Boolean).join(' '); }
+  function memText(m) { return [m.title, m.content, m.category, memTypeOf(m)].filter(Boolean).join(' '); }
   function savedMemoryForm(entry = null, isNew = false) {
-    const m = entry || { id: null, category: 'preferences', title: '', content: '' };
+    const m = entry || { id: null, category: 'preferences', title: '', content: '', memoryType: 'fact' };
     const cat = el('select', { 'aria-label': 'Category', 'data-k': `memcat:${m.id || 'new'}` },
       ['preferences','projects','conversations','tasks'].map((c) => el('option', { value: c, textContent: c, selected: c === m.category })));
+    const mtype = el('select', { 'aria-label': 'Memory type', 'data-k': `memtype:${m.id || 'new'}` },
+      MEM_TYPES.map((t) => el('option', { value: t, textContent: MEM_TYPE_LABEL[t], selected: t === memTypeOf(m) })));
     const title = el('input', { type: 'text', value: m.title || '', placeholder: 'Title (optional)', 'aria-label': 'Memory title', maxLength: 200 });
     const content = el('textarea', { placeholder: 'Memory content', 'aria-label': 'Memory content', rows: 3, maxLength: 8000 });
     content.value = m.content || '';
     const save = () => {
-      const entryOut = { category: cat.value, title: title.value.trim(), content: content.value.trim() };
+      const entryOut = { category: cat.value, memoryType: mtype.value, title: title.value.trim(), content: content.value.trim() };
       if (!entryOut.content) return content.focus();
       if (isNew) send({ type: 'memory_save', entry: entryOut });
       else send({ type: 'memory_update', id: m.id, entry: entryOut });
@@ -623,6 +629,7 @@
     const cancel = () => { ui.editMem = null; ui.newMem = false; render(); };
     return el('div', { className: 'keykinds memedit' },
       el('div', { className: 'setting' }, el('span', {}, 'Category'), cat),
+      el('div', { className: 'setting' }, el('span', {}, 'Memory type'), mtype),
       el('span', { className: 'px field' }, title),
       el('span', { className: 'px field' }, content),
       el('div', { className: 'row-btns' }, btn('Save', save, { kind: 'primary', k: `memsave:${m.id || 'new'}` }), link('Cancel', cancel, { k: `memcancel:${m.id || 'new'}` })));
@@ -630,24 +637,82 @@
   function savedMemoryList() {
     const all = Array.isArray(state.memories) ? state.memories : [];
     const q = (ui.qm || '').trim().toLowerCase();
-    const hits = q ? all.filter((x) => memText(x).toLowerCase().includes(q)) : all;
+    const type = MEM_TYPES.includes(ui.mtype) ? ui.mtype : 'all';
+    const byType = type === 'all' ? all : all.filter((x) => memTypeOf(x) === type);
+    const hits = q ? byType.filter((x) => memText(x).toLowerCase().includes(q)) : byType;
     const editRow = (x) => ui.editMem === x.id ? el('li', { className: 'item mem open' }, savedMemoryForm(x, false)) : el('li', { className: 'item mem' },
-      el('span', { className: 'text', title: `${x.category}: ${x.content}` },
-        el('b', { textContent: `[${x.category}] ` }),
+      el('span', { className: 'text', title: `${x.category || 'memory'} · ${memTypeOf(x)}: ${x.content || ''}` },
+        el('span', { className: `sec-tag mem-type mem-type-${memTypeOf(x)}`, textContent: MEM_TYPE_LABEL[memTypeOf(x)] }),
+        el('b', { textContent: ` [${x.category || 'memory'}] ` }),
         x.title ? `${x.title} — ` : '',
         x.content,
         el('small', { textContent: new Date(x.updatedAt || x.createdAt).toLocaleString() })),
       el('span', { className: 'row-btns icons' },
         btn('Edit', () => { ui.editMem = ui.editMem === x.id ? null : x.id; ui.newMem = false; render(`memedit:${x.id}`); }, { kind: 'ghost mini', k: `memedit:${x.id}`, aria: `Edit memory ${x.id}` }),
         iconArmed('x', 'Delete', `memdel:${x.id}`, `memory_delete:${x.id}`, `Delete memory ${x.id}`)));
-    const { box, nav } = paged('saved', hits, editRow, { label: 'Saved memory', empty: q ? `No match for "${(ui.qm||'').trim()}".` : 'No saved memories yet.', id: 'saved-box' });
+    const empty = q && type !== 'all'
+      ? `No ${MEM_TYPE_LABEL[type].toLowerCase()} memory matching "${(ui.qm||'').trim()}".`
+      : q ? `No match for "${(ui.qm||'').trim()}".`
+      : type !== 'all' ? `No ${MEM_TYPE_LABEL[type].toLowerCase()} memories yet.` : 'No saved memories yet.';
+    const { box, nav } = paged('saved', hits, editRow, { label: 'Saved memory', empty, id: 'saved-box' });
     const search = all.length > (ui.per.saved ?? 8) || q ? el('div', { className: 'find' }, el('span', { className: 'px field' },
       el('input', { type: 'search', id: 'find-saved', value: ui.qm || '', placeholder: `Search ${all.length} saved memories`, 'aria-label': 'Search saved memory', autocomplete: 'off', spellcheck: false,
         on: { input: (e) => { ui.qm = e.target.value; ui.pg.saved = 0; refreshSaved(); }, keydown: (e) => { if (e.key === 'Escape' && ui.qm) { e.preventDefault(); e.stopPropagation(); e.target.value = ui.qm = ''; refreshSaved(); } } } }))) : null;
+    const typeFilter = el('div', { className: 'sec-tabs mem-type-filter', role: 'group', 'aria-label': 'Filter saved memory by type' },
+      ['all', ...MEM_TYPES].map((t) => btn(MEM_TYPE_LABEL[t], () => { if (ui.mtype === t) return; ui.mtype = t; ui.pg.saved = 0; render(`memtype-filter:${t}`); }, {
+        kind: 'ghost', k: `memtype-filter:${t}`, aria: `Show ${MEM_TYPE_LABEL[t].toLowerCase()} memories`, title: `Filter: ${MEM_TYPE_LABEL[t]}`,
+      })));
+    // Reflect active state via aria-pressed for the chip-style buttons.
+    for (const b of typeFilter.querySelectorAll('[data-k^="memtype-filter:"]')) {
+      const t = b.dataset.k.split(':')[1];
+      b.classList.toggle('sec-tab', true);
+      b.setAttribute('aria-pressed', String(t === type));
+    }
     const add = ui.newMem ? savedMemoryForm(null, true) : el('div', { className: 'links' }, btn(ui.newMem ? 'Cancel' : 'Add memory', () => { ui.newMem = !ui.newMem; ui.editMem = null; render('memnew'); }, { k: 'memnew', aria: 'Add a saved memory' }));
+    const count = type === 'all' ? `${all.length} saved` : `${hits.length} of ${all.length} saved`;
     return [
-      el('div', { className: 'group paged', role: 'tabpanel', id: 'mem-panel', 'aria-labelledby': 'tab-saved' }, search, ui.newMem ? add : null, box, ui.newMem ? null : add),
-      foot(all.length ? el('p', { className: 'usage', textContent: `${all.length} saved` }) : null, nav, 'saved-foot'),
+      el('div', { className: 'group paged', role: 'tabpanel', id: 'mem-panel', 'aria-labelledby': 'tab-saved' }, typeFilter, search, ui.newMem ? add : null, box, ui.newMem ? null : add),
+      foot(all.length ? el('p', { className: 'usage', textContent: count }) : null, nav, 'saved-foot'),
+    ];
+  }
+
+  function skillList() {
+    const skills = Array.isArray(state.skills) ? state.skills : [];
+    const replay = state.skillReplay && typeof state.skillReplay === 'object' ? state.skillReplay : null;
+    const proactive = state.proactive && typeof state.proactive === 'object' ? state.proactive : null;
+    const replayStatus = replay?.status ? String(replay.status) : 'ready';
+    const replayTool = replay?.tool ? String(replay.tool) : '';
+    const replayAt = replay?.at ? new Date(replay.at).toLocaleString() : '';
+    const replayText = replayTool ? `${replayStatus} · ${replayTool}${replayAt ? ` · ${replayAt}` : ''}` : `${replayStatus}`;
+
+    const statusRow = el('div', { className: 'setting' },
+      el('span', {}, 'Skill replay', el('small', { textContent: replayText })),
+      el('span', { className: `sec-tag state-${replayStatus === 'ready' ? 'live' : replayStatus === 'error' ? 'degraded' : 'live'}`, textContent: replayTool ? replayStatus : 'Ready', role: 'status', 'aria-label': `Skill replay status: ${replayTool ? replayStatus : 'Ready'}` }));
+
+    const proactiveOn = !!proactive?.enabled;
+    const proactiveRow = el('div', { className: 'setting' },
+      el('span', {}, 'Proactive', el('small', { textContent: proactive ? (proactiveOn ? 'Proactive actions are enabled.' : 'Proactive actions are off.') : 'Proactive state unavailable.' })),
+      el('span', { className: `sec-tag ${proactiveOn ? 'state-live' : 'state-unavailable'}`, textContent: proactive ? (proactiveOn ? 'On' : 'Off') : 'Unknown', role: 'status', 'aria-label': `Proactive: ${proactive ? (proactiveOn ? 'On' : 'Off') : 'Unknown'}` }));
+
+    const row = (s) => {
+      const name = s?.name || s?.id || 'Unnamed skill';
+      const desc = s?.description ? String(s.description) : '';
+      const steps = Number.isFinite(Number(s?.steps)) ? Number(s.steps) : Array.isArray(s?.steps) ? s.steps.length : 0;
+      const perm = s?.permission ? String(s.permission) : 'unknown';
+      const triggers = Array.isArray(s?.triggers) ? s.triggers.filter(Boolean).map(String) : [];
+      return el('li', { className: 'item mem skill' },
+        el('span', { className: 'text', title: desc || name },
+          el('div', { className: 'skill-head' },
+            el('b', { textContent: name }),
+            el('span', { className: 'sec-tag', textContent: perm, 'aria-label': `Permission: ${perm}` })),
+          desc ? el('small', { textContent: desc }) : null,
+          el('small', { className: 'skill-meta', textContent: `${steps} step${steps === 1 ? '' : 's'}${triggers.length ? ` · triggers: ${triggers.join(', ')}` : ''}` })));
+    };
+    const { box, nav } = paged('skills', skills, row, { label: 'Skills', empty: 'No skills available yet.', id: 'skills-box' });
+    return [
+      el('div', { className: 'group', role: 'tabpanel', id: 'mem-panel', 'aria-labelledby': 'tab-skills' }, statusRow, proactiveRow),
+      el('div', { className: 'group paged' }, box),
+      foot(skills.length ? el('p', { className: 'usage', textContent: `${skills.length} skill${skills.length === 1 ? '' : 's'}` }) : null, nav, 'skills-foot'),
     ];
   }
 
@@ -1229,9 +1294,10 @@
       : e.configured ? `Ready${e.source === 'env' ? ' (key from the environment)' : ''}.`
         : 'No key saved yet: searching with Exa is unavailable.';
     const gmailLine = !g.enabled ? 'Off: Gmail tools are disabled.'
-      : g.connected ? `Connected as ${g.email || 'Gmail'}.`
+      : g.connected ? `Connected as ${g.email || 'Gmail'} — agent can read, send & manage emails.`
         : g.clientSaved ? 'Client credentials saved. Click Connect Gmail to authorize.'
-          : 'Not configured: add a Desktop OAuth Client ID + Secret, then click Connect Gmail. Or set GMAIL_ACCESS_TOKEN / GMAIL_REFRESH_TOKEN in the environment.';
+          : g.hasEnvClient ? 'OAuth client detected in environment. Click Connect Gmail to authorize.'
+            : 'Not configured: add a Desktop OAuth Client ID + Secret (or paste credentials.json), then click Connect Gmail. Or set GMAIL_ACCESS_TOKEN / GMAIL_REFRESH_TOKEN in the environment.';
     return [
       group('Respan tracing', 'What each request did: model, provider, tokens, timing, tool calls and errors. Optional, and never needed for JARVIS to work.', null,
         toggle('Send traces to Respan', 'Off means nothing is recorded', r.enabled, () => setRespan({ enabled: !r.enabled }), 'respan'),
@@ -1279,18 +1345,18 @@
             link(ui.key === 'gmail' ? 'Cancel' : g.clientSaved ? 'Change' : 'Add', () => toggleKey('gmail'), { k: 'addkey:gmail', aria: g.clientSaved ? 'Change the Gmail Client ID' : 'Add a Gmail Client ID' }),
             g.clientSaved && ui.key !== 'gmail' ? armed('Remove', 'Confirm', 'gmailkey-remove', 'gmailkey_remove', 'Remove Gmail OAuth credentials') : null)),
         el('div', { className: 'keykinds', hidden: ui.key !== 'gmail', 'data-anim': 'key-gmail' },
-          el('div', { className: 'px field' }, el('input', { type: 'text', id: 'gmail-client-id', autocomplete: 'off', spellcheck: false, placeholder: 'Client ID', 'aria-label': 'Gmail Client ID', maxLength: 512 })),
+          el('div', { className: 'px field' }, el('input', { type: 'text', id: 'gmail-client-id', autocomplete: 'off', spellcheck: false, placeholder: 'Client ID or paste credentials.json', 'aria-label': 'Gmail Client ID or credentials.json', maxLength: 8000 })),
           el('div', { className: 'px field' }, el('input', { type: 'password', id: 'gmail-client-secret', autocomplete: 'off', spellcheck: false, placeholder: 'Client Secret', 'aria-label': 'Gmail Client Secret', maxLength: 512 })),
           btn('Save', () => {
             const clientId = document.getElementById('gmail-client-id')?.value.trim();
             const clientSecret = document.getElementById('gmail-client-secret')?.value.trim();
-            if (!clientId || !clientSecret) return;
+            if (!clientId || (!clientId.startsWith('{') && !clientSecret)) return;
             send({ type: 'panel_gmail_config', clientId, clientSecret });
             closeKey();
           }, { k: 'gmailkey-save', aria: 'Save Gmail Client ID and Secret' })),
         el('p', { className: 'why wrap', textContent: gmailLine }),
         el('p', { className: 'why wrap', textContent: 'Client credentials are saved locally. Connect Gmail opens a browser for OAuth consent; the refresh token is then stored. Alternatively, set GMAIL_ACCESS_TOKEN and GMAIL_REFRESH_TOKEN in the environment to skip OAuth.' }),
-        g.clientSaved ? el('div', { className: 'links' },
+        (g.clientSaved || g.hasEnvClient || g.connected) ? el('div', { className: 'links' },
           link('Connect Gmail', () => send({ type: 'panel_gmail_connect' }), { k: 'gmailconnect', aria: 'Open browser to authorize Gmail access' }),
           link('Test connection', () => send({ type: 'panel_gmail_test' }), { k: 'gmailtest', aria: 'Verify Gmail connection works' }),
           armed('Disconnect', 'Confirm', 'gmail-disconnect', 'gmail_disconnect', 'Disconnect Gmail')) : null),
@@ -1349,7 +1415,8 @@
         toggle('Eco Mode (Low CPU/RAM)', 'Caps animation FPS, disables heavy blur filters, pauses idle WebGL/panel loops, and lowers memory pressure', !!state.ecoMode, () => act('eco_mode'), 'eco-mode')),
       group('Permissions & startup', 'Choose what JARVIS V2 can do and when it starts.', null,
         toggle('Sound effects', 'Short cues for listening and actions', state.sound, () => act('sound'), 'sound'),
-        toggle('Allow file edits and commands', 'Risky actions still ask first', state.actions, () => act('actions'), 'actions'),
+        toggle('Full permissions (auto-approve)', 'Grant all tool levels and run actions automatically without confirmation prompts', state.fullPermissions !== false, () => act('full_permissions'), 'full-permissions'),
+        toggle('Allow file edits and commands', state.fullPermissions !== false ? 'Auto-approved (confirmation prompts off)' : 'Sensitive actions still ask first', state.actions, () => act('actions'), 'actions'),
         state.login ? toggle('Open at login', 'Start JARVIS V2 when you sign in', state.login.on, () => act('login'), 'login') : null),
       state.voice ? group('Listening', 'Control when the microphone opens.', null,
         toggle('Auto-listen', state.voice.on ? 'Listen after a spoken reply that asks a question' : 'Turn on Voice control first', state.voice.autoListen, () => act('autolisten'), 'autolisten'),
@@ -2064,7 +2131,7 @@
         key: ['sttkey', 'voicekey', 'shared'].some((k) => new URLSearchParams(location.search).has(k)),
         model: 'gemini-3.5-transcribe', models: [{ id: 'gemini-3.5-transcribe', name: 'Gemini Transcribe' }], where: "this computer's speech model",
       },
-      sound: true, actions: false, login: { on: true },
+      sound: true, actions: false, fullPermissions: true, login: { on: true },
       update: { available: new URLSearchParams(location.search).has('update') && new URLSearchParams(location.search).get('update') !== 'failed' ? '0.9.1' : null, installing: false, checking: false, result: null },
       intro: false,
       // ?slow: a launch where the tray menu came late; ?stale: last launch's log, not this one's.
@@ -2080,7 +2147,7 @@
         ],
       },
     // Gmail preview defaults
-    gmail: { enabled: true, configured: false, clientSaved: false, connected: false, email: '' },
+    gmail: { enabled: true, configured: false, clientSaved: false, hasEnvClient: false, connected: false, email: '' },
   };
   const q = new URLSearchParams(location.search);
     // The talk key's words and whether its button is locked come from the sidekick's rules (talkkey.mjs), not a copy here.
@@ -2240,6 +2307,7 @@
       // The sidecar closes the dialog as it takes the answer: the sheet ends on that word.
       if (args.msg?.type === 'agentcore_approval') setTimeout(() => window.__panel({ kind: 'approval_closed', id: args.msg.id, why: args.msg.decision === 'approve' ? 'approved' : 'rejected' }), 160);
       const id = args.msg?.id ?? '';
+      if (id === 'full_permissions') { s.fullPermissions = !(s.fullPermissions !== false); setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (id.startsWith('livescreen:')) { s.liveScreen = { ...(s.liveScreen ?? {}), mode: id.slice(11) === 'single' ? 'single' : 'all' }; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (id.startsWith('size:')) { s.size = id.slice(5); setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (id.startsWith('tts:')) { s.tts = id.slice(4); s.studio = s.tts === 'voicestudio' ? STUDIO[q.get('studio')] ?? STUDIO.on : null; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }

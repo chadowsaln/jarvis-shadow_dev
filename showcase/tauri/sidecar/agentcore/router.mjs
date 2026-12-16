@@ -85,7 +85,13 @@ export function routeToolCall(input = {}) {
 
   // Permission level check (never controlled by LLM intent). Fail closed: no configured
   // host level means no grant at all, and unknown level names are rejected.
-  const rawGranted = permissions.grantedLevel ?? permissions.level ?? null;
+  let rawGranted = null;
+  const grantedSource = permissions.grantedLevel ?? permissions.level ?? null;
+  if (typeof grantedSource === 'function') {
+    try { rawGranted = grantedSource(); } catch { rawGranted = null; }
+  } else {
+    rawGranted = grantedSource;
+  }
   const grantedLevel = normalizePermissionLevel(rawGranted);
   if (!grantedLevel) {
     return {

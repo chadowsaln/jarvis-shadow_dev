@@ -1,6 +1,6 @@
 // The safety rules: what runs on its own, what needs a yes, what never runs. Run: npm test
 import assert from 'node:assert/strict';
-import { ASK, BLOCK, SAFE, checkDrawAction, checkGmailAction, checkLink, checkLinuxInputTarget, checkLiveScreenApp, checkOpen, checkRead, checkUrl, checkWrite, classifyCommand, isPrivateAddress, isYes, redactLiveEvent, splitCommand } from '../safety.mjs';
+import { ASK, BLOCK, SAFE, checkDrawAction, checkGmailAction, checkLink, checkLinuxInputTarget, checkLiveScreenApp, checkOpen, checkRead, checkTikTokAction, checkUrl, checkWrite, classifyCommand, isPrivateAddress, isYes, redactLiveEvent, splitCommand } from '../safety.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import nodePath from 'node:path';
@@ -664,14 +664,23 @@ import { checkBrowserAction } from '../safety.mjs';
   assert.equal(g({ action: 'draft', to: 'a@b.com', subject: 'Draft' }).level, ASK);
   // ASK for modify with valid id and action
   assert.equal(g({ action: 'modify', id: 'msg123', modifyAction: 'mark_read' }).level, ASK);
+  assert.equal(g({ action: 'modify', id: 'msg123', modifyAction: 'untrash' }).level, ASK);
+  assert.equal(g({ action: 'modify', id: 'msg123', modifyAction: 'add_label', labelId: 'Label_1' }).level, ASK);
+  assert.equal(g({ action: 'modify', id: 'msg123', modifyAction: 'remove_label', labelId: 'Work/Receipts' }).level, ASK);
+  // BLOCK modify add_label/remove_label with missing, invalid, or CRLF labelId
+  assert.equal(g({ action: 'modify', id: 'msg123', modifyAction: 'add_label', labelId: '' }).level, BLOCK);
+  assert.equal(g({ action: 'modify', id: 'msg123', modifyAction: 'add_label', labelId: 'bad$label' }).level, BLOCK);
+  assert.equal(g({ action: 'modify', id: 'msg123', modifyAction: 'remove_label', labelId: 'bad\r\nlabel' }).level, BLOCK);
+  // ASK for connect
+  assert.equal(g({ action: 'connect' }).level, ASK);
   // BLOCK modify with invalid id format
   assert.equal(g({ action: 'modify', id: 'sho', modifyAction: 'mark_read' }).level, BLOCK);
   assert.equal(g({ action: 'modify', id: 'invalid@id', modifyAction: 'mark_read' }).level, BLOCK);
   // BLOCK modify with disallowed action
   assert.equal(g({ action: 'modify', id: 'validmsg123', modifyAction: 'delete_forever' }).level, BLOCK);
   assert.equal(g({ action: 'modify', id: 'validmsg123', modifyAction: 'purge' }).level, BLOCK);
-  // SAFE for status/list/search/read
-  for (const act of ['status', 'list', 'search', 'read']) {
+  // SAFE for status/list/search/read/labels
+  for (const act of ['status', 'list', 'search', 'read', 'labels']) {
     assert.equal(g({ action: act }).level, SAFE, `${act} should be safe`);
   }
   // BLOCK unknown action
@@ -679,9 +688,70 @@ import { checkBrowserAction } from '../safety.mjs';
   console.log('checkGmailAction tests: passed');
 }
 
+// agentCorePreflight delete_file guardrails: allows valid temp/home files (returns null) while hard-blocking protected targets
+{
+  const { agentCorePreflight } = await import('../agentcore/preflight.mjs');
+  const tmpTarget = nodePath.join(os.tmpdir(), `roamies-preflight-del-${process.pid}-${Date.now()}.txt`);
+  fs.writeFileSync(tmpTarget, 'deleteme', 'utf8');
+  try {
+    assert.equal(agentCorePreflight({ toolName: 'delete_file', args: { path: tmpTarget } }), null, 'existing temp file passes preflight');
+    assert.equal(agentCorePreflight({ toolName: 'delete_file', args: { path: '/' } })?.ok, false, 'root path blocked');
+    assert.equal(agentCorePreflight({ toolName: 'delete_file', args: { path: process.env.HOME || os.homedir() } })?.ok, false, '$HOME blocked');
+    assert.equal(agentCorePreflight({ toolName: 'delete_file', args: { path: '~/.ssh/id_rsa' } })?.ok, false, '~/.ssh/id_rsa blocked');
+    assert.equal(agentCorePreflight({ toolName: 'run_command', args: { command: 'rm -rf /' } })?.ok, false, 'rm -rf / blocked');
+  } finally {
+    try { fs.unlinkSync(tmpTarget); } catch {}
+  }
+  console.log('agentCorePreflight delete_file tests: passed');
+}
+
 if (failures.length) {
   console.error('SAFETY TEST FAILURES:\n' + failures.join('\n'));
   process.exit(1);
 }
 console.log('All safety tests passed.');
+
+cases('tiktok action', (x) => checkTikTokAction(x), [
+  [{ action: 'status' }, SAFE],
+  [{ action: 'capabilities' }, SAFE],
+  [{ action: 'profile' }, SAFE],
+  [{ action: 'videos' }, SAFE],
+  [{ action: 'analytics' }, SAFE],
+  [{ action: 'video', url: 'https://www.tiktok.com/@scout2015/video/6718335390845095173' }, SAFE],
+  [{ action: 'query', videoIds: ['123', '456'] }, SAFE],
+  [{ action: 'connect', redirectUri: 'http://127.0.0.1:8080/callback' }, ASK],
+  [{ action: 'disconnect' }, ASK],
+  [{ action: 'like' }, ASK],
+  [{ action: 'follow' }, ASK],
+  [{ action: 'comment' }, ASK],
+  [{ action: 'reply' }, ASK],
+  [{ action: 'save' }, ASK],
+  [{ action: 'send_message' }, ASK],
+  [{ action: 'publish' }, ASK],
+  [{ action: 'delete' }, ASK],
+  [{ action: 'video', url: 'http://www.tiktok.com/@a/video/1' }, BLOCK],
+  [{ action: 'video', url: 'https://evil.com/@a/video/1' }, BLOCK],
+  [{ action: 'video', url: 'https://user:pass@www.tiktok.com/@a/video/1' }, BLOCK],
+  [{ action: 'video', url: 'https://localhost/@a/video/1' }, BLOCK],
+  [{ action: 'video', url: 'https://127.0.0.1/@a/video/1' }, BLOCK],
+  [{ action: 'video', url: 'https://[::1]/@a/video/1' }, BLOCK],
+  [{ action: 'video', url: 'https://www.tiktok.com' }, BLOCK],
+  [{ action: 'query', videoIds: [] }, BLOCK],
+  [{ action: 'query', videoIds: ['1','2','3','4','5','6','7','8','9','10','11','12','13','14','15','16','17','18','19','20','21'] }, BLOCK],
+  [{ action: 'query', videoIds: ['abc'] }, BLOCK],
+  [{ action: 'query', videoIds: ['123456789012345678901234567890123'] }, BLOCK],
+  [{ action: 'status', maxCount: 0 }, BLOCK],
+  [{ action: 'status', maxCount: 21 }, BLOCK],
+  [{ action: 'status', maxCount: 1.5 }, BLOCK],
+  [{ action: 'status', url: 'https://tiktok.com/\nfoo' }, BLOCK],
+  [{ action: 'connect', redirectUri: 'ftp://127.0.0.1/cb' }, BLOCK],
+  [{ action: 'unknown' }, BLOCK],
+]);
+
+// Extra TikTok assertions for message/edge behavior.
+assert.equal(checkTikTokAction({ action: 'connect', redirectUri: 'http://localhost:3000/cb' }).level, ASK);
+assert.equal(checkTikTokAction({ action: 'connect', redirectUri: 'https://example.com/cb' }).level, ASK);
+assert.equal(checkTikTokAction({ action: 'video', url: 'https://m.tiktok.com/@u/video/1' }).level, SAFE);
+assert.match(checkTikTokAction({ action: 'query', videoIds: ['1', 'x'] }).reason, /numeric string/);
+assert.match(checkTikTokAction({ action: 'status', clientSecret: 'bad\nline' }).reason, /CRLF/);
 

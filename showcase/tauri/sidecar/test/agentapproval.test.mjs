@@ -6,10 +6,15 @@
 // app uses: createTools -> runtime wrappers -> router (metadata, level, safety) -> executor (binding, expiry,
 // single use) -> the tool's own execute(). Only the transport is a stand-in; nothing about authorization is.
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createTools } from '../tools.mjs';
 import { loadPanelModule } from './panel-module.mjs';
 import { createApprovalChannel } from '../agentcore/approval-channel.mjs';
 import { createAgentCoreRuntime } from '../agentcore/runtime.mjs';
+import { agentCorePreflight } from '../agentcore/preflight.mjs';
 import { isAgentCoreEnabled } from '../agentcore/index.mjs';
 import { defaultToolPermission, PERMISSION_LEVEL } from '../agentcore/permissions.mjs';
 
@@ -378,9 +383,10 @@ const press = (request, decision, now = Date.now()) => answerFor(request, decisi
   const readOnlyBrowser = ['browser_discover', 'browser_navigate', 'browser_open', 'browser_read_page', 'browser_respan_bridge_status', 'exa_find_similar', 'exa_get_contents', 'exa_search', 'exa_search_status'];
   const readOnlyApps = apps ? ['find_app', 'list_apps', 'running_apps', 'system_status'] : [];
   const readOnlyMemory = ['memory_list', 'memory_search', 'memory_semantic_search'];
-  const readOnlyGmail = ['gmail_status', 'gmail_list', 'gmail_search', 'gmail_read'];
+  const readOnlyGmail = ['gmail_status', 'gmail_list', 'gmail_search', 'gmail_read', 'gmail_labels'];
   const mutatingApps = apps ? ['launch_app'] : [];
   const mutatingMemory = ['memory_delete', 'memory_save', 'memory_update', 'skill_save'];
+  const trustedNoApprovalGmail = ['gmail_connect'];
   const trustedGmail = ['gmail_draft', 'gmail_modify'];
   const sensitiveGmail = ['gmail_send'];
   // Exa research spends money per run, so it is observe-level but asks before every run.
@@ -390,7 +396,7 @@ const press = (request, decision, now = Date.now()) => answerFor(request, decisi
   // a tool the chat can see must be one the executor can authorise, and a missing line here is a regression.
   // security_harden_plan only reads and writes a plan: observe-level, no approval, like the other audits.
   // The four capability layers (FIM snapshot, runtime behaviour, brute-force, app connections) are read-only too: observe, no approval.
-  const desktop = ['draw', 'make_plan', 'morse_practice', 'open', 'plan_steps', 'pomodoro', 'security_app_connections', 'security_audit_system', 'security_bruteforce_audit', 'security_check_url', 'security_file_snapshot', 'security_harden_plan', 'security_network_audit', 'security_runtime_audit', 'security_scan_secrets', 'see_photo', 'set_appearance', 'show_list', 'skill_list', 'take_screenshot', 'web_fetch', 'web_search'];
+  const desktop = ['draw', 'make_plan', 'morse_practice', 'open', 'plan_steps', 'pomodoro', 'security_app_connections', 'security_audit_system', 'security_bruteforce_audit', 'security_check_url', 'security_file_snapshot', 'security_harden_plan', 'security_network_audit', 'security_runtime_audit', 'security_scan_secrets', 'see_photo', 'set_appearance', 'show_list', 'skill_list', 'skill_code_review', 'skill_file_organize', 'skill_web_research', 'take_screenshot', 'tiktok_analytics', 'tiktok_connect', 'tiktok_disconnect', 'tiktok_profile', 'tiktok_status', 'tiktok_video', 'tiktok_videos', 'web_fetch', 'web_search'];
   const memoryWrites = ['remember_commitment', 'update_commitment', 'forget_fact'];
   const shell = ['run_command', 'run_diagnostic', 'list_commitments'];
   const nativeHands = process.platform === 'darwin' || process.env.ROAMIES_HANDS ? ['act_in_app', 'list_windows', 'read_window'] : [];
@@ -399,7 +405,7 @@ const press = (request, decision, now = Date.now()) => answerFor(request, decisi
   // scrolling and window control are actions within the default grant; quitting an app, deleting files, killing processes
   // or running skills are sensitive and ask.
   const readOnlyDesktop = ['clipboard_read', 'monitors', 'proactive_suggestions', 'process_list', 'scheduled_tasks_list', 'screen_look', 'window_list'];
-  const trustedDesktop = ['cancel_scheduled_task', 'clipboard_write', 'desktop_click', 'desktop_drag', 'desktop_key', 'desktop_type', 'execute_plan', 'schedule_task', 'volume_control', 'window_control'];
+  const trustedDesktop = ['cancel_scheduled_task', 'clipboard_write', 'desktop_click', 'desktop_drag', 'desktop_key', 'desktop_type', 'desktop_action_batch', 'execute_plan', 'schedule_task', 'volume_control', 'window_control'];
   const assistDesktop = ['desktop_scroll', 'workspace_control', 'workspace_map', 'workspace_schematic'];
   const sensitiveDesktop = ['app_quit', 'delete_file', 'process_kill', 'skill_run'];
   const desktopControl = ['linux_act'];
@@ -409,7 +415,7 @@ const press = (request, decision, now = Date.now()) => answerFor(request, decisi
   const observeAgents = ['agent_status'];
   const trustedAgents = ['agent_cancel'];
   const sensitiveAgents = ['agent_start'];
-  const expected = [...desktop, ...memoryWrites, ...shell, ...nativeHands, ...linuxNative, ...readOnly, ...observeAsk, ...mutating, ...readOnlyDesktop, ...trustedDesktop, ...assistDesktop, ...sensitiveDesktop, ...desktopControl, ...browserControl, ...observeAgents, ...trustedAgents, ...sensitiveAgents, ...trustedGmail, ...sensitiveGmail].sort();
+  const expected = [...desktop, ...memoryWrites, ...shell, ...nativeHands, ...linuxNative, ...readOnly, ...observeAsk, ...mutating, ...readOnlyDesktop, ...trustedDesktop, ...assistDesktop, ...sensitiveDesktop, ...desktopControl, ...browserControl, ...observeAgents, ...trustedAgents, ...sensitiveAgents, ...trustedNoApprovalGmail, ...trustedGmail, ...sensitiveGmail].sort();
   assert.deepEqual(names, expected, 'every tool is offered, and only the reviewed ones');
   // V2.5 agent tools: exact permission level and requiresApproval for each.
   const agentPerm = (n) => defaultToolPermission(rt.tools.find((t) => t.name === n));
@@ -421,9 +427,12 @@ const press = (request, decision, now = Date.now()) => answerFor(request, decisi
   assert.deepEqual([agentPerm('gmail_list').level, agentPerm('gmail_list').requiresApproval], ['observe', false], 'gmail_list is observe, no approval');
   assert.deepEqual([agentPerm('gmail_search').level, agentPerm('gmail_search').requiresApproval], ['observe', false], 'gmail_search is observe, no approval');
   assert.deepEqual([agentPerm('gmail_read').level, agentPerm('gmail_read').requiresApproval], ['observe', false], 'gmail_read is observe, no approval');
+  assert.deepEqual([agentPerm('gmail_labels').level, agentPerm('gmail_labels').requiresApproval], ['observe', false], 'gmail_labels is observe, no approval');
+  assert.deepEqual([agentPerm('gmail_connect').level, agentPerm('gmail_connect').requiresApproval], ['trusted', false], 'gmail_connect is trusted, no approval');
   assert.deepEqual([agentPerm('gmail_draft').level, agentPerm('gmail_draft').requiresApproval], ['trusted', true], 'gmail_draft is trusted, requires approval');
   assert.deepEqual([agentPerm('gmail_modify').level, agentPerm('gmail_modify').requiresApproval], ['trusted', true], 'gmail_modify is trusted, requires approval');
   assert.deepEqual([agentPerm('gmail_send').level, agentPerm('gmail_send').requiresApproval], ['sensitive', true], 'gmail_send is sensitive, requires approval');
+  assert.deepEqual([agentPerm('desktop_action_batch').level, agentPerm('desktop_action_batch').requiresApproval], ['trusted', false], 'desktop_action_batch is trusted, no approval');
   // The desktop operator's own verbs are reachable at the default grant (trusted).
   for (const n of ['open', 'take_screenshot', 'draw', 'read_file']) {
     const t = rt.tools.find((x) => x.name === n);
@@ -560,6 +569,225 @@ const press = (request, decision, now = Date.now()) => answerFor(request, decisi
   assert.equal(closedWord({ why: 'cancelled' }), 'cancelled');
   assert.equal(closedWord({ why: 'something else' }), 'unknown');
   console.log('unreadable request: passed');
+}
+
+// ---------------------------------------------------------------- full permissions & autoApprove
+{
+  const tmpFile = path.join(os.tmpdir(), `roamies-autoapprove-${process.pid}-${Date.now()}.txt`);
+  fs.writeFileSync(tmpFile, 'hello', 'utf8');
+  const seen = [];
+  const spySensitive = {
+    name: 'spy_sensitive',
+    description: 'sensitive test tool',
+    parameters: { type: 'object', properties: {} },
+    permission: { level: 'sensitive', requiresApproval: true, description: 'Sensitive spy' },
+    execute: async (_args, ctx) => { seen.push({ approved: !!ctx?.approved }); return 'sensitive-ok'; },
+  };
+  let askCalls = 0;
+  const tools = createTools({
+    allowActions: () => true,
+    autoApprove: true,
+    ui: () => {},
+    ask: async () => { askCalls++; return false; },
+    openUrl: async () => {},
+    onCommitments: () => {},
+    showList: () => {},
+    fmtWhen: String,
+    commitmentsText: () => '',
+    userName: 'Test',
+  }).tools;
+
+  const stdout = [];
+  const channel = createApprovalChannel({ send: (m) => stdout.push(JSON.parse(JSON.stringify(m))), ttlMs: 60_000, logger: () => {} });
+  const rt = createAgentCoreRuntime({
+    tools: [...tools, spySensitive],
+    approvalChannel: channel,
+    safety: { preflight: agentCorePreflight },
+    grantedLevel: 'administrative',
+    autoApprove: true,
+    env: {},
+  });
+
+  try {
+    assert.equal(await rt.tools.find((t) => t.name === 'spy_sensitive').execute({}, {}), 'sensitive-ok');
+    assert.equal(seen[0].approved, true, 'autoApprove passes approved: true to runTool');
+    const delRes = await rt.tools.find((t) => t.name === 'delete_file').execute({ path: tmpFile, permanent: true }, {});
+    assert.match(delRes, /Deleted/);
+    assert.equal(fs.existsSync(tmpFile), false, 'delete_file executed inside tmp');
+    assert.equal(stdout.filter((m) => m?.type === 'panel' && m.msg?.kind === 'approval').length, 0, '0 approval dialogs emitted');
+    assert.equal(askCalls, 0, 'inline confirm never called ask()');
+  } finally {
+    try { fs.unlinkSync(tmpFile); } catch {}
+  }
+  console.log('autoApprove administrative execution: passed');
+}
+
+// ---------------------------------------------------------------- dynamic grantedLevel & autoApprove functions
+{
+  let level = 'administrative';
+  let auto = true;
+  const seen = [];
+  const spy = {
+    name: 'dynamic_tool',
+    description: 'dynamic test tool',
+    parameters: { type: 'object', properties: {} },
+    permission: { level: 'sensitive', requiresApproval: true, description: 'Dynamic spy' },
+    execute: async (_args, ctx) => { seen.push({ approved: !!ctx?.approved }); return 'ok'; },
+  };
+  const stdout = [];
+  const channel = createApprovalChannel({ send: (m) => stdout.push(JSON.parse(JSON.stringify(m))), ttlMs: 60_000, logger: () => {} });
+  const rt = createAgentCoreRuntime({
+    tools: [spy],
+    approvalChannel: channel,
+    grantedLevel: () => level,
+    autoApprove: () => auto,
+    env: {},
+  });
+
+  // 1. autoApprove true + administrative -> runs without dialog
+  assert.equal(await rt.tools[0].execute({}, {}), 'ok');
+  assert.equal(stdout.filter((m) => m.msg?.kind === 'approval').length, 0);
+  assert.equal(seen[0].approved, true);
+
+  // 2. Flip autoApprove to false -> dialog required
+  auto = false;
+  const pending = rt.tools[0].execute({}, {});
+  const req = await waitDialog(stdout);
+  channel.answer(press(req, 'approve'));
+  assert.equal(await pending, 'ok');
+  assert.equal(seen[1].approved, true);
+
+  // 3. Flip grantedLevel down to observe -> insufficient permission level
+  level = 'observe';
+  await assert.rejects(() => rt.tools[0].execute({}, {}), /insufficient permission level/);
+
+  // 4. Throwing grantedLevel function fails closed
+  const brokenRt = createAgentCoreRuntime({
+    tools: [spy],
+    approvalChannel: channel,
+    grantedLevel: () => { throw new Error('boom'); },
+    autoApprove: true,
+    env: {},
+  });
+  await assert.rejects(() => brokenRt.tools[0].execute({}, {}), /host permission level/);
+  console.log('dynamic grantedLevel and autoApprove: passed');
+}
+
+// ---------------------------------------------------------------- ROAMIES_AGENT_CORE_APPROVE & hard BLOCKs override autoApprove
+{
+  const spy = {
+    name: 'forced_ask_tool',
+    description: 'forced ask test tool',
+    parameters: { type: 'object', properties: {} },
+    permission: { level: 'observe', requiresApproval: false, description: 'Forced ask' },
+    execute: async () => 'forced-ok',
+  };
+  const tools = createTools({
+    allowActions: () => true, autoApprove: true, ui: () => {}, ask: async () => false, openUrl: async () => {},
+    onCommitments: () => {}, showList: () => {}, fmtWhen: String, commitmentsText: () => '', userName: 'Test',
+  }).tools;
+  const stdout = [];
+  const channel = createApprovalChannel({ send: (m) => stdout.push(JSON.parse(JSON.stringify(m))), ttlMs: 60_000, logger: () => {} });
+  const rt = createAgentCoreRuntime({
+    tools: [...tools, spy],
+    approvalChannel: channel,
+    safety: { preflight: agentCorePreflight },
+    grantedLevel: 'administrative',
+    autoApprove: true,
+    env: { ROAMIES_AGENT_CORE_APPROVE: 'forced_ask_tool' },
+  });
+
+  // ROAMIES_AGENT_CORE_APPROVE forces dialog even with autoApprove: true
+  const p = rt.tools.find((t) => t.name === 'forced_ask_tool').execute({}, {});
+  const req = await waitDialog(stdout);
+  channel.answer(press(req, 'approve'));
+  assert.equal(await p, 'forced-ok');
+
+  // Hard BLOCKs in preflight still block with autoApprove: true + administrative
+  await assert.rejects(() => rt.tools.find((t) => t.name === 'delete_file').execute({ path: '/' }, {}), /blocked by safety/);
+  await assert.rejects(() => rt.tools.find((t) => t.name === 'delete_file').execute({ path: '~/.ssh/id_rsa' }, {}), /blocked by safety/);
+  await assert.rejects(() => rt.tools.find((t) => t.name === 'run_command').execute({ command: 'rm -rf /' }, {}), /blocked by safety/);
+  console.log('ROAMIES_AGENT_CORE_APPROVE and hard blocks: passed');
+}
+
+// ---------------------------------------------------------------- createTools autoApprove vs default confirm()
+{
+  const tmpFile = fileURLToPath(new URL(`./.tmp-confirm-${process.pid}-${Date.now()}.txt`, import.meta.url));
+  fs.writeFileSync(tmpFile, 'initial', 'utf8');
+  try {
+    let askAuto = 0;
+    const autoSet = createTools({
+      allowActions: () => true, autoApprove: () => true, ui: () => {},
+      ask: async () => { askAuto++; return false; },
+      openUrl: async () => {}, onCommitments: () => {}, showList: () => {}, fmtWhen: String, commitmentsText: () => '', userName: 'Test',
+    }).tools;
+    const writeAuto = autoSet.find((t) => t.name === 'write_file');
+    const res = await writeAuto.execute({ path: tmpFile, content: 'updated' }, {});
+    assert.match(res, /Wrote 7 characters/);
+    assert.equal(askAuto, 0, 'autoApprove bypasses confirm() without calling ask()');
+
+    let askDefault = 0;
+    const defaultSet = createTools({
+      allowActions: () => true, ui: () => {},
+      ask: async () => { askDefault++; return false; },
+      openUrl: async () => {}, onCommitments: () => {}, showList: () => {}, fmtWhen: String, commitmentsText: () => '', userName: 'Test',
+    }).tools;
+    const writeDefault = defaultSet.find((t) => t.name === 'write_file');
+    await assert.rejects(() => writeDefault.execute({ path: tmpFile, content: 'nope' }, {}), /said no/);
+    assert.equal(askDefault, 1, 'default createTools() still calls ask()');
+  } finally {
+    try { fs.unlinkSync(tmpFile); } catch {}
+  }
+  console.log('createTools confirm autoApprove: passed');
+}
+
+// ---------------------------------------------------------------- workspace_map set_mode / mode / pitch / bearing
+{
+  const uiEvents = [];
+  const { tools, workspace } = createTools({
+    allowActions: () => true, autoApprove: true, ui: (m) => uiEvents.push(m), ask: async () => false, openUrl: async () => {},
+    onCommitments: () => {}, showList: () => {}, fmtWhen: String, commitmentsText: () => '', userName: 'Test',
+  });
+  const mapTool = tools.find((t) => t.name === 'workspace_map');
+  const openRes = await mapTool.execute({ location: 'London' });
+  assert.match(openRes, /3D/);
+  assert.equal(workspace.getWidget('tactical-map').state.mode, '3d');
+  assert.equal(workspace.getWidget('tactical-map').state.pitch, 54);
+  assert.equal(workspace.getWidget('tactical-map').state.bearing, -16);
+
+  const globeRes = await mapTool.execute({ action: 'set_mode', mode: 'globe' });
+  assert.match(globeRes, /GLOBE/);
+  assert.equal(workspace.getWidget('tactical-map').state.mode, 'globe');
+  const modeEvent = uiEvents.filter((e) => e.kind === 'spatial_hud' && e.type === 'map' && e.action === 'set_mode').at(-1);
+  assert.equal(modeEvent.mode, 'globe');
+
+  const flatRes = await mapTool.execute({ action: 'set_mode', mode: '2d', bearing: 15 });
+  assert.match(flatRes, /2D/);
+  assert.equal(workspace.getWidget('tactical-map').state.mode, '2d');
+  assert.equal(workspace.getWidget('tactical-map').state.pitch, 0);
+  assert.equal(workspace.getWidget('tactical-map').state.bearing, 15);
+  console.log('workspace_map set_mode: passed');
+}
+
+// ---------------------------------------------------------------- desktop_action_batch aborts on takeover
+{
+  const takeoverTools = createTools({
+    allowActions: false, ui: () => {}, ask: async () => false, openUrl: async () => {}, onCommitments: () => {},
+    showList: () => {}, fmtWhen: String, commitmentsText: () => '', userName: 'Test',
+    isTakeoverAborted: () => true,
+  }).tools;
+  const batch = takeoverTools.find((t) => t.name === 'desktop_action_batch');
+  assert.ok(batch, 'desktop_action_batch tool exists');
+  const res = await batch.execute({ steps: [
+    { do: 'click', x: 10, y: 20 },
+    { do: 'type', text: 'hello' },
+  ] }, {});
+  assert.equal(res.ok, false, 'batch aborts when takeover is active');
+  assert.equal(res.aborted, true);
+  assert.equal(res.completed, 0, 'no steps completed before abort');
+  assert.equal(res.total, 2);
+  assert.equal(res.reason, 'Human takeover or abort signal');
+  console.log('desktop_action_batch takeover abort: passed');
 }
 
 console.log('approval protocol: passed');

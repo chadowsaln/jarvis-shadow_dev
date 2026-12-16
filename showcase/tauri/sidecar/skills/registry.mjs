@@ -9,6 +9,151 @@ import { validateSkillManifest } from './manifest.mjs';
 
 export { validateSkillManifest };
 
+const PERMISSION_LEVELS = ['observe', 'assist', 'trusted', 'sensitive', 'administrative'];
+const PERMISSION_RANK = { observe: 0, assist: 1, trusted: 2, sensitive: 3, administrative: 4 };
+
+export const BUILTIN_SKILLS = [
+  {
+    id: 'web_research',
+    name: 'Web Research',
+    version: '1.0.0',
+    description: 'Search the web for a topic, fetch top results, and save a summary to memory.',
+    triggers: ['research', 'web research', 'look up'],
+    parameters: {
+      topic: { type: 'string', description: 'Topic to research' },
+      maxResults: { type: 'number', description: 'Maximum number of search results', default: 5 },
+    },
+    steps: [
+      { id: 'search', tool: 'web_search', args: { query: '${topic}', maxResults: '${maxResults}' }, saveAs: 'searchResults' },
+      { id: 'fetch', tool: 'web_fetch', args: { urls: '${searchResults.urls}' }, saveAs: 'pages' },
+      { id: 'summarize', tool: 'memory_save', args: { category: 'conversations', content: 'Research on ${topic}: ${pages.summary}', title: 'Research: ${topic}' } },
+    ],
+    permission: { level: 'observe', requiresApproval: false, description: 'Search and fetch public web content' },
+  },
+  {
+    id: 'file_organize',
+    name: 'File Organize',
+    version: '1.0.0',
+    description: 'Organize files in a directory by type, date, or custom rules.',
+    triggers: ['organize files', 'sort files', 'clean up folder'],
+    parameters: {
+      directory: { type: 'string', description: 'Directory to organize' },
+      byType: { type: 'boolean', description: 'Organize by file type/extension', default: true },
+      byDate: { type: 'boolean', description: 'Organize by modification date', default: false },
+    },
+    steps: [
+      { id: 'list', tool: 'list_files', args: { path: '${directory}', recursive: false }, saveAs: 'files' },
+      { id: 'organize', tool: 'organize_files', args: { files: '${files}', byType: '${byType}', byDate: '${byDate}' } },
+    ],
+    permission: { level: 'assist', requiresApproval: false, description: 'Move and organize files in allowed directories' },
+  },
+  {
+    id: 'code_review',
+    name: 'Code Review',
+    version: '1.0.0',
+    description: 'Review code changes for style, correctness, and best practices.',
+    triggers: ['code review', 'review code', 'check code'],
+    parameters: {
+      path: { type: 'string', description: 'File or directory to review' },
+      focus: { type: 'string', description: 'Focus area: style, security, performance, or all', default: 'all' },
+    },
+    steps: [
+      { id: 'read', tool: 'read_file', args: { path: '${path}' }, saveAs: 'code' },
+      { id: 'analyze', tool: 'analyze_code', args: { code: '${code}', focus: '${focus}' }, saveAs: 'analysis' },
+      { id: 'save', tool: 'memory_save', args: { category: 'projects', content: 'Code review of ${path} (${focus}): ${analysis}', title: 'Code Review: ${path}' } },
+    ],
+    permission: { level: 'observe', requiresApproval: false, description: 'Read and analyze code files' },
+  },
+];
+
+export function getSkillPermission(skill) {
+  if (!skill?.permission?.level) return { level: 'observe', requiresApproval: false };
+  return {
+    level: skill.permission.level,
+    requiresApproval: Boolean(skill.permission.requiresApproval),
+    description: skill.permission.description,
+  };
+}
+
+export function computeSkillPermission(skill, toolPermissions) {
+  if (!skill?.steps?.length) return getSkillPermission(skill);
+  let maxRank = -1;
+  let maxLevel = 'observe';
+  let requiresApproval = false;
+  let descriptions = [];
+  for (const step of skill.steps) {
+    const toolPerm = toolPermissions?.[step.tool];
+    if (toolPerm) {
+      const rank = PERMISSION_RANK[toolPerm.level] ?? 0;
+      if (rank > maxRank) {
+        maxRank = rank;
+        maxLevel = toolPerm.level;
+      }
+      if (toolPerm.requiresApproval) requiresApproval = true;
+      if (toolPerm.description) descriptions.push(toolPerm.description);
+    }
+  }
+  if (maxRank >= 0) {
+    return {
+      level: maxLevel,
+      requiresApproval,
+      description: descriptions.join('; ') || getSkillPermission(skill).description,
+    };
+  }
+  return getSkillPermission(skill);
+}
+
+export function registerSkillTools(registry, tools, toolPermissions = {}) {
+  const skillTools = [];
+  for (const skill of registry.list()) {
+    const perm = computeSkillPermission(skill, toolPermissions);
+    const toolDef = {
+      name: `skill_${skill.id}`,
+      description: `Run built-in skill: ${skill.name} — ${skill.description}`,
+      parameters: {
+        type: 'object',
+        properties: {
+          params: { type: 'string', description: 'Parameters as JSON string, e.g. "{\\"topic\\":\\"AI\\"}"' },
+        },
+        required: ['params'],
+      },
+      permission: perm,
+      execute: async ({ params = '{}' }, ctx) => {
+        let p = params;
+        if (typeof p === 'string') {
+          try { p = JSON.parse(p); } catch {}
+        }
+        const reg = registry;
+        await reg.init();
+        const runTool = async ({ tool, args }) => {
+          const t = tools.find(x => x.name === tool);
+          if (!t) throw new Error(`Tool ${tool} not found`);
+          return t.execute(args || {}, ctx);
+        };
+        const { SkillExecutor } = await import('./executor.mjs');
+        const executor = new SkillExecutor({ registry: reg });
+        return executor.executeDeclarative(skill.id, p || {}, { runTool, signal: ctx?.signal });
+      },
+    };
+    skillTools.push(toolDef);
+  }
+  return skillTools;
+}
+
+export function seedBuiltinSkills(registry) {
+  let seeded = 0;
+  for (const builtin of BUILTIN_SKILLS) {
+    if (!registry.get(builtin.id)) {
+      const v = registry.validateManifest(builtin);
+      if (v.ok) {
+        registry.register(v.manifest);
+        seeded++;
+      }
+    }
+  }
+  return seeded;
+}
+
 export const DEFAULT_SKILLS_DIR = () => {
   if (process.env.JARVIS_SKILLS_DIR) return process.env.JARVIS_SKILLS_DIR;
   if (process.env.ROAMIES_SKILLS_DIR) return process.env.ROAMIES_SKILLS_DIR;
@@ -32,6 +177,10 @@ export class SkillRegistry {
         mkdirSync(this.dir, { recursive: true, mode: 0o700 });
       }
       await this.discoverSkills();
+      // Seed built-in skills if registry is empty (no disk skills loaded)
+      if (this.skills.size === 0) {
+        seedBuiltinSkills(this);
+      }
     } catch {
       // Ignore init errors in read-only sandboxes
     }

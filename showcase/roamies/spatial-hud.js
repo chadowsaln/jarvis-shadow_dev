@@ -28,7 +28,7 @@
     return [x, y];
   }
 
-  // ---- 3-Tier Tile Math (exported for unit testing) ----
+  // ---- 3-Tier Tile Math & 3D Projection Math (exported for unit testing) ----
   function lonLatToTileFloat(lon, lat, z) {
     const n = Math.pow(2, z);
     const x = (lon + 180) / 360 * n;
@@ -49,8 +49,67 @@
     return { minLon, minLat, maxLon, maxLat };
   }
 
+  function lonLatToWorldPx(lon, lat, zoom) {
+    const z = clamp(zoom, 1, 19);
+    const worldSize = 256 * Math.pow(2, z);
+    const clampedLat = clamp(lat, -85.05112878, 85.05112878);
+    const sinLat = Math.sin((clampedLat * Math.PI) / 180);
+    const wx = ((lon + 180) / 360) * worldSize;
+    const wy = (0.5 - Math.log((1 + sinLat) / (1 - sinLat)) / (4 * Math.PI)) * worldSize;
+    return [wx, wy];
+  }
+
+  function worldPxToLonLat(wx, wy, zoom) {
+    const z = clamp(zoom, 1, 19);
+    const worldSize = 256 * Math.pow(2, z);
+    let lon = (wx / worldSize) * 360 - 180;
+    while (lon > 180) lon -= 360;
+    while (lon < -180) lon += 360;
+    const n = Math.PI - (2 * Math.PI * wy) / worldSize;
+    const lat = clamp((180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n))), -85.05112878, 85.05112878);
+    return [lon, lat];
+  }
+
+  function projectGlobeUnit(lon, lat, centerLon, centerLat) {
+    const deg2rad = Math.PI / 180;
+    const phi = lat * deg2rad;
+    const lam = lon * deg2rad;
+    const phi0 = clamp(centerLat, -85, 85) * deg2rad;
+    const lam0 = centerLon * deg2rad;
+    const dLam = lam - lam0;
+
+    const cosPhi = Math.cos(phi);
+    const sinPhi = Math.sin(phi);
+    const cosPhi0 = Math.cos(phi0);
+    const sinPhi0 = Math.sin(phi0);
+    const cosDLam = Math.cos(dLam);
+    const sinDLam = Math.sin(dLam);
+
+    const nx = cosPhi * sinDLam;
+    const ny = cosPhi0 * sinPhi - sinPhi0 * cosPhi * cosDLam;
+    const nz = sinPhi0 * sinPhi + cosPhi0 * cosPhi * cosDLam;
+    return { nx, ny, nz };
+  }
+
+  function projectGlobe3D(lon, lat, centerLon, centerLat, radius, cx, cy) {
+    const { nx, ny, nz } = projectGlobeUnit(lon, lat, centerLon, centerLat);
+    return {
+      x: cx + radius * nx,
+      y: cy - radius * ny,
+      z: nz,
+      visible: nz >= 0,
+    };
+  }
+
+  function computeScaleMeters(lat, zoom, barPx = 60) {
+    const clampedLat = clamp(lat, -85, 85);
+    const z = clamp(zoom, 1, 19);
+    return ((156543.03392 * Math.cos((clampedLat * Math.PI) / 180)) / Math.pow(2, z)) * barPx;
+  }
+
   R.spatialHudTileMath = { lonLatToTileFloat, tileFloatToLonLat, tileBounds };
   R.spatialHudProject = projectLonLat;
+  R.spatialHud3D = { projectGlobe3D, lonLatToWorldPx, worldPxToLonLat, computeScaleMeters };
   if (typeof document === 'undefined') return;
 
   const STYLE_ID = 'jarvis-spatial-hud-style';
@@ -178,18 +237,27 @@
         background: linear-gradient(135deg, transparent 50%, rgba(var(--jsh-acc-rgb), 0.55) 50%);
       }
 
-      /* Map specific */
-      .jsh-map-gl {
-        position: absolute; inset: 0;
-        filter: hue-rotate(155deg) saturate(1.35) brightness(0.92) contrast(1.12);
+      /* Map specific & CSS canvas override (neutralize global desktop.html canvas { position: fixed }) */
+      .jsh-root canvas {
+        position: absolute !important; left: 0 !important; top: 0 !important;
+        width: 100% !important; height: 100% !important;
+        transform-origin: center center !important;
       }
-      .jsh-map-canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+      .jsh-map-gl {
+        position: absolute; inset: 0; overflow: hidden; z-index: 1;
+      }
+      .jsh-map-gl .maplibregl-canvas-container, .jsh-map-gl .maplibregl-canvas {
+        position: absolute !important; left: 0 !important; top: 0 !important;
+        width: 100% !important; height: 100% !important; cursor: grab;
+      }
+      .jsh-map-gl .maplibregl-ctrl-attrib { display: none !important; }
+      .jsh-map-canvas { position: absolute !important; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 2; }
       .jsh-map-hud {
-        position: absolute; inset: 8px; pointer-events: none;
+        position: absolute; inset: 8px; pointer-events: none; z-index: 3;
         border: 1px solid rgba(var(--jsh-acc-rgb), 0.18);
       }
       .jsh-map-badge {
-        position: absolute; left: 14px; top: 12px; pointer-events: none;
+        position: absolute; left: 14px; top: 12px; pointer-events: none; z-index: 4;
         padding: 5px 10px; border-radius: 4px;
         background: rgba(4, 14, 18, 0.84); border: 1px solid rgba(var(--jsh-acc-rgb), 0.38);
         color: #e6fffa; font-size: 11px; font-weight: 700; letter-spacing: 0.06em;
@@ -271,21 +339,70 @@
     wakeTimer = setTimeout(() => wakeEl.classList.remove('on'), 2300);
   }
 
+  const MAPLIBRE_SOURCES = [
+    {
+      css: 'https://unpkg.com/maplibre-gl@5.1.0/dist/maplibre-gl.css',
+      js: 'https://unpkg.com/maplibre-gl@5.1.0/dist/maplibre-gl.js',
+    },
+    {
+      css: 'https://cdn.jsdelivr.net/npm/maplibre-gl@5.1.0/dist/maplibre-gl.css',
+      js: 'https://cdn.jsdelivr.net/npm/maplibre-gl@5.1.0/dist/maplibre-gl.js',
+    },
+  ];
+
+  const INLINE_CARTO_STYLE = {
+    version: 8,
+    sources: {
+      carto: {
+        type: 'raster',
+        tiles: [
+          'https://a.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png',
+          'https://b.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png',
+          'https://c.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png',
+        ],
+        tileSize: 256,
+      },
+    },
+    layers: [
+      { id: 'bg', type: 'background', paint: { 'background-color': '#041015' } },
+      { id: 'carto-raster', type: 'raster', source: 'carto', paint: { 'raster-brightness-max': 0.92, 'raster-contrast': 0.15 } },
+    ],
+  };
+
+  const MAPLIBRE_STYLE_CHAIN = [
+    'https://tiles.openfreemap.org/styles/dark',
+    'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json',
+    INLINE_CARTO_STYLE,
+  ];
+
   function loadMapLibre() {
     if (window.maplibregl) return Promise.resolve(window.maplibregl);
     if (mapLibrePromise) return mapLibrePromise;
     mapLibrePromise = new Promise((resolve) => {
-      const link = document.createElement('link');
-      link.rel = 'stylesheet';
-      link.href = 'https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css';
-      document.head.appendChild(link);
+      const trySource = (idx) => {
+        if (window.maplibregl) { resolve(window.maplibregl); return; }
+        if (idx >= MAPLIBRE_SOURCES.length) {
+          mapLibrePromise = null;
+          resolve(null);
+          return;
+        }
+        const src = MAPLIBRE_SOURCES[idx];
+        const link = document.createElement('link');
+        link.rel = 'stylesheet';
+        link.href = src.css;
+        document.head.appendChild(link);
 
-      const script = document.createElement('script');
-      script.src = 'https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js';
-      script.async = true;
-      script.onload = () => resolve(window.maplibregl || null);
-      script.onerror = () => resolve(null);
-      document.head.appendChild(script);
+        const script = document.createElement('script');
+        script.src = src.js;
+        script.async = true;
+        script.onload = () => {
+          if (window.maplibregl) resolve(window.maplibregl);
+          else trySource(idx + 1);
+        };
+        script.onerror = () => trySource(idx + 1);
+        document.head.appendChild(script);
+      };
+      trySource(0);
     });
     return mapLibrePromise;
   }
@@ -486,9 +603,45 @@
 
   // ---------- Tactical Map Widget ----------
 
-  function ensureMapWidget(layout = 'floating') {
+  function ensureMapWidget(layout = 'floating', initialTarget = null) {
     const ID = 'tactical-map';
     if (windows.has(ID)) return windows.get(ID);
+
+    const initCity = initialTarget?.city || initialTarget?.name || 'London';
+    const initCountry = initialTarget?.country !== undefined
+      ? initialTarget.country
+      : ((initialTarget?.city || initialTarget?.name) ? '' : 'United Kingdom');
+    const initLat = typeof initialTarget?.lat === 'number' ? initialTarget.lat : 51.5074;
+    const initLon = typeof initialTarget?.lon === 'number' ? initialTarget.lon : -0.1278;
+    const initZoom = typeof initialTarget?.zoom === 'number' ? initialTarget.zoom : 11.4;
+    const initMode = (initialTarget?.mode === '2d' || initialTarget?.mode === 'globe' || initialTarget?.mode === '3d')
+      ? initialTarget.mode
+      : '3d';
+    const initPitch = typeof initialTarget?.pitch === 'number'
+      ? clamp(initialTarget.pitch, 0, 75)
+      : (initMode === '2d' ? 0 : (initMode === 'globe' ? 0 : 54));
+    const initBearing = typeof initialTarget?.bearing === 'number'
+      ? initialTarget.bearing
+      : (initMode === '2d' ? 0 : (initMode === 'globe' ? 0 : -16));
+    const initPins = Array.isArray(initialTarget?.pins) ? initialTarget.pins : [];
+
+    const mode3dBtn = document.createElement('button');
+    mode3dBtn.className = 'jsh-btn';
+    mode3dBtn.type = 'button';
+    mode3dBtn.title = 'Toggle 3D Perspective / 2D Flat Map';
+    mode3dBtn.textContent = '3D';
+
+    const globeBtn = document.createElement('button');
+    globeBtn.className = 'jsh-btn';
+    globeBtn.type = 'button';
+    globeBtn.title = 'Toggle 3D Holographic Globe / Street View';
+    globeBtn.textContent = 'Globe';
+
+    const northBtn = document.createElement('button');
+    northBtn.className = 'jsh-btn';
+    northBtn.type = 'button';
+    northBtn.title = 'Reset Bearing North Up';
+    northBtn.textContent = 'N';
 
     const zoomInBtn = document.createElement('button');
     zoomInBtn.className = 'jsh-btn';
@@ -504,10 +657,10 @@
     const h = Math.round(clamp(window.innerHeight * 0.60, 380, 660));
     const entry = createWindowShell({
       id: ID,
-      title: 'TACTICAL MAP · LONDON',
+      title: `TACTICAL MAP · ${String(initCity).toUpperCase()}`,
       defaultRect: { x: 36, y: 58, w, h },
       layout,
-      extraButtons: [zoomOutBtn, zoomInBtn],
+      extraButtons: [mode3dBtn, globeBtn, northBtn, zoomOutBtn, zoomInBtn],
     });
 
     const glHost = document.createElement('div');
@@ -522,10 +675,10 @@
     const badge = document.createElement('div');
     badge.className = 'jsh-map-badge';
     const badgeCity = document.createElement('span');
-    badgeCity.textContent = 'LONDON';
+    badgeCity.textContent = String(initCity).toUpperCase();
     const badgeSub = document.createElement('span');
     badgeSub.className = 'jsh-map-sub';
-    badgeSub.textContent = '51.5074° N, 0.1278° W · ZOOM 11.4';
+    badgeSub.textContent = '';
     badge.append(badgeCity, badgeSub);
 
     // Online/Offline status badge (always visible, top-right)
@@ -534,7 +687,7 @@
     statusBadge.style.left = 'auto';
     statusBadge.style.right = '14px';
     statusBadge.style.top = '12px';
-    statusBadge.textContent = 'TACTICAL VECTOR · INITIALIZING';
+    statusBadge.textContent = '3D VECTOR · INITIALIZING';
     entry.body.append(glHost, canvas, hudBox, badge, statusBadge);
 
     const quickCities = [
@@ -558,34 +711,41 @@
       chipsWrap.appendChild(chip);
     }
     const telemetryEl = document.createElement('span');
-    telemetryEl.textContent = 'VECTOR HUD · ONLINE';
+    telemetryEl.textContent = '3D VECTOR · OFFLINE';
     entry.foot.append(chipsWrap, telemetryEl);
 
     const st = {
-      city: 'London',
-      country: 'United Kingdom',
-      lat: 51.5074,
-      lon: -0.1278,
-      zoom: 11.4,
-      fromLat: 51.5074,
-      fromLon: -0.1278,
-      fromZoom: 11.4,
-      targetLat: 51.5074,
-      targetLon: -0.1278,
-      targetZoom: 11.4,
+      city: initCity,
+      country: initCountry,
+      lat: initLat,
+      lon: initLon,
+      zoom: initZoom,
+      mode: initMode,
+      pitch: initPitch,
+      bearing: initBearing,
+      fromLat: initLat,
+      fromLon: initLon,
+      fromZoom: initZoom,
+      targetLat: initLat,
+      targetLon: initLon,
+      targetZoom: initZoom,
       animStart: 0,
       animDur: 1100,
-      pins: [],
+      pins: initPins,
       glMap: null,
       glReady: false,
       glTilesRendered: false,
       glLoadTimer: null,
+      styleIndex: 0,
+      lastGlProjection: null,
+      glErrorCount: 0,
       // Tier 2: Canvas Raster Tile Layer state
-      rasterCache: new Map(), // key: 'z/x/y' -> { img, loaded, failed, srcIndex, timestamp }
+      rasterCache: new Map(), // key: 'z/x/y' -> { img, loaded, failed, isFallback, timestamp }
       rasterLoading: new Set(),
       rasterDrawn: false,
       rasterSubdomains: ['a', 'b', 'c', 'd'],
-      // Interaction state for canvas pan/zoom
+      tileBufferCanvas: null,
+      // Interaction state for canvas pan/zoom/tilt
       isDragging: false,
       dragStartLon: 0,
       dragStartLat: 0,
@@ -602,9 +762,15 @@
       return `${Math.abs(lat).toFixed(4)}° ${ns}, ${Math.abs(lon).toFixed(4)}° ${ew} · Z ${zoom.toFixed(1)}`;
     }
 
+    function updateModeButtons() {
+      mode3dBtn.classList?.toggle('active', st.mode === '3d');
+      globeBtn.classList?.toggle('active', st.mode === 'globe');
+    }
+
     function updateLabels() {
-      const label = st.country ? `${st.city.toUpperCase()} · ${st.country.toUpperCase()}` : st.city.toUpperCase();
-      entry.titleEl.textContent = `TACTICAL MAP · ${st.city.toUpperCase()}`;
+      const cityName = String(st.city || 'World');
+      const label = st.country ? `${cityName.toUpperCase()} · ${String(st.country).toUpperCase()}` : cityName.toUpperCase();
+      entry.titleEl.textContent = `TACTICAL MAP · ${cityName.toUpperCase()}`;
       badgeCity.textContent = label;
       badgeSub.textContent = formatCoords(st.lat, st.lon, st.zoom);
     }
@@ -612,50 +778,64 @@
     function updateStatusBadge() {
       const isOnlineReady = st.glReady && st.glTilesRendered;
       const isRasterReady = st.rasterDrawn && !isOnlineReady;
+      const isGlobeGl = st.mode === 'globe' || (st.mode === '3d' && st.zoom < 4.2);
+      const isGlobeCanvas = st.mode === 'globe' || (st.mode === '3d' && st.zoom < 4.0);
+      let label = '';
       if (isOnlineReady) {
-        statusBadge.textContent = 'STREET VECTOR · LIVE';
+        if (isGlobeGl) label = '3D GLOBE · LIVE';
+        else if (st.mode === '3d') label = '3D STREET · LIVE';
+        else label = '2D STREET · LIVE';
         statusBadge.style.borderColor = 'rgba(var(--jsh-acc-rgb), 0.6)';
         statusBadge.style.background = 'rgba(4, 14, 18, 0.9)';
-        telemetryEl.textContent = 'STREET VECTOR · LIVE';
+      } else if (isGlobeCanvas) {
+        label = '3D GLOBE · CANVAS';
+        statusBadge.style.borderColor = 'rgba(var(--jsh-acc-rgb), 0.52)';
+        statusBadge.style.background = 'rgba(4, 16, 22, 0.9)';
       } else if (isRasterReady) {
-        statusBadge.textContent = 'RASTER MAP · LIVE';
+        label = st.mode === '3d' ? '3D RASTER · LIVE' : '2D RASTER · LIVE';
         statusBadge.style.borderColor = 'rgba(56, 189, 248, 0.6)';
         statusBadge.style.background = 'rgba(4, 18, 24, 0.9)';
-        telemetryEl.textContent = 'RASTER MAP · LIVE';
       } else if (st.glReady && !st.glTilesRendered) {
-        statusBadge.textContent = 'STREET VECTOR · LOADING TILES…';
+        label = st.mode === '3d' ? '3D VECTOR · LOADING TILES…' : '2D VECTOR · LOADING TILES…';
         statusBadge.style.borderColor = 'rgba(255, 207, 92, 0.6)';
         statusBadge.style.background = 'rgba(20, 14, 4, 0.9)';
-        telemetryEl.textContent = 'STREET VECTOR · LOADING TILES…';
       } else {
-        statusBadge.textContent = 'TACTICAL VECTOR · OFFLINE';
+        label = st.mode === '3d' ? '3D VECTOR · OFFLINE' : '2D VECTOR · OFFLINE';
         statusBadge.style.borderColor = 'rgba(var(--jsh-acc-rgb), 0.38)';
         statusBadge.style.background = 'rgba(4, 14, 18, 0.84)';
-        telemetryEl.textContent = 'TACTICAL VECTOR · OFFLINE';
       }
+      statusBadge.textContent = label;
+      telemetryEl.textContent = label;
     }
 
     // ---- Tier 2: Canvas Raster Tile Layer ----
-    function getRasterTileUrl(z, x, y, srcIndex) {
-      // Primary: Carto Dark Matter
-      const subdomain = st.rasterSubdomains[srcIndex % st.rasterSubdomains.length];
-      return `https://${subdomain}.basemaps.cartocdn.com/dark_all/${z}/${x}/${y}.png`;
-    }
-    function getFallbackTileUrl(z, x, y) {
-      // Fallback: OpenStreetMap standard tiles
-      return `https://tile.openstreetmap.org/${z}/${x}/${y}.png`;
+    function buildRasterUrls(z, x, y) {
+      const urls = st.rasterSubdomains.map(
+        (subdomain) => `https://${subdomain}.basemaps.cartocdn.com/dark_all/${z}/${x}/${y}.png`,
+      );
+      urls.push(`https://tile.openstreetmap.org/${z}/${x}/${y}.png`);
+      return urls;
     }
 
-    function loadRasterTile(z, x, y, srcIndex = 0) {
+    function loadRasterTile(z, x, y) {
       const key = `${z}/${x}/${y}`;
       if (st.rasterCache.has(key) || st.rasterLoading.has(key)) return;
-      const cacheEntry = { loaded: false, failed: false, img: null, srcIndex, isFallback: false, timestamp: Date.now() };
+      const urls = buildRasterUrls(z, x, y);
+      const cacheEntry = { loaded: false, failed: false, img: null, isFallback: false, timestamp: Date.now() };
       st.rasterCache.set(key, cacheEntry);
       st.rasterLoading.add(key);
 
-      const tryLoad = (url, isFallback) => {
+      const tryNext = (attempt) => {
+        if (!st.rasterLoading.has(key)) return;
+        if (attempt >= urls.length) {
+          cacheEntry.failed = true;
+          st.rasterLoading.delete(key);
+          kickCanvas();
+          return;
+        }
+        const url = urls[attempt];
+        const isFallback = attempt >= st.rasterSubdomains.length;
         const img = new Image();
-        img.crossOrigin = 'anonymous';
         img.onload = () => {
           cacheEntry.img = img;
           cacheEntry.loaded = true;
@@ -667,72 +847,113 @@
           kickCanvas();
         };
         img.onerror = () => {
-          if (!isFallback && srcIndex < 3) {
-            // Try next Carto subdomain
-            loadRasterTile(z, x, y, srcIndex + 1);
-          } else if (!isFallback) {
-            // Try OSM fallback
-            const fallbackUrl = getFallbackTileUrl(z, x, y);
-            tryLoad(fallbackUrl, true);
-          } else {
-            cacheEntry.failed = true;
-            st.rasterLoading.delete(key);
-            kickCanvas();
-          }
+          tryNext(attempt + 1);
         };
         img.src = url;
       };
 
-      tryLoad(getRasterTileUrl(z, x, y, srcIndex), false);
+      tryNext(0);
     }
 
     function pruneRasterCache(maxTiles = 96) {
       if (st.rasterCache.size <= maxTiles) return;
-      // Remove oldest non-loading tiles
       const entries = [...st.rasterCache.entries()].filter(([k]) => !st.rasterLoading.has(k));
       entries.sort((a, b) => a[1].timestamp - b[1].timestamp);
       const toRemove = entries.slice(0, st.rasterCache.size - maxTiles);
       for (const [key] of toRemove) st.rasterCache.delete(key);
     }
 
-    function drawRasterTiles(ctx, cw, ch, dpr) {
+    function isCanvasGlobeMode() {
+      return st.mode === 'globe' || (st.mode === '3d' && st.zoom < 4.0);
+    }
+
+    function isCanvasStreet3D() {
+      return st.mode === '3d' && st.zoom >= 4.0;
+    }
+
+    function getGlobeRadius(cw, ch, zoom) {
+      const baseR = Math.min(cw, ch) * 0.36;
+      return clamp(baseR * Math.pow(1.28, clamp(zoom, 1, 5) - 2.3), 70, Math.min(cw, ch) * 0.46);
+    }
+
+    function getStreet3DMetrics(ch) {
+      const pitchRad = (clamp(st.pitch, 0, 75) * Math.PI) / 180;
+      const bearingRad = (st.bearing * Math.PI) / 180;
+      const cosP = Math.cos(pitchRad);
+      const sinP = Math.sin(pitchRad);
+      const focal = Math.max(420, ch * 1.25);
+      const horizonY = sinP > 0.001 ? ch / 2 - focal * (cosP / sinP) : -1000;
+      return { pitchRad, bearingRad, cosP, sinP, focal, horizonY };
+    }
+
+    function projectStreetPoint(lon, lat, cw, ch) {
+      const z = clamp(st.zoom, 1, 19);
+      const worldSize = 256 * Math.pow(2, z);
+      const [cxW, cyW] = lonLatToWorldPx(st.lon, st.lat, z);
+      const [pxW, pyW] = lonLatToWorldPx(lon, lat, z);
+      let dx = pxW - cxW;
+      if (dx > worldSize / 2) dx -= worldSize;
+      if (dx < -worldSize / 2) dx += worldSize;
+      const dy = pyW - cyW;
+
+      if (!isCanvasStreet3D()) {
+        return { x: cw / 2 + dx, y: ch / 2 + dy, persp: 1, behind: false };
+      }
+      const { bearingRad, cosP, sinP, focal } = getStreet3DMetrics(ch);
+      const cosB = Math.cos(-bearingRad);
+      const sinB = Math.sin(-bearingRad);
+      const rx = dx * cosB - dy * sinB;
+      const ry = dx * sinB + dy * cosB;
+      const denom = 1 - (ry * sinP) / focal;
+      if (denom <= 0.12) {
+        return { x: cw / 2 + rx * 8, y: ch * 2, persp: 8, behind: true };
+      }
+      const persp = 1 / denom;
+      return {
+        x: cw / 2 + rx * persp,
+        y: ch / 2 + ry * cosP * persp,
+        persp,
+        behind: false,
+      };
+    }
+
+    function drawTileSetFlat(targetCtx, targetW, targetH) {
       const tz = Math.max(1, Math.min(18, Math.floor(st.zoom)));
       const centerTile = lonLatToTileFloat(st.lon, st.lat, tz);
       const tileSize = 256;
-      const tilesX = Math.ceil(cw / tileSize) + 2;
-      const tilesY = Math.ceil(ch / tileSize) + 2;
+      const scale = Math.pow(2, st.zoom - tz);
+      const effTilePx = Math.max(16, tileSize * scale);
+      const tilesX = Math.ceil(targetW / effTilePx) + 2;
+      const tilesY = Math.ceil(targetH / effTilePx) + 2;
       const centerTx = Math.floor(centerTile.x);
       const centerTy = Math.floor(centerTile.y);
       const startTx = centerTx - Math.floor(tilesX / 2);
       const startTy = centerTy - Math.floor(tilesY / 2);
       const n = Math.pow(2, tz);
-      const scale = Math.pow(2, st.zoom - tz);
 
       let anyDrawn = false;
       for (let ty = startTy; ty < startTy + tilesY; ty++) {
-        // Web Mercator Y does not wrap at poles
         if (ty < 0 || ty >= n) continue;
         for (let tx = startTx; tx < startTx + tilesX; tx++) {
           const wrappedTx = ((tx % n) + n) % n;
           const key = `${tz}/${wrappedTx}/${ty}`;
-          const entry = st.rasterCache.get(key);
-          if (entry?.loaded && entry.img) {
-            const screenX = (tx - centerTile.x) * tileSize * scale + cw / 2;
-            const screenY = (ty - centerTile.y) * tileSize * scale + ch / 2;
+          const tileEntry = st.rasterCache.get(key);
+          if (tileEntry?.loaded && tileEntry.img) {
+            const screenX = (tx - centerTile.x) * tileSize * scale + targetW / 2;
+            const screenY = (ty - centerTile.y) * tileSize * scale + targetH / 2;
             const drawW = tileSize * scale;
             const drawH = tileSize * scale;
-            // Apply dark tactical filter to OSM fallback tiles
-            const isFallback = entry.isFallback === true;
-            if (isFallback && 'filter' in ctx) {
-              ctx.save();
-              ctx.filter = 'invert(0.92) hue-rotate(165deg) brightness(0.85) contrast(1.15)';
-              ctx.drawImage(entry.img, screenX, screenY, drawW, drawH);
-              ctx.restore();
+            const isFallback = tileEntry.isFallback === true;
+            if (isFallback && 'filter' in targetCtx) {
+              targetCtx.save();
+              targetCtx.filter = 'invert(0.92) hue-rotate(165deg) brightness(0.85) contrast(1.15)';
+              targetCtx.drawImage(tileEntry.img, screenX, screenY, drawW, drawH);
+              targetCtx.restore();
             } else {
-              ctx.drawImage(entry.img, screenX, screenY, drawW, drawH);
+              targetCtx.drawImage(tileEntry.img, screenX, screenY, drawW, drawH);
             }
             anyDrawn = true;
-          } else if (!entry?.failed) {
+          } else if (!tileEntry?.failed) {
             loadRasterTile(tz, wrappedTx, ty);
           }
         }
@@ -741,7 +962,286 @@
       return anyDrawn;
     }
 
+    function drawRasterTiles(ctx, cw, ch) {
+      if (!isCanvasStreet3D() || (st.pitch <= 0.5 && Math.abs(st.bearing) <= 0.5)) {
+        return drawTileSetFlat(ctx, cw, ch);
+      }
+      const bufSize = Math.ceil(Math.max(cw, ch) * 2.0);
+      if (!st.tileBufferCanvas) {
+        st.tileBufferCanvas = document.createElement('canvas');
+      }
+      const buf = st.tileBufferCanvas;
+      const bCtx = buf.getContext?.('2d');
+      if (!bCtx) {
+        return drawTileSetFlat(ctx, cw, ch);
+      }
+      if (buf.width !== bufSize || buf.height !== bufSize) {
+        buf.width = bufSize;
+        buf.height = bufSize;
+      }
+      const { bearingRad, cosP, sinP, focal, horizonY } = getStreet3DMetrics(ch);
+      bCtx.save();
+      bCtx.clearRect(0, 0, bufSize, bufSize);
+      bCtx.translate(bufSize / 2, bufSize / 2);
+      bCtx.rotate(-bearingRad);
+      bCtx.translate(-bufSize / 2, -bufSize / 2);
+      const anyDrawn = drawTileSetFlat(bCtx, bufSize, bufSize);
+      bCtx.restore();
+
+      if (!anyDrawn) return false;
+      const startY = Math.max(0, Math.ceil(horizonY + 2));
+      const stripH = 6;
+      for (let sy = startY; sy < ch; sy += stripH) {
+        const d0 = sy - ch / 2;
+        const d1 = Math.min(ch, sy + stripH) - ch / 2;
+        const denom0 = cosP + (d0 * sinP) / focal;
+        const denom1 = cosP + (d1 * sinP) / focal;
+        if (denom0 <= 0.04 || denom1 <= 0.04) continue;
+        const ry0 = d0 / denom0;
+        const ry1 = d1 / denom1;
+        const srcY0 = bufSize / 2 + ry0;
+        const srcY1 = bufSize / 2 + ry1;
+        if (srcY1 <= 0 || srcY0 >= bufSize || srcY1 <= srcY0) continue;
+        const clampedY0 = Math.max(0, srcY0);
+        const clampedY1 = Math.min(bufSize, srcY1);
+        const ryMid = (ry0 + ry1) * 0.5;
+        const persp = 1 / Math.max(0.12, 1 - (ryMid * sinP) / focal);
+        const dstW = bufSize * persp;
+        const dstX = cw / 2 - dstW / 2;
+        ctx.drawImage(buf, 0, clampedY0, bufSize, Math.max(0.5, clampedY1 - clampedY0), dstX, sy, dstW, stripH + 0.6);
+      }
+      return true;
+    }
+
+    function strokeGlobePolyline(ctx, pts, cx, cy, radius, closed = false) {
+      if (pts.length < 2) return;
+      let drawing = false;
+      const total = closed ? pts.length : pts.length - 1;
+      for (let i = 0; i < total; i++) {
+        const a = pts[i];
+        const b = pts[(i + 1) % pts.length];
+        const aVis = a.nz >= 0;
+        const bVis = b.nz >= 0;
+        if (aVis && bVis) {
+          if (!drawing) {
+            ctx.beginPath();
+            ctx.moveTo(cx + radius * a.nx, cy - radius * a.ny);
+            drawing = true;
+          }
+          ctx.lineTo(cx + radius * b.nx, cy - radius * b.ny);
+        } else if (aVis && !bVis) {
+          const t = a.nz / (a.nz - b.nz || 1e-9);
+          const lx = a.nx + (b.nx - a.nx) * t;
+          const ly = a.ny + (b.ny - a.ny) * t;
+          const len = Math.hypot(lx, ly) || 1;
+          if (!drawing) {
+            ctx.beginPath();
+            ctx.moveTo(cx + radius * a.nx, cy - radius * a.ny);
+          }
+          ctx.lineTo(cx + radius * (lx / len), cy - radius * (ly / len));
+          ctx.stroke();
+          drawing = false;
+        } else if (!aVis && bVis) {
+          const t = a.nz / (a.nz - b.nz || 1e-9);
+          const lx = a.nx + (b.nx - a.nx) * t;
+          const ly = a.ny + (b.ny - a.ny) * t;
+          const len = Math.hypot(lx, ly) || 1;
+          ctx.beginPath();
+          ctx.moveTo(cx + radius * (lx / len), cy - radius * (ly / len));
+          ctx.lineTo(cx + radius * b.nx, cy - radius * b.ny);
+          drawing = true;
+        } else if (drawing) {
+          ctx.stroke();
+          drawing = false;
+        }
+      }
+      if (drawing) ctx.stroke();
+    }
+
+    function drawGlobeCanvas(ctx, cw, ch) {
+      const cx = cw / 2;
+      const cy = ch / 2;
+      const globeR = getGlobeRadius(cw, ch, st.zoom);
+
+      ctx.fillStyle = '#030b0f';
+      ctx.fillRect(0, 0, cw, ch);
+
+      // Atmospheric cyan halo around sphere
+      const halo = ctx.createRadialGradient(cx, cy, globeR * 0.88, cx, cy, globeR * 1.24);
+      halo.addColorStop(0, 'rgba(120, 255, 226, 0.22)');
+      halo.addColorStop(0.55, 'rgba(56, 189, 248, 0.10)');
+      halo.addColorStop(1, 'rgba(3, 11, 15, 0)');
+      ctx.fillStyle = halo;
+      ctx.beginPath();
+      ctx.arc(cx, cy, globeR * 1.24, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 3D radial sphere body shading
+      const sphereGrad = ctx.createRadialGradient(
+        cx - globeR * 0.28, cy - globeR * 0.28, globeR * 0.08,
+        cx, cy, globeR,
+      );
+      sphereGrad.addColorStop(0, '#0d313d');
+      sphereGrad.addColorStop(0.58, '#061a23');
+      sphereGrad.addColorStop(1, '#020b10');
+      ctx.fillStyle = sphereGrad;
+      ctx.beginPath();
+      ctx.arc(cx, cy, globeR, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Clip interior features to sphere disk
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(cx, cy, globeR, 0, Math.PI * 2);
+      ctx.clip();
+
+      // 3D wireframe lat/lon graticule (horizon-clipped)
+      ctx.lineWidth = 1;
+      for (let lat = -60; lat <= 60; lat += 30) {
+        const pts = [];
+        for (let lon = -180; lon <= 180; lon += 6) {
+          pts.push(projectGlobeUnit(lon, lat, st.lon, st.lat));
+        }
+        ctx.strokeStyle = lat === 0 ? 'rgba(120, 255, 226, 0.28)' : 'rgba(120, 255, 226, 0.14)';
+        strokeGlobePolyline(ctx, pts, cx, cy, globeR, false);
+      }
+      for (let lon = -180; lon < 180; lon += 30) {
+        const pts = [];
+        for (let lat = -84; lat <= 84; lat += 6) {
+          pts.push(projectGlobeUnit(lon, lat, st.lon, st.lat));
+        }
+        ctx.strokeStyle = lon === 0 ? 'rgba(120, 255, 226, 0.28)' : 'rgba(120, 255, 226, 0.14)';
+        strokeGlobePolyline(ctx, pts, cx, cy, globeR, false);
+      }
+
+      // Country vector outlines clipped cleanly at visible hemisphere limb
+      if (R.world?.countries) {
+        const q = R.world.q || 50;
+        ctx.fillStyle = 'rgba(16, 68, 76, 0.48)';
+        ctx.strokeStyle = 'rgba(120, 255, 226, 0.62)';
+        ctx.lineWidth = 1.15;
+        for (const [, rings] of R.world.countries) {
+          for (const ring of rings) {
+            if (!ring || ring.length < 4) continue;
+            let rx = ring[0], ry = ring[1];
+            const pts = [projectGlobeUnit(rx / q, ry / q, st.lon, st.lat)];
+            let anyVisible = pts[0].nz >= 0;
+            for (let i = 2; i < ring.length; i += 2) {
+              rx += ring[i];
+              ry += ring[i + 1];
+              const pt = projectGlobeUnit(rx / q, ry / q, st.lon, st.lat);
+              if (pt.nz >= 0) anyVisible = true;
+              pts.push(pt);
+            }
+            if (!anyVisible) continue;
+
+            // Fill with hidden vertices clamped to the sphere limb
+            ctx.beginPath();
+            for (let i = 0; i < pts.length; i++) {
+              const p = pts[i];
+              let fx, fy;
+              if (p.nz >= 0) {
+                fx = cx + globeR * p.nx;
+                fy = cy - globeR * p.ny;
+              } else {
+                const len = Math.hypot(p.nx, p.ny) || 1;
+                fx = cx + globeR * (p.nx / len);
+                fy = cy - globeR * (p.ny / len);
+              }
+              if (i === 0) ctx.moveTo(fx, fy);
+              else ctx.lineTo(fx, fy);
+            }
+            ctx.closePath();
+            ctx.fill();
+
+            // Stroke strictly visible hemisphere coastlines with limb splitting
+            strokeGlobePolyline(ctx, pts, cx, cy, globeR, true);
+          }
+        }
+      }
+      ctx.restore();
+
+      // Sphere outer limb rim highlight
+      ctx.strokeStyle = 'rgba(120, 255, 226, 0.58)';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(cx, cy, globeR, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Elevated great-circle arc during flyTo animation
+      if (st.animStart > 0 && (Math.abs(st.targetLat - st.fromLat) > 0.5 || Math.abs(st.targetLon - st.fromLon) > 0.5)) {
+        const toVec = (lon, lat) => {
+          const la = (lat * Math.PI) / 180;
+          const lo = (lon * Math.PI) / 180;
+          return [Math.cos(la) * Math.cos(lo), Math.cos(la) * Math.sin(lo), Math.sin(la)];
+        };
+        const a = toVec(st.fromLon, st.fromLat);
+        const b = toVec(st.targetLon, st.targetLat);
+        const dot = clamp(a[0] * b[0] + a[1] * b[1] + a[2] * b[2], -1, 1);
+        const omega = Math.acos(dot);
+        const sinO = Math.sin(omega);
+        const arcPts = [];
+        for (let i = 0; i <= 28; i++) {
+          const t = i / 28;
+          let vx, vy, vz;
+          if (sinO < 1e-4) {
+            vx = lerp(a[0], b[0], t); vy = lerp(a[1], b[1], t); vz = lerp(a[2], b[2], t);
+          } else {
+            const w0 = Math.sin((1 - t) * omega) / sinO;
+            const w1 = Math.sin(t * omega) / sinO;
+            vx = a[0] * w0 + b[0] * w1; vy = a[1] * w0 + b[1] * w1; vz = a[2] * w0 + b[2] * w1;
+          }
+          const len = Math.hypot(vx, vy, vz) || 1;
+          const latDeg = (Math.asin(clamp(vz / len, -1, 1)) * 180) / Math.PI;
+          const lonDeg = (Math.atan2(vy / len, vx / len) * 180) / Math.PI;
+          const elev = 1 + 0.14 * Math.sin(t * Math.PI);
+          const u = projectGlobeUnit(lonDeg, latDeg, st.lon, st.lat);
+          arcPts.push({ nx: u.nx * elev, ny: u.ny * elev, nz: u.nz });
+        }
+        ctx.save();
+        ctx.strokeStyle = 'rgba(255, 207, 92, 0.86)';
+        ctx.lineWidth = 2;
+        ctx.setLineDash([5, 4]);
+        strokeGlobePolyline(ctx, arcPts, cx, cy, globeR, false);
+        ctx.restore();
+      }
+
+      // 3D pin beacons on globe surface
+      if (Array.isArray(st.pins)) {
+        for (const p of st.pins) {
+          const proj = projectGlobe3D(p.lon, p.lat, st.lon, st.lat, globeR, cx, cy);
+          if (!proj.visible) continue;
+          const color = p.color || '#78ffe2';
+          const nx = (proj.x - cx) / globeR;
+          const ny = (proj.y - cy) / globeR;
+          const headX = proj.x + nx * 16;
+          const headY = proj.y + ny * 16 - 14;
+
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 1.4;
+          ctx.beginPath();
+          ctx.ellipse(proj.x, proj.y, 5.5, Math.max(2, 5.5 * Math.max(0.3, proj.z)), 0, 0, Math.PI * 2);
+          ctx.stroke();
+
+          ctx.beginPath();
+          ctx.moveTo(proj.x, proj.y);
+          ctx.lineTo(headX, headY);
+          ctx.stroke();
+
+          ctx.fillStyle = color;
+          ctx.beginPath();
+          ctx.arc(headX, headY, 4.5, 0, Math.PI * 2);
+          ctx.fill();
+
+          ctx.font = '600 10.5px "Martian Mono", monospace';
+          ctx.fillStyle = '#e6fffa';
+          ctx.fillText(String(p.label || ''), headX + 8, headY + 4);
+        }
+      }
+    }
+
     function drawTacticalCanvas(ts) {
+      st.raf = 0;
       const rect = entry.body.getBoundingClientRect();
       const cw = Math.max(1, Math.round(rect.width));
       const ch = Math.max(1, Math.round(rect.height));
@@ -750,7 +1250,8 @@
         canvas.width = cw * dpr;
         canvas.height = ch * dpr;
       }
-      const ctx = canvas.getContext('2d');
+      const ctx = canvas.getContext?.('2d');
+      if (!ctx) return;
       ctx.save();
       ctx.scale(dpr, dpr);
       ctx.clearRect(0, 0, cw, ch);
@@ -761,146 +1262,247 @@
         const e = easeInOutCubic(u);
         st.lat = lerp(st.fromLat, st.targetLat, e);
         st.lon = lerp(st.fromLon, st.targetLon, e);
-        // Parabolic zoom dip on long flights
         const distDeg = Math.hypot(st.targetLat - st.fromLat, st.targetLon - st.fromLon);
-        const dip = distDeg > 2 ? Math.sin(u * Math.PI) * Math.min(3.4, distDeg * 0.22) : 0;
-        st.zoom = Math.max(2.2, lerp(st.fromZoom, st.targetZoom, e) - dip);
+        const dip = (st.mode !== 'globe' && distDeg > 2) ? Math.sin(u * Math.PI) * Math.min(3.4, distDeg * 0.22) : 0;
+        st.zoom = Math.max(1.5, lerp(st.fromZoom, st.targetZoom, e) - dip);
         updateLabels();
+        updateStatusBadge();
         if (u >= 1) st.animStart = 0;
       }
 
       const isOnlineReady = st.glReady && st.glTilesRendered;
+      const globeMode = isCanvasGlobeMode();
+      let rasterDrawnThisFrame = false;
 
-      // Tier 3: Draw offline vector base layer FIRST whenever WebGL is not ready
-      // This ensures no blank/transparent flashes when panning to uncached areas
       if (!isOnlineReady) {
-        ctx.fillStyle = '#041015';
-        ctx.fillRect(0, 0, cw, ch);
+        if (globeMode) {
+          drawGlobeCanvas(ctx, cw, ch);
+        } else {
+          ctx.fillStyle = '#041015';
+          ctx.fillRect(0, 0, cw, ch);
 
-        // Tactical graticule grid
-        ctx.strokeStyle = 'rgba(120, 255, 226, 0.16)';
-        ctx.lineWidth = 1;
-        const stepDeg = st.zoom > 9 ? 0.5 : st.zoom > 6 ? 2 : 10;
-        const startLon = Math.floor((st.lon - 30) / stepDeg) * stepDeg;
-        const endLon = Math.ceil((st.lon + 30) / stepDeg) * stepDeg;
-        for (let gLon = startLon; gLon <= endLon; gLon += stepDeg) {
-          const [gx] = projectLonLat(gLon, st.lat, st.lon, st.lat, st.zoom, cw, ch);
-          if (gx >= 0 && gx <= cw) {
-            ctx.beginPath(); ctx.moveTo(gx, 0); ctx.lineTo(gx, ch); ctx.stroke();
-          }
-        }
-        const startLat = Math.max(-80, Math.floor((st.lat - 20) / stepDeg) * stepDeg);
-        const endLat = Math.min(80, Math.ceil((st.lat + 20) / stepDeg) * stepDeg);
-        for (let gLat = startLat; gLat <= endLat; gLat += stepDeg) {
-          const [, gy] = projectLonLat(st.lon, gLat, st.lon, st.lat, st.zoom, cw, ch);
-          if (gy >= 0 && gy <= ch) {
-            ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(cw, gy); ctx.stroke();
-          }
-        }
-
-        // Country vector outlines from R.world (Natural Earth)
-        if (R.world?.countries) {
-          const q = R.world.q || 50;
-          ctx.fillStyle = 'rgba(16, 62, 70, 0.44)';
-          ctx.strokeStyle = 'rgba(120, 255, 226, 0.52)';
-          ctx.lineWidth = 1.25;
-          for (const [, rings] of R.world.countries) {
-            for (const ring of rings) {
-              if (!ring || ring.length < 4) continue;
-              let rx = ring[0], ry = ring[1];
-              let [px, py] = projectLonLat(rx / q, ry / q, st.lon, st.lat, st.zoom, cw, ch);
+          // Atmospheric horizon glow in 3D Street Perspective mode
+          if (isCanvasStreet3D()) {
+            const { horizonY } = getStreet3DMetrics(ch);
+            const glowTop = Math.max(0, horizonY - 24);
+            const glowBot = Math.min(ch, Math.max(48, horizonY + 64));
+            const hGrad = ctx.createLinearGradient(0, glowTop, 0, glowBot);
+            hGrad.addColorStop(0, 'rgba(56, 189, 248, 0.18)');
+            hGrad.addColorStop(1, 'rgba(4, 16, 21, 0)');
+            ctx.fillStyle = hGrad;
+            ctx.fillRect(0, glowTop, cw, glowBot - glowTop);
+            if (horizonY > 2 && horizonY < ch * 0.6) {
+              ctx.strokeStyle = 'rgba(120, 255, 226, 0.34)';
+              ctx.lineWidth = 1;
               ctx.beginPath();
-              ctx.moveTo(px, py);
-              for (let i = 2; i < ring.length; i += 2) {
-                rx += ring[i];
-                ry += ring[i + 1];
-                [px, py] = projectLonLat(rx / q, ry / q, st.lon, st.lat, st.zoom, cw, ch);
-                ctx.lineTo(px, py);
-              }
-              ctx.closePath();
-              ctx.fill();
+              ctx.moveTo(0, horizonY);
+              ctx.lineTo(cw, horizonY);
               ctx.stroke();
+            }
+          }
+
+          // Tactical graticule grid aligned with Web Mercator / 3D perspective
+          ctx.strokeStyle = 'rgba(120, 255, 226, 0.16)';
+          ctx.lineWidth = 1;
+          const stepDeg = st.zoom > 9 ? 0.5 : st.zoom > 6 ? 2 : 10;
+          const spanLon = clamp(180 / Math.pow(2, st.zoom - 2), 1.5, 90);
+          const spanLat = clamp(120 / Math.pow(2, st.zoom - 2), 1.0, 60);
+          const startLon = Math.floor((st.lon - spanLon) / stepDeg) * stepDeg;
+          const endLon = Math.ceil((st.lon + spanLon) / stepDeg) * stepDeg;
+          const startLat = Math.max(-84, Math.floor((st.lat - spanLat) / stepDeg) * stepDeg);
+          const endLat = Math.min(84, Math.ceil((st.lat + spanLat) / stepDeg) * stepDeg);
+
+          for (let gLon = startLon; gLon <= endLon; gLon += stepDeg) {
+            ctx.beginPath();
+            let started = false;
+            const latStep = Math.max(0.2, (endLat - startLat) / 8);
+            for (let gLat = startLat; gLat <= endLat + 1e-6; gLat += latStep) {
+              const p = projectStreetPoint(gLon, clamp(gLat, -84, 84), cw, ch);
+              if (p.behind) { started = false; continue; }
+              if (!started) { ctx.moveTo(p.x, p.y); started = true; }
+              else ctx.lineTo(p.x, p.y);
+            }
+            ctx.stroke();
+          }
+          for (let gLat = startLat; gLat <= endLat; gLat += stepDeg) {
+            ctx.beginPath();
+            let started = false;
+            const lonStep = Math.max(0.2, (endLon - startLon) / 8);
+            for (let gLon = startLon; gLon <= endLon + 1e-6; gLon += lonStep) {
+              const p = projectStreetPoint(gLon, gLat, cw, ch);
+              if (p.behind) { started = false; continue; }
+              if (!started) { ctx.moveTo(p.x, p.y); started = true; }
+              else ctx.lineTo(p.x, p.y);
+            }
+            ctx.stroke();
+          }
+
+          // Country vector outlines from R.world (Natural Earth)
+          if (R.world?.countries) {
+            const q = R.world.q || 50;
+            ctx.fillStyle = 'rgba(16, 62, 70, 0.44)';
+            ctx.strokeStyle = 'rgba(120, 255, 226, 0.52)';
+            ctx.lineWidth = 1.25;
+            for (const [, rings] of R.world.countries) {
+              for (const ring of rings) {
+                if (!ring || ring.length < 4) continue;
+                let rx = ring[0], ry = ring[1];
+                let prev = projectStreetPoint(rx / q, ry / q, cw, ch);
+                ctx.beginPath();
+                let started = !prev.behind;
+                if (started) ctx.moveTo(prev.x, prev.y);
+                for (let i = 2; i < ring.length; i += 2) {
+                  rx += ring[i];
+                  ry += ring[i + 1];
+                  const cur = projectStreetPoint(rx / q, ry / q, cw, ch);
+                  if (cur.behind) {
+                    started = false;
+                    prev = cur;
+                    continue;
+                  }
+                  if (!started || Math.abs(cur.x - prev.x) > cw * 1.6) {
+                    ctx.moveTo(cur.x, cur.y);
+                    started = true;
+                  } else {
+                    ctx.lineTo(cur.x, cur.y);
+                  }
+                  prev = cur;
+                }
+                ctx.closePath();
+                ctx.fill();
+                ctx.stroke();
+              }
+            }
+          }
+
+          // Simulated tactical urban arterial rings when zoomed into a city
+          if (st.zoom >= 8.5) {
+            const centerPt = projectStreetPoint(st.targetLon, st.targetLat, cw, ch);
+            if (!centerPt.behind) {
+              const urbanScale = Math.pow(2, st.zoom - 10) * 42 * centerPt.persp;
+              const cosP = isCanvasStreet3D() ? getStreet3DMetrics(ch).cosP : 1;
+              ctx.strokeStyle = 'rgba(56, 189, 248, 0.22)';
+              ctx.lineWidth = 1;
+              for (const rMul of [0.45, 0.9, 1.45, 2.1]) {
+                ctx.beginPath();
+                ctx.ellipse(centerPt.x, centerPt.y, urbanScale * rMul, urbanScale * rMul * cosP, 0, 0, Math.PI * 2);
+                ctx.stroke();
+              }
+              for (let a = 0; a < 12; a++) {
+                const ang = (a / 12) * Math.PI * 2 + 0.22;
+                ctx.beginPath();
+                ctx.moveTo(centerPt.x + Math.cos(ang) * 12, centerPt.y + Math.sin(ang) * 12 * cosP);
+                ctx.lineTo(centerPt.x + Math.cos(ang) * urbanScale * 2.3, centerPt.y + Math.sin(ang) * urbanScale * 2.3 * cosP);
+                ctx.stroke();
+              }
+            }
+          }
+
+          // Tier 2: Draw raster tiles over Tier 3 vector base
+          rasterDrawnThisFrame = drawRasterTiles(ctx, cw, ch);
+
+          // Render tactical pins (3D vertical stems in 3D mode, flat dots in 2D)
+          if (Array.isArray(st.pins)) {
+            const street3d = isCanvasStreet3D();
+            const cosP = street3d ? getStreet3DMetrics(ch).cosP : 1;
+            for (const p of st.pins) {
+              const pt = projectStreetPoint(p.lon, p.lat, cw, ch);
+              if (pt.behind || pt.x < -30 || pt.y < -30 || pt.x > cw + 30 || pt.y > ch + 40) continue;
+              const color = p.color || '#78ffe2';
+              if (street3d) {
+                const stemH = clamp(24 * pt.persp, 16, 42);
+                ctx.strokeStyle = color;
+                ctx.lineWidth = 1.4;
+                ctx.beginPath();
+                ctx.ellipse(pt.x, pt.y, 6, Math.max(2.2, 6 * cosP), 0, 0, Math.PI * 2);
+                ctx.stroke();
+                ctx.beginPath();
+                ctx.moveTo(pt.x, pt.y);
+                ctx.lineTo(pt.x, pt.y - stemH);
+                ctx.stroke();
+                ctx.fillStyle = color;
+                ctx.beginPath();
+                ctx.arc(pt.x, pt.y - stemH, 4.5, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.font = '600 10.5px "Martian Mono", monospace';
+                ctx.fillStyle = '#e6fffa';
+                ctx.fillText(String(p.label || ''), pt.x + 8, pt.y - stemH + 4);
+              } else {
+                ctx.fillStyle = color;
+                ctx.beginPath();
+                ctx.arc(pt.x, pt.y, 5, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.font = '600 10.5px "Martian Mono", monospace';
+                ctx.fillText(String(p.label || ''), pt.x + 9, pt.y + 4);
+              }
             }
           }
         }
 
-        // Simulated tactical urban arterial rings when zoomed into a city
-        if (st.zoom >= 8.5) {
-          const [cx, cy] = projectLonLat(st.targetLon, st.targetLat, st.lon, st.lat, st.zoom, cw, ch);
-          const urbanScale = Math.pow(2, st.zoom - 10) * 42;
-          ctx.strokeStyle = 'rgba(56, 189, 248, 0.22)';
-          ctx.lineWidth = 1;
-          for (const rMul of [0.45, 0.9, 1.45, 2.1]) {
-            ctx.beginPath();
-            ctx.arc(cx, cy, urbanScale * rMul, 0, Math.PI * 2);
-            ctx.stroke();
-          }
-          for (let a = 0; a < 12; a++) {
-            const ang = (a / 12) * Math.PI * 2 + 0.22;
-            ctx.beginPath();
-            ctx.moveTo(cx + Math.cos(ang) * 12, cy + Math.sin(ang) * 12);
-            ctx.lineTo(cx + Math.cos(ang) * urbanScale * 2.3, cy + Math.sin(ang) * urbanScale * 2.3);
-            ctx.stroke();
-          }
-        }
-
-        // Compass indicator (top-left)
+        // Compass indicator (top-left, below city badge)
         ctx.save();
-        ctx.translate(30, 30);
+        ctx.translate(32, 82);
+        ctx.rotate(-((st.mode === '2d' ? 0 : st.bearing) * Math.PI) / 180);
         ctx.strokeStyle = 'rgba(120, 255, 226, 0.45)';
         ctx.lineWidth = 1.5;
         ctx.beginPath();
-        ctx.moveTo(0, -18);
-        ctx.lineTo(0, 18);
-        ctx.moveTo(-18, 0);
-        ctx.lineTo(18, 0);
+        ctx.moveTo(0, -14);
+        ctx.lineTo(0, 14);
+        ctx.moveTo(-14, 0);
+        ctx.lineTo(14, 0);
         ctx.stroke();
-        ctx.fillStyle = 'rgba(120, 255, 226, 0.8)';
+        ctx.fillStyle = 'rgba(120, 255, 226, 0.82)';
         ctx.beginPath();
-        ctx.moveTo(0, -22);
-        ctx.lineTo(-4, -12);
-        ctx.lineTo(4, -12);
+        ctx.moveTo(0, -18);
+        ctx.lineTo(-4, -9);
+        ctx.lineTo(4, -9);
         ctx.closePath();
         ctx.fill();
         ctx.font = '500 8px "Martian Mono", monospace';
-        ctx.fillStyle = 'rgba(120, 255, 226, 0.6)';
+        ctx.fillStyle = 'rgba(120, 255, 226, 0.65)';
         ctx.textAlign = 'center';
-        ctx.fillText('N', 0, -26);
+        ctx.fillText('N', 0, -21);
         ctx.restore();
 
-        // Scale bar (bottom-left)
-        const scaleKm = Math.round(40000 / Math.pow(2, st.zoom) * (cw / 800) * 1000);
-        const scaleLabel = scaleKm >= 1000 ? `${(scaleKm / 1000).toFixed(1)} km` : `${scaleKm} m`;
+        // Scale bar (bottom-left) via computeScaleMeters
+        const scaleMeters = computeScaleMeters(st.lat, st.zoom, 60);
+        const scaleLabel = scaleMeters >= 1000
+          ? `${(scaleMeters / 1000).toFixed(scaleMeters >= 10000 ? 0 : 1)} km`
+          : `${Math.max(1, Math.round(scaleMeters))} m`;
         ctx.font = '500 8px "Martian Mono", monospace';
-        ctx.fillStyle = 'rgba(120, 255, 226, 0.45)';
+        ctx.fillStyle = 'rgba(120, 255, 226, 0.55)';
         ctx.textAlign = 'left';
-        ctx.fillText(scaleLabel, 8, ch - 22);
-        ctx.strokeStyle = 'rgba(120, 255, 226, 0.45)';
+        ctx.fillText(scaleLabel, 10, ch - 24);
+        ctx.strokeStyle = 'rgba(120, 255, 226, 0.55)';
         ctx.lineWidth = 2;
         ctx.beginPath();
-        ctx.moveTo(8, ch - 14);
-        ctx.lineTo(8 + 60, ch - 14);
+        ctx.moveTo(10, ch - 18);
+        ctx.lineTo(70, ch - 18);
         ctx.stroke();
 
-        // Draw coordinate labels at bottom-left for orientation (top-right reserved for statusBadge)
+        // Bottom telemetry strip
         ctx.font = '500 9px "Martian Mono", monospace';
-        ctx.fillStyle = 'rgba(120, 255, 226, 0.35)';
+        ctx.fillStyle = 'rgba(120, 255, 226, 0.42)';
         ctx.textAlign = 'left';
-        ctx.fillText(`${st.lat.toFixed(2)}° ${st.lat >= 0 ? 'N' : 'S'}  ${st.lon.toFixed(2)}° ${st.lon >= 0 ? 'E' : 'W'}`, 8, ch - 8);
+        ctx.fillText(
+          `${Math.abs(st.lat).toFixed(2)}° ${st.lat >= 0 ? 'N' : 'S'}  ${Math.abs(st.lon).toFixed(2)}° ${st.lon >= 0 ? 'E' : 'W'}`,
+          10,
+          ch - 7,
+        );
         ctx.textAlign = 'right';
-        ctx.fillText(`Z${st.zoom.toFixed(1)}`, cw - 8, ch - 8);
+        const modeTag = globeMode ? 'GLOBE' : (st.mode === '3d' ? `3D ${Math.round(st.pitch)}°` : '2D');
+        ctx.fillText(`${modeTag} · Z${st.zoom.toFixed(1)}`, cw - 10, ch - 7);
         ctx.textAlign = 'left';
       }
 
-      // Tier 2: Draw raster tiles on top of Tier 3 base when WebGL is not ready
-      // Raster tiles paint over the offline vector layer as they load
-      let rasterDrawnThisFrame = false;
-      if (!isOnlineReady) {
-        rasterDrawnThisFrame = drawRasterTiles(ctx, cw, ch, dpr);
+      if (st.rasterDrawn !== rasterDrawnThisFrame) {
+        st.rasterDrawn = rasterDrawnThisFrame;
+        updateStatusBadge();
+      } else {
+        st.rasterDrawn = rasterDrawnThisFrame;
       }
-      st.rasterDrawn = rasterDrawnThisFrame;
 
-      // Always draw tactical HUD reticle & pins overlay cleanly on top
+      // Always draw tactical HUD reticle cleanly on top
       const cx = cw / 2, cy = ch / 2;
       ctx.strokeStyle = 'rgba(120, 255, 226, 0.45)';
       ctx.lineWidth = 1.2;
@@ -914,26 +1516,10 @@
         ctx.stroke();
       }
 
-      // Render tactical pins (when using canvas projection / offline / raster)
-      if (!isOnlineReady && Array.isArray(st.pins)) {
-        for (const p of st.pins) {
-          const [px, py] = projectLonLat(p.lon, p.lat, st.lon, st.lat, st.zoom, cw, ch);
-          if (px < -20 || py < -20 || px > cw + 20 || py > ch + 20) continue;
-          ctx.fillStyle = p.color || '#78ffe2';
-          ctx.beginPath();
-          ctx.arc(px, py, 5, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.font = '600 10.5px "Martian Mono", monospace';
-          ctx.fillText(String(p.label || ''), px + 9, py + 4);
-        }
-      }
-
       ctx.restore();
-      // Continue animation loop if animating or if WebGL isn't fully ready with tiles
-      if (st.animStart > 0 || !isOnlineReady) {
+      // Only continue rAF loop while animating or dragging (0% idle CPU)
+      if (st.animStart > 0 || st.isDragging) {
         st.raf = requestAnimationFrame(drawTacticalCanvas);
-      } else {
-        st.raf = 0;
       }
     }
 
@@ -954,21 +1540,31 @@
       st.resizeObserver.observe(entry.body);
     }
 
-    // Interactive Canvas Pan & Zoom (when MapLibre GL is not active)
+    // Interactive Canvas Pan, Tilt/Bearing & Cursor-Centered Zoom (when MapLibre GL is not active)
     function setupCanvasInteraction() {
       const isWebGLActive = () => st.glReady && st.glTilesRendered;
       let onPointerMove = null;
       let onPointerUp = null;
-      
+
+      entry.body.addEventListener('contextmenu', (e) => {
+        if (!isWebGLActive()) e.preventDefault();
+      });
+
       entry.body.addEventListener('pointerdown', (e) => {
         if (isWebGLActive()) return;
         if (e.target.closest('button, .jsh-chip, .jsh-map-badge, .jsh-head, .jsh-foot')) return;
+        if (e.button !== 0 && e.button !== 2) return;
         e.preventDefault();
+        const isTiltDrag = e.button === 2 || (e.button === 0 && e.shiftKey);
         st.isDragging = true;
+        st.animStart = 0;
         st.dragStartX = e.clientX;
         st.dragStartY = e.clientY;
         st.dragStartLon = st.lon;
         st.dragStartLat = st.lat;
+        const startPitch = st.pitch;
+        const startBearing = st.bearing;
+        const startWorld = lonLatToWorldPx(st.lon, st.lat, st.zoom);
         entry.body.style.cursor = 'grabbing';
 
         onPointerMove = (ev) => {
@@ -976,21 +1572,41 @@
           ev.preventDefault();
           const dx = ev.clientX - st.dragStartX;
           const dy = ev.clientY - st.dragStartY;
-          const rect = entry.body.getBoundingClientRect();
-          // Simple degree-per-pixel pan matching projectLonLat
-          const scale = 256 * Math.pow(2, st.zoom) / 360;
-          const cosLat = Math.cos((clamp(st.lat, -82, 82) * Math.PI) / 180) || 0.0001;
-          const dLon = dx / (rect.width * scale * cosLat * 1.35) * 360;
-          const dLat = -dy / (rect.height * scale * 1.35) * 360;
-          let newLon = st.dragStartLon - dLon;
-          let newLat = st.dragStartLat - dLat;
-          // Clamp latitude
-          newLat = clamp(newLat, -82, 82);
-          // Wrap longitude
-          while (newLon > 180) newLon -= 360;
-          while (newLon < -180) newLon += 360;
-          st.lon = newLon;
-          st.lat = newLat;
+          if (isTiltDrag) {
+            st.bearing = startBearing + dx * 0.35;
+            st.pitch = clamp(startPitch - dy * 0.25, 0, 75);
+            if (st.mode === '2d' && st.pitch > 1) {
+              st.mode = '3d';
+              updateModeButtons();
+              updateStatusBadge();
+            }
+          } else if (isCanvasGlobeMode()) {
+            const rect = entry.body.getBoundingClientRect();
+            const globeR = getGlobeRadius(rect.width, rect.height, st.zoom);
+            const degPerPx = 180 / (Math.PI * Math.max(40, globeR));
+            const cosLat = Math.max(0.25, Math.cos((st.dragStartLat * Math.PI) / 180));
+            let newLon = st.dragStartLon - (dx * degPerPx) / cosLat;
+            while (newLon > 180) newLon -= 360;
+            while (newLon < -180) newLon += 360;
+            st.lon = newLon;
+            st.lat = clamp(st.dragStartLat + dy * degPerPx, -85, 85);
+          } else {
+            const street3d = isCanvasStreet3D();
+            const cosP = street3d ? Math.max(0.25, Math.cos((clamp(st.pitch, 0, 75) * Math.PI) / 180)) : 1;
+            const bearingRad = street3d ? (st.bearing * Math.PI) / 180 : 0;
+            const cosB = Math.cos(bearingRad);
+            const sinB = Math.sin(bearingRad);
+            const sdx = dx;
+            const sdy = dy / cosP;
+            const wdx = sdx * cosB - sdy * sinB;
+            const wdy = sdx * sinB + sdy * cosB;
+            const [newLon, newLat] = worldPxToLonLat(startWorld[0] - wdx, startWorld[1] - wdy, st.zoom);
+            st.lon = newLon;
+            st.lat = newLat;
+          }
+          st.targetLon = st.lon;
+          st.targetLat = st.lat;
+          st.targetZoom = st.zoom;
           updateLabels();
           kickCanvas();
         };
@@ -998,6 +1614,7 @@
           if (st.isDragging) {
             st.isDragging = false;
             entry.body.style.cursor = '';
+            kickCanvas();
           }
           window.removeEventListener('pointermove', onPointerMove);
           window.removeEventListener('pointerup', onPointerUp);
@@ -1011,56 +1628,130 @@
       entry.body.addEventListener('wheel', (e) => {
         if (isWebGLActive()) return;
         e.preventDefault();
-        // Additive zoom step
+        const oldZoom = st.zoom;
         const zoomStep = e.deltaY < 0 ? 0.6 : -0.6;
-        const newZoom = clamp(st.zoom + zoomStep, 1.5, 18.5);
-        // Zoom towards cursor position
-        const rect = entry.body.getBoundingClientRect();
-        const cx = e.clientX - rect.left;
-        const cy = e.clientY - rect.top;
-        // Adjust center to keep cursor over same geo point
-        const oldScale = 256 * Math.pow(2, st.zoom) / 360;
-        const newScale = 256 * Math.pow(2, newZoom) / 360;
-        const cosLat = Math.cos((clamp(st.lat, -82, 82) * Math.PI) / 180) || 0.0001;
-        const dLon = (cx - rect.width / 2) * (1 / oldScale - 1 / newScale) / cosLat / 1.35;
-        const dLat = -(cy - rect.height / 2) * (1 / oldScale - 1 / newScale) / 1.35;
+        const newZoom = clamp(oldZoom + zoomStep, 1.5, 18.5);
+        if (newZoom === oldZoom) return;
+
+        if (!isCanvasGlobeMode()) {
+          const rect = entry.body.getBoundingClientRect();
+          const mx = e.clientX - rect.left - rect.width / 2;
+          const my = e.clientY - rect.top - rect.height / 2;
+          const street3d = isCanvasStreet3D();
+          const cosP = street3d ? Math.max(0.25, Math.cos((clamp(st.pitch, 0, 75) * Math.PI) / 180)) : 1;
+          const bearingRad = street3d ? (st.bearing * Math.PI) / 180 : 0;
+          const cosB = Math.cos(bearingRad);
+          const sinB = Math.sin(bearingRad);
+          const sy = my / cosP;
+          const wxOff = mx * cosB - sy * sinB;
+          const wyOff = mx * sinB + sy * cosB;
+
+          const [oldCxW, oldCyW] = lonLatToWorldPx(st.lon, st.lat, oldZoom);
+          const [cursorLon, cursorLat] = worldPxToLonLat(oldCxW + wxOff, oldCyW + wyOff, oldZoom);
+          const [newCwx, newCwy] = lonLatToWorldPx(cursorLon, cursorLat, newZoom);
+          const [nextLon, nextLat] = worldPxToLonLat(newCwx - wxOff, newCwy - wyOff, newZoom);
+          st.lon = nextLon;
+          st.lat = nextLat;
+        }
         st.zoom = newZoom;
-        st.lon = clamp(st.lon + dLon, -180, 180);
-        st.lat = clamp(st.lat + dLat, -82, 82);
-        // Wrap longitude
-        while (st.lon > 180) st.lon -= 360;
-        while (st.lon < -180) st.lon += 360;
+        st.targetLon = st.lon;
+        st.targetLat = st.lat;
+        st.targetZoom = st.zoom;
         updateLabels();
+        updateStatusBadge();
         kickCanvas();
       }, { passive: false });
 
-      // Store cleanup handlers
       st.cleanupCanvasInteraction = () => {
         if (onPointerMove) window.removeEventListener('pointermove', onPointerMove);
         if (onPointerUp) window.removeEventListener('pointerup', onPointerUp);
       };
     }
 
-    // Boot online street-level MapLibre GL asynchronously with timeout fallback
+    function desiredGlProjection() {
+      return (st.mode === 'globe' || (st.mode === '3d' && st.zoom < 4.2)) ? 'globe' : 'mercator';
+    }
+
+    function syncGlProjection(force = false) {
+      if (!st.glMap || typeof st.glMap.setProjection !== 'function') return;
+      const nextProj = desiredGlProjection();
+      if (!force && st.lastGlProjection === nextProj) return;
+      try {
+        st.glMap.setProjection({ type: nextProj });
+        st.lastGlProjection = nextProj;
+      } catch {}
+    }
+
+    function ensureGl3DBuildings(map) {
+      try {
+        if (map.getLayer?.('jarvis-3d-buildings')) return;
+        const layers = map.getStyle?.()?.layers;
+        if (!Array.isArray(layers)) return;
+        const bLayer = layers.find((l) => l && l['source-layer'] === 'building' && l.source);
+        if (!bLayer) return;
+        const labelLayerId = layers.find((l) => l.type === 'symbol' && l.layout && l.layout['text-field'])?.id;
+        const layerDef = {
+          id: 'jarvis-3d-buildings',
+          source: bLayer.source,
+          'source-layer': 'building',
+          type: 'fill-extrusion',
+          minzoom: 13,
+          paint: {
+            'fill-extrusion-color': '#0f2d38',
+            'fill-extrusion-height': ['coalesce', ['get', 'render_height'], ['get', 'height'], 14],
+            'fill-extrusion-base': ['coalesce', ['get', 'render_min_height'], ['get', 'min_height'], 0],
+            'fill-extrusion-opacity': 0.78,
+          },
+        };
+        if (labelLayerId) map.addLayer(layerDef, labelLayerId);
+        else map.addLayer(layerDef);
+      } catch {}
+    }
+
+    // Boot online street-level MapLibre GL v5 asynchronously with 3-style cascade + timeout fallback
     function bootMapLibre() {
-      // Timeout fallback: if MapLibre doesn't load and render tiles within 15s, stay in vector mode
-      // This timer stays active until tiles actually render (glTilesRendered), not just when maplibregl loads
+      function teardownGlToCanvas() {
+        if (st.glTilesRendered) return;
+        if (st.glMap) {
+          try { st.glMap.remove(); } catch {}
+          st.glMap = null;
+          st.glMarkers = [];
+        }
+        st.glReady = false;
+        st.glTilesRendered = false;
+        if (st.glLoadTimer) { clearTimeout(st.glLoadTimer); st.glLoadTimer = null; }
+        updateStatusBadge();
+        kickCanvas();
+      }
+
+      function advanceStyleFallback(reason) {
+        if (st.glTilesRendered || !st.glMap || !windows.has(ID)) return;
+        if (st.styleIndex < MAPLIBRE_STYLE_CHAIN.length - 1) {
+          st.styleIndex += 1;
+          st.glErrorCount = 0;
+          st.glReady = false;
+          st.lastGlProjection = null;
+          console.debug(`[TacticalMap] Advancing MapLibre style fallback (#${st.styleIndex}) due to ${reason}`);
+          try {
+            st.glMap.setStyle(MAPLIBRE_STYLE_CHAIN[st.styleIndex]);
+            startTileTimeout();
+            updateStatusBadge();
+          } catch {
+            advanceStyleFallback('setStyle threw');
+          }
+        } else {
+          console.debug(`[TacticalMap] All MapLibre styles failed (${reason}), staying in Canvas mode`);
+          teardownGlToCanvas();
+        }
+      }
+
       function startTileTimeout() {
         if (st.glLoadTimer) clearTimeout(st.glLoadTimer);
         st.glLoadTimer = setTimeout(() => {
           if (!st.glTilesRendered) {
-            console.debug('[TacticalMap] Tile render timeout, falling back to vector mode');
-            if (st.glMap) {
-              try { st.glMap.remove(); } catch {}
-              st.glMap = null;
-              st.glMarkers = [];
-            }
-            st.glReady = false;
-            st.glTilesRendered = false;
-            updateStatusBadge();
-            kickCanvas();
+            advanceStyleFallback('timeout');
           }
-        }, 15000);
+        }, 12000);
       }
 
       startTileTimeout();
@@ -1068,81 +1759,99 @@
       loadMapLibre().then((maplibregl) => {
         if (!maplibregl || !windows.has(ID)) return;
         try {
+          st.styleIndex = 0;
+          st.glErrorCount = 0;
           const map = new maplibregl.Map({
             container: glHost,
-            style: 'https://tiles.openfreemap.org/styles/dark',
+            style: MAPLIBRE_STYLE_CHAIN[0],
             center: [st.targetLon, st.targetLat],
             zoom: st.targetZoom,
+            pitch: st.mode === '2d' ? 0 : st.pitch,
+            bearing: st.mode === '2d' ? 0 : st.bearing,
+            maxPitch: 75,
             attributionControl: false,
-            failIfMajorPerformanceCaveat: true, // Fail fast on WebKitGTK without WebGL
+            failIfMajorPerformanceCaveat: false,
           });
           st.glMap = map;
           st.glMarkers = [];
-          
-          let tilesLoaded = false;
-          map.on('load', () => {
+
+          const markTilesRendered = () => {
+            if (st.glTilesRendered) return;
             st.glReady = true;
+            st.glTilesRendered = true;
+            st.animStart = 0;
+            if (st.glLoadTimer) { clearTimeout(st.glLoadTimer); st.glLoadTimer = null; }
             updateStatusBadge();
-            syncGlPins();
             kickCanvas();
-            // Map loaded, now wait for tiles - restart timeout for tile rendering
+          };
+
+          const onStyleReady = () => {
+            st.glReady = true;
+            syncGlProjection(true);
+            ensureGl3DBuildings(map);
+            try {
+              map.jumpTo({
+                center: [st.targetLon, st.targetLat],
+                zoom: st.targetZoom,
+                pitch: st.mode === '2d' ? 0 : st.pitch,
+                bearing: st.mode === '2d' ? 0 : st.bearing,
+              });
+            } catch {}
+            syncGlPins();
+            updateStatusBadge();
+            kickCanvas();
+          };
+
+          map.on('style.load', onStyleReady);
+          map.on('load', () => {
+            onStyleReady();
             startTileTimeout();
           });
-          
-          // Track actual tile rendering - style.load fires before tiles, render events indicate tiles drawn
+
+          map.on('idle', markTilesRendered);
+          map.on('sourcedata', (e) => {
+            if (e?.isSourceLoaded) markTilesRendered();
+          });
           map.on('render', () => {
-            if (!tilesLoaded && map.areTilesLoaded()) {
-              tilesLoaded = true;
-              st.glTilesRendered = true;
-              if (st.glLoadTimer) clearTimeout(st.glLoadTimer);
-              updateStatusBadge();
-              kickCanvas(); // One more frame to ensure clean handoff
+            if (!st.glTilesRendered && (map.loaded?.() || map.areTilesLoaded?.())) {
+              markTilesRendered();
             }
           });
-          
+
           map.on('move', () => {
             const c = map.getCenter();
             st.lat = c.lat;
             st.lon = c.lng;
             st.zoom = map.getZoom();
+            st.pitch = map.getPitch();
+            st.bearing = map.getBearing();
+            st.targetLat = st.lat;
+            st.targetLon = st.lon;
+            st.targetZoom = st.zoom;
+            syncGlProjection(false);
             updateLabels();
+            updateStatusBadge();
           });
-          
+
           map.on('error', (e) => {
             console.debug('[TacticalMap] MapLibre error:', e?.error?.message || e);
             if (!st.glTilesRendered) {
-              // Tiles never rendered successfully, stay in vector mode
-              st.glReady = false;
-              st.glTilesRendered = false;
-              try { map.remove(); } catch {}
-              st.glMap = null;
-              if (st.glLoadTimer) clearTimeout(st.glLoadTimer);
-              updateStatusBadge();
-              kickCanvas();
+              st.glErrorCount += 1;
+              if (!st.glReady || st.glErrorCount >= 3) {
+                advanceStyleFallback('error');
+              }
             }
           });
-          
-          // Style load error (network, CORS, etc.)
+
           map.on('style.error', (e) => {
             console.debug('[TacticalMap] Style load error:', e?.error?.message || e);
             if (!st.glTilesRendered) {
-              st.glReady = false;
-              st.glTilesRendered = false;
-              try { map.remove(); } catch {}
-              st.glMap = null;
-              if (st.glLoadTimer) clearTimeout(st.glLoadTimer);
-              updateStatusBadge();
-              kickCanvas();
+              advanceStyleFallback('style.error');
             }
           });
-          
         } catch (e) {
           console.debug('[TacticalMap] MapLibre init failed:', e?.message || e);
-          st.glReady = false;
-          st.glTilesRendered = false;
-          if (st.glLoadTimer) clearTimeout(st.glLoadTimer);
-          updateStatusBadge();
-          kickCanvas();
+          teardownGlToCanvas();
         }
       });
     }
@@ -1160,30 +1869,111 @@
       }
     }
 
-    entry.flyTo = ({ city, country, lat, lon, zoom, pins }) => {
+    entry.flyTo = ({ city, country, lat, lon, zoom, pins, mode, pitch, bearing } = {}) => {
       if (city) st.city = city;
       if (country !== undefined) st.country = country;
       if (Array.isArray(pins)) { st.pins = pins; syncGlPins(); }
-      if (typeof lat === 'number' && typeof lon === 'number') {
+      if (mode === '3d' || mode === '2d' || mode === 'globe') {
+        st.mode = mode;
+        if (mode === '2d') {
+          if (typeof pitch !== 'number') st.pitch = 0;
+          if (typeof bearing !== 'number') st.bearing = 0;
+        } else if (mode === '3d') {
+          if (typeof pitch !== 'number' && st.pitch === 0) st.pitch = 54;
+          if (typeof bearing !== 'number' && st.bearing === 0) st.bearing = -16;
+        }
+      }
+      if (typeof pitch === 'number' && Number.isFinite(pitch)) {
+        st.pitch = clamp(pitch, 0, 75);
+      }
+      if (typeof bearing === 'number' && Number.isFinite(bearing)) {
+        st.bearing = bearing;
+      }
+
+      const hasLatLon = typeof lat === 'number' && typeof lon === 'number';
+      const hasZoom = typeof zoom === 'number';
+      if (hasLatLon) {
         st.fromLat = st.lat;
         st.fromLon = st.lon;
         st.fromZoom = st.zoom;
         st.targetLat = lat;
         st.targetLon = lon;
         st.targetZoom = zoom ?? st.zoom ?? 11.5;
-        if (st.glMap && st.glReady && st.glTilesRendered) {
-          st.glMap.flyTo({ center: [lon, lat], zoom: st.targetZoom, speed: 1.45, curve: 1.32, essential: true });
-        } else {
-          st.animStart = performance.now();
-          kickCanvas();
-        }
-      } else if (typeof zoom === 'number') {
-        st.targetZoom = zoom;
-        if (st.glMap && st.glReady && st.glTilesRendered) st.glMap.zoomTo(zoom, { duration: 450 });
-        else { st.zoom = zoom; kickCanvas(); }
+      } else if (hasZoom) {
+        st.fromLat = st.lat;
+        st.fromLon = st.lon;
+        st.fromZoom = st.zoom;
+        st.targetLat = st.lat;
+        st.targetLon = st.lon;
+        st.targetZoom = clamp(zoom, 1.5, 18.5);
       }
+
+      if (st.glMap && st.glReady && st.glTilesRendered) {
+        syncGlProjection(false);
+        const targetPitch = st.mode === '2d' ? 0 : st.pitch;
+        const targetBearing = st.mode === '2d' ? 0 : st.bearing;
+        if (hasLatLon) {
+          st.glMap.flyTo({
+            center: [lon, lat],
+            zoom: st.targetZoom,
+            pitch: targetPitch,
+            bearing: targetBearing,
+            speed: 1.45,
+            curve: 1.32,
+            essential: true,
+          });
+        } else {
+          st.glMap.easeTo({
+            zoom: st.targetZoom,
+            pitch: targetPitch,
+            bearing: targetBearing,
+            duration: 520,
+            essential: true,
+          });
+        }
+      } else {
+        const moved = Math.abs(st.targetLat - st.fromLat) > 1e-5
+          || Math.abs(st.targetLon - st.fromLon) > 1e-5
+          || Math.abs(st.targetZoom - st.fromZoom) > 1e-3;
+        if ((hasLatLon || hasZoom) && moved) {
+          st.animStart = performance.now();
+        }
+        kickCanvas();
+      }
+      updateModeButtons();
       updateLabels();
+      updateStatusBadge();
     };
+
+    mode3dBtn.addEventListener('click', () => {
+      const next = st.mode === '3d' ? '2d' : '3d';
+      const opts = {
+        mode: next,
+        pitch: next === '3d' ? 54 : 0,
+        bearing: next === '3d' ? (st.bearing || -16) : 0,
+      };
+      if (next === '3d' && (st.mode === 'globe' || st.zoom < 4.5)) {
+        opts.zoom = Math.max(10.8, st.zoom);
+      }
+      entry.flyTo(opts);
+      api.send?.({ type: 'workspace_action', action: 'map_set_mode', mode: st.mode, pitch: st.pitch, bearing: st.bearing, zoom: st.targetZoom });
+    });
+
+    globeBtn.addEventListener('click', () => {
+      const next = st.mode === 'globe' ? '3d' : 'globe';
+      entry.flyTo({
+        mode: next,
+        zoom: next === 'globe' ? 2.3 : Math.max(10.8, st.zoom),
+        pitch: next === 'globe' ? 0 : 54,
+        bearing: next === 'globe' ? 0 : (st.bearing || -16),
+      });
+      api.send?.({ type: 'workspace_action', action: 'map_set_mode', mode: st.mode, pitch: st.pitch, bearing: st.bearing, zoom: st.targetZoom });
+    });
+
+    northBtn.addEventListener('click', () => {
+      entry.flyTo({ bearing: 0 });
+      api.send?.({ type: 'workspace_action', action: 'map_set_mode', mode: st.mode, pitch: st.pitch, bearing: st.bearing, zoom: st.targetZoom });
+    });
 
     zoomInBtn.addEventListener('click', () => entry.flyTo({ zoom: clamp((st.zoom || 11.4) + 1.5, 1.5, 18.5) }));
     zoomOutBtn.addEventListener('click', () => entry.flyTo({ zoom: clamp((st.zoom || 11.4) - 1.5, 1.5, 18.5) }));
@@ -1197,14 +1987,16 @@
       if (st.glLoadTimer) clearTimeout(st.glLoadTimer);
       if (st.resizeObserver) st.resizeObserver.disconnect();
       try { st.glMap?.remove(); } catch {}
-      // Clean up Tier 2 raster state
       st.rasterCache.clear();
       st.rasterLoading.clear();
       st.rasterDrawn = false;
-      // Clean up canvas interaction handlers
+      st.tileBufferCanvas = null;
       if (st.cleanupCanvasInteraction) st.cleanupCanvasInteraction();
     };
 
+    updateModeButtons();
+    updateLabels();
+    updateStatusBadge();
     setupResizeObserver();
     setupCanvasInteraction();
     bootMapLibre();
@@ -1471,16 +2263,38 @@
           windows.get('tactical-map')?.destroy();
           return;
         }
-        const win = ensureMapWidget(m.layout || 'floating');
+        const initialTarget = m.target || (typeof m.lat === 'number' && typeof m.lon === 'number' ? m : null);
+        const win = ensureMapWidget(m.layout || 'floating', initialTarget);
         win.el.style.zIndex = String(++zTop);
         if (m.layout) win.setLayout(m.layout);
+        const modeOpts = {};
+        const reqMode = m.mode ?? m.target?.mode;
+        const reqPitch = m.pitch ?? m.target?.pitch;
+        const reqBearing = m.bearing ?? m.target?.bearing;
+        if (reqMode) modeOpts.mode = reqMode;
+        if (typeof reqPitch === 'number') modeOpts.pitch = reqPitch;
+        if (typeof reqBearing === 'number') modeOpts.bearing = reqBearing;
+
         if (m.action === 'open' || m.action === 'fly_to' || m.action === 'add_pin') {
           if (m.action === 'fly_to') playSfx('hud_focus');
-          win.flyTo({ ...(m.target || {}), pins: m.target?.pins });
+          win.flyTo({ ...(m.target || {}), ...modeOpts, pins: m.target?.pins ?? m.pins });
         } else if (m.action === 'zoom') {
-          win.flyTo({ zoom: m.zoom });
+          win.flyTo({ zoom: m.zoom, ...modeOpts });
         } else if (m.action === 'pins') {
-          win.flyTo({ pins: m.pins || [] });
+          win.flyTo({ pins: m.pins || [], ...modeOpts });
+        } else if (m.action === 'set_mode') {
+          const flyOpts = { ...modeOpts };
+          const explicitZoom = m.zoom ?? m.target?.zoom;
+          if (reqMode === 'globe' && typeof explicitZoom !== 'number') {
+            flyOpts.zoom = 2.3;
+          } else if (reqMode === '3d' && typeof explicitZoom !== 'number' && win.mapState && win.mapState.zoom < 4.2) {
+            flyOpts.zoom = 10.8;
+          } else if (typeof explicitZoom === 'number') {
+            flyOpts.zoom = explicitZoom;
+          }
+          win.flyTo(flyOpts);
+        } else if (Object.keys(modeOpts).length) {
+          win.flyTo(modeOpts);
         }
         notifyLayout();
         return;

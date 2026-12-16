@@ -65,7 +65,7 @@ try {
 
   // ---- sidekick.mjs wires it in: import, selection before fitContext, logged stats, summary-aware facts ----
   const side = await fsp.readFile(new URL('../sidekick.mjs', import.meta.url), 'utf8');
-  assert.match(side, /import \{ deduplicateFactsAgainstSummary, selectRelevantContext \} from '\.\/agentcore\/context\.mjs'/, 'context helpers are imported');
+  assert.match(side, /import \{[^}]*deduplicateFactsAgainstSummary[^}]*selectRelevantContext[^}]*\} from '\.\/agentcore\/context\.mjs'/, 'context helpers are imported');
   assert.match(side, /const selected = selectContextMessages\(msgs\);/, 'selection runs before the budget');
   assert.match(side, /fitContext\(selected, \{ budgetTokens: requestBudget\(\), force: o\?\.force \}\)/, 'the budget is applied to the selection');
   assert.match(side, /selectRelevantContext\(head, \{ query: latestRequestText\(msgs\), maxMessages, protectRecent \}\)/, 'the query is the newest user text, 60 messages, newest 6 protected');

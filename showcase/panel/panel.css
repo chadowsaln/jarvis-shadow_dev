@@ -325,6 +325,20 @@ html, body { height: 100%; background: transparent; font-family: "Tajawal", syst
 .ibtn[aria-pressed="true"] > .yes { max-width: 6em; opacity: 1; padding: 1px 6px; }
 .row-btns:has(> .ibtn[aria-pressed="true"]) > .ibtn:not([aria-pressed="true"]) { max-width: 0; opacity: 0; padding-inline: 0; margin-inline-start: 0; pointer-events: none; }
 
+/* Saved-memory type filter and badges (Memory > Saved memory / Skills). */
+.mem-type-filter { margin: 0 0 10px; gap: 6px; }
+.mem-type-filter .btn.sec-tab { min-height: 24px; padding: 3px 8px; font-size: 10px; }
+.mem-type { margin-inline-end: 6px; vertical-align: middle; }
+.mem-type-fact { border-color: var(--line-hi); color: var(--ink-2); }
+.mem-type-episode { border-color: #7db7ff; color: #7db7ff; }
+.mem-type-procedure { border-color: var(--accent); color: var(--accent); }
+.mem-type-preference { border-color: #d7a8ff; color: #d7a8ff; }
+.mem-type-commitment { border-color: #ffb020; color: #ffb020; }
+.skill-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.skill-head b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.item.mem.skill .text { white-space: normal; overflow: visible; }
+.skill-meta { color: var(--ink-3); }
+
 /* ---------- settings ---------- */
 .setting { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px; min-height: 32px; }
 .setting > span { min-width: 0; font-size: var(--t-body); line-height: 1.35; color: var(--ink); }

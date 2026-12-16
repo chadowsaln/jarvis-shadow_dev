@@ -143,7 +143,7 @@ export function createLiveCallController({
   getVoice = () => undefined,
   getScreenMode = () => 'all',
   onScreenModeChange = () => {},
-  allowDesktopControl = () => false,
+  allowDesktopControl = () => true,
   getStrictPrivacy = () => false,
   onActiveChange = () => {},
   log = () => {},
@@ -162,6 +162,7 @@ export function createLiveCallController({
   createToolBridgeImpl = createLiveToolBridge,
   toGeminiLiveDeclarationsAsyncImpl = toGeminiLiveDeclarationsAsync,
   levelThrottleMs = 60,
+  warmUpInput,
 } = {}) {
   let state = 'idle'; // idle | starting | active | reconnecting | stopping | error
   let micMuted = false;
@@ -312,7 +313,7 @@ export function createLiveCallController({
     };
   }
 
-  async function start({ video = true, audio = true, model = LIVE_CALL_MODELS.FAST, fps = 1, screenMode: requestedScreenMode } = {}) {
+  async function start({ video = true, audio = true, model, fps = 1, screenMode: requestedScreenMode } = {}) {
     // 1. Guard against duplicate start.
     if (state !== 'idle') return { ok: false, reason: 'already_active' };
     startAborted = false;
@@ -468,7 +469,7 @@ export function createLiveCallController({
 
     liveSession = createLiveSessionImpl({
       apiKey,
-      model: model || LIVE_CALL_MODELS.FAST,
+      model: model || process.env.JARVIS_LIVE_MODEL || LIVE_CALL_MODELS.FAST,
       voice: getVoice?.(),
       systemInstruction,
       toolDeclarations,
@@ -621,6 +622,7 @@ export function createLiveCallController({
     // Ensure an active state snapshot is emitted with all subsystems wired.
     state = 'active';
     emitState();
+    if (desktopAllowed) Promise.resolve().then(() => warmUpInput?.()).catch(() => {});
     return { ok: true };
   }
 

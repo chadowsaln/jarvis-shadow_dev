@@ -1,5 +1,6 @@
 // What the model is told about the computer it's on, and which of the hands helper's features this one has.
 // Pure, so the wording for each system is tested without running on it (test/platform.test.mjs).
+import { envValue } from './env-compat.mjs';
 
 /** The prompt's platform line. "darwin" alone left the model using PC habits on a Mac (Cmd+End, cat -A), and the
  *  same goes the other way on Windows (Cmd, ls, grep). */
@@ -30,9 +31,10 @@ export function platformLine(platform, { macVersion = '', arch = '', release = '
   return `Platform: ${platform}.`;
 }
 
-/** Linux: "x11" or "wayland". The app says which (ROAMIES_SESSION); run without it, the same signs the app reads. */
+/** Linux: "x11" or "wayland". The app says which (JARVIS_SESSION / ROAMIES_SESSION); run without it, the same signs the app reads. */
 export function linuxSession(env = process.env) {
-  if (env.ROAMIES_SESSION === 'x11' || env.ROAMIES_SESSION === 'wayland') return env.ROAMIES_SESSION;
+  const session = envValue('SESSION', env);
+  if (session === 'x11' || session === 'wayland') return session;
   return String(env.XDG_SESSION_TYPE ?? '').toLowerCase() === 'wayland' || env.WAYLAND_DISPLAY ? 'wayland' : 'x11';
 }
 

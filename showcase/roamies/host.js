@@ -17,6 +17,8 @@
   if (Roamie.voiceHud) Roamie.voiceHud.send = send;
   // Spatial HUD Workspace (spatial-hud.js): floating map & schematic controls + adaptive orb docking.
   if (Roamie.spatialHud) Roamie.spatialHud.send = send;
+  // Agent cursor overlay (agent-cursor.js): shows where JARVIS is acting; emits agent_takeover on human input.
+  if (Roamie.agentCursor) Roamie.agentCursor.send = send;
   Roamie.onOrbAnchorChange = (anchor) => getAgent()?.dock?.(anchor);
   window.__roamieClick = (x, y) => Roamie.ink?.click(x, y);
 
@@ -523,6 +525,10 @@
     }
     if (m.kind === 'spatial_hud') {
       Roamie.spatialHud?.onMessage(m);
+      return;
+    }
+    if (m.kind === 'agent_cursor') {
+      Roamie.agentCursor?.onMessage(m);
       return;
     }
     if (!getAgent()) return;

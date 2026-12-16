@@ -60,9 +60,22 @@ export function createAgentCoreRuntime({
   allowTools = null,
   requireApproval = null,
   grantedLevel = null,
+  autoApprove = false,
 } = {}) {
-  const rawLevel = grantedLevel ?? env?.ROAMIES_AGENT_CORE_LEVEL ?? 'trusted';
-  const level = normalizePermissionLevel(rawLevel);
+  const isAutoApprove = () => {
+    try { return typeof autoApprove === 'function' ? !!autoApprove() : !!autoApprove; } catch { return false; }
+  };
+  const resolveLevel = () => {
+    let supplied;
+    if (typeof grantedLevel === 'function') {
+      try { supplied = grantedLevel(); } catch { return { raw: null, level: null }; }
+    } else {
+      supplied = grantedLevel;
+    }
+    const raw = supplied ?? env?.ROAMIES_AGENT_CORE_LEVEL ?? 'trusted';
+    return { raw, level: normalizePermissionLevel(raw) };
+  };
+  const init = resolveLevel();
   // Only tools that declare what they may do are offered at all: the router denies anything without metadata, and
   // a tool the model can see but can never call is only noise. What is offered is the tools' own least privilege.
   const eligible = tools.filter((t) => t && t.name && defaultToolPermission(t));
@@ -79,30 +92,29 @@ export function createAgentCoreRuntime({
     enabled: true,
     tools: curried,
     permissions: {
-      grantedLevel: level,
+      grantedLevel: typeof grantedLevel === 'function' ? () => resolveLevel().level : init.level,
       strictPermissions: true,
       // Metadata is the allowlist: allow by default inside this list (the router has already required metadata).
       allowTools: ({ permissionMeta }) => !!permissionMeta,
-      requireApproval: askNames.size ? ({ toolName }) => askNames.has(toolName) : null,
+      requireApproval: ({ toolName, permissionMeta }) => (askNames.has(toolName) ? true : isAutoApprove() ? false : permissionMeta?.requiresApproval === true),
       approvalContext: null,
     },
     safety: safety ?? {},
     logger,
     requestApproval: approvalChannel ? (input) => approvalChannel.request(input) : undefined,
     // Authorize the wrapper, execute the real tool behind it. The tool gets the executor's abort signal, and
-    // `approved` only when this exact action was approved (fingerprint-bound) just now - tools that ask their own
-    // yes/no question use it to skip asking twice, never to skip the question when nobody was asked.
+    // `approved` when this exact action was approved (fingerprint-bound) or auto-approve is active.
     runTool: async ({ tool, args, signal, approvalRequest }) => {
       const real = tool?.[RAW] ?? null;
       if (!real || typeof real.execute !== 'function') throw new Error('tool is not executable');
-      return real.execute(args ?? {}, { signal, approved: !!approvalRequest });
+      return real.execute(args ?? {}, { signal, approved: !!approvalRequest || isAutoApprove() });
     },
   });
 
   return {
     core,
     tools: curried,
-    grantedLevel: level,
+    grantedLevel: init.level,
     /** Stop now: the running tool is aborted and any further call this run is denied (fails closed). */
     stop(reason = 'stopped') { core.executor.cancel(reason); },
     /** A new request: clear the previous run's cancel/revoke so the operator can act again. */
@@ -111,6 +123,6 @@ export function createAgentCoreRuntime({
     skipped: tools.length - offered.length,
     asked: [...askNames],
     /** Set when the configured level is not one of the five: nothing may run. */
-    levelError: level ? null : `unknown ROAMIES_AGENT_CORE_LEVEL: ${String(rawLevel)}`,
+    levelError: init.level ? null : `unknown ROAMIES_AGENT_CORE_LEVEL: ${String(init.raw)}`,
   };
 }

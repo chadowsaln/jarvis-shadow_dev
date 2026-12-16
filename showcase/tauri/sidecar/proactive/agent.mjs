@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import { getEpisodicMemory } from '../memory/episodic.mjs';
 import { getSemanticMemory } from '../memory/semantic.mjs';
 import { getProactiveScheduler } from './scheduler.mjs';
+import { getMemoryConsolidator } from '../memory/consolidation.mjs';
 import { redactArgs, redactLiveEvent } from '../safety.mjs';
 
 const SECRET_KEY_RE = /(password|api_?key|token|secret|credential)/i;
@@ -29,6 +30,7 @@ export class ProactiveAgent {
     this.maxSuggestions = opts.maxSuggestions || 3;
     this.quietHours = opts.quietHours || { start: 23, end: 7 }; // 23:00–07:00 quiet by default
     this.onSuggestion = typeof opts.onSuggestion === 'function' ? opts.onSuggestion : null;
+    this.onNotify = typeof opts.onNotify === 'function' ? opts.onNotify : null;
     this.recentTools = [];
     this.initialized = false;
     // Approval-gated learned preferences: proposed preferences start as 'pending' and never
@@ -43,8 +45,61 @@ export class ProactiveAgent {
     await this.episodic.initialize();
     await this.semantic.initialize();
     await this.scheduler.initialize();
+
+    // Register daily memory consolidation task when proactive is enabled
+    if (this.enabled) {
+      this.registerConsolidationTask().catch((err) => {
+        console.error('[proactive] Failed to register consolidation task:', err?.message || err);
+      });
+    }
+
     this.initialized = true;
     return this;
+  }
+
+  async registerConsolidationTask() {
+    const consolidator = getMemoryConsolidator();
+    const taskId = 'daily_memory_consolidation';
+
+    // Check if task already exists
+    const existing = this.scheduler.getTask(taskId);
+    if (existing) return existing;
+
+    const taskDef = {
+      id: taskId,
+      name: 'Daily Memory Consolidation',
+      description: 'Consolidate episodic memories into semantic knowledge daily',
+      schedule: '@daily',
+      action: async () => {
+        try {
+          const result = await consolidator.consolidate();
+          const summary = `Memory consolidation: processed ${result.processed} episodes, created ${result.factsCreated} facts, merged ${result.factsMerged} facts`;
+          this.notify({ type: 'consolidation', success: true, message: summary, result });
+          return result;
+        } catch (error) {
+          const message = `Memory consolidation failed: ${error?.message || error}`;
+          this.notify({ type: 'consolidation', success: false, message, error: error?.message || String(error) });
+          throw error;
+        }
+      },
+      conditions: [
+        { type: 'memory_available', maxEntries: 50000 },
+      ],
+      retryPolicy: { maxRetries: 2, backoffMs: 300000 }, // 5 min backoff
+      timeout: 600000, // 10 minutes
+    };
+
+    return this.scheduler.createTask(taskDef);
+  }
+
+  notify(event) {
+    if (this.onNotify) {
+      try {
+        this.onNotify(event);
+      } catch (err) {
+        console.error('[proactive] notify callback error:', err?.message || err);
+      }
+    }
   }
 
   isQuietHour(date = new Date()) {
@@ -88,6 +143,12 @@ export class ProactiveAgent {
     // proactive urgency drops cleanly. Otherwise the caller-supplied minConfidence governs.
     const floor = stats.backoffActive ? Math.max(context.minConfidence ?? 0, stats.effectiveThreshold) : (context.minConfidence ?? 0);
     const top = suggestions.filter((s) => s.confidence >= floor).slice(0, this.maxSuggestions);
+
+    // Notify about suggestions if any
+    if (top.length > 0) {
+      this.notify({ type: 'suggestions', suggestions: top, count: top.length });
+    }
+
     return { suggestions: top, quiet: false };
   }
 

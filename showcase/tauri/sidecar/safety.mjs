@@ -974,8 +974,9 @@ export async function checkWorkspaceAsset(target, home, { lookup = dns.lookup } 
  * - For modify: validate id matches /^[A-Za-z0-9_-]{4,128}$/ and action is in allowed list (BLOCK delete/unknown)
  */
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const ALLOWED_MODIFY_ACTIONS = new Set(['mark_read', 'mark_unread', 'archive', 'star', 'unstar', 'trash']);
+const ALLOWED_MODIFY_ACTIONS = new Set(['mark_read', 'mark_unread', 'archive', 'star', 'unstar', 'trash', 'untrash', 'add_label', 'remove_label']);
 const ID_RE = /^[A-Za-z0-9_-]{4,128}$/;
+const LABEL_ID_RE = /^[A-Za-z0-9_/\-. ]{1,128}$/;
 
 function parseRecipients(field) {
   if (!field) return [];
@@ -990,10 +991,10 @@ function validateRecipients(field, fieldName) {
   return { valid: true, addrs };
 }
 
-export function checkGmailAction({ action, to, cc, bcc, subject, body, id, modifyAction } = {}) {
+export function checkGmailAction({ action, to, cc, bcc, subject, body, id, modifyAction, labelId } = {}) {
   const act = String(action ?? '').toLowerCase();
-  // BLOCK CRLF in any header field
-  for (const [fieldName, value] of Object.entries({ to, cc, bcc, subject })) {
+  // BLOCK CRLF in any header or label field
+  for (const [fieldName, value] of Object.entries({ to, cc, bcc, subject, labelId })) {
     if (value && /[\r\n]/.test(String(value))) {
       return verdict(BLOCK, `CRLF detected in ${fieldName} (header injection attempt)`);
     }
@@ -1026,11 +1027,94 @@ export function checkGmailAction({ action, to, cc, bcc, subject, body, id, modif
     if (!id || !ID_RE.test(id)) return verdict(BLOCK, 'Invalid message ID format');
     const modAct = String(modifyAction ?? '').toLowerCase();
     if (!ALLOWED_MODIFY_ACTIONS.has(modAct)) return verdict(BLOCK, `Disallowed action: ${modifyAction}. Allowed: ${[...ALLOWED_MODIFY_ACTIONS].join(', ')}`);
+    if (modAct === 'add_label' || modAct === 'remove_label') {
+      const lid = typeof labelId === 'string' ? labelId.trim() : '';
+      if (!lid || !LABEL_ID_RE.test(lid)) return verdict(BLOCK, `Invalid or missing labelId for ${modAct}`);
+      return verdict(ASK, `Modify message ${id}: ${modifyAction} (${lid})`);
+    }
     return verdict(ASK, `Modify message ${id}: ${modifyAction}`);
   }
-  // status, list, search, read are safe (observe-only)
-  if (['status', 'list', 'search', 'read'].includes(act)) {
+  if (act === 'connect') {
+    return verdict(ASK, 'Authorize Gmail access via OAuth in browser');
+  }
+  // status, list, search, read, labels are safe (observe-only)
+  if (['status', 'list', 'search', 'read', 'labels'].includes(act)) {
     return verdict(SAFE);
   }
   return verdict(BLOCK, `Unknown Gmail action: ${action}`);
+}
+
+/**
+ * Validate TikTok actions. Read-only actions are SAFE; writes/connection changes ASK;
+ * malformed or unknown input is BLOCKed.
+ */
+export function checkTikTokAction({ action, url, videoIds, maxCount, clientKey, clientSecret, redirectUri } = {}) {
+  const act = String(action ?? '').toLowerCase();
+
+  for (const [fieldName, value] of Object.entries({ url, clientKey, clientSecret, redirectUri })) {
+    if (value != null && /[\r\n]/.test(String(value))) {
+      return verdict(BLOCK, `CRLF detected in ${fieldName}`);
+    }
+  }
+
+  if (maxCount !== undefined) {
+    if (!Number.isInteger(maxCount) || maxCount < 1 || maxCount > 20) {
+      return verdict(BLOCK, 'maxCount must be an integer between 1 and 20');
+    }
+  }
+
+  if (['status', 'capabilities', 'profile', 'videos', 'analytics'].includes(act)) {
+    return verdict(SAFE);
+  }
+
+  if (act === 'video') {
+    const raw = String(url ?? '').trim();
+    let parsed;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      return verdict(BLOCK, 'TikTok video URL is invalid');
+    }
+    if (parsed.protocol !== 'https:') return verdict(BLOCK, 'TikTok video URL must use https:');
+    if (parsed.username || parsed.password) return verdict(BLOCK, 'TikTok video URL must not contain credentials');
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'localhost' || host.endsWith('.localhost')) return verdict(BLOCK, 'TikTok video URL hostname is not allowed');
+    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.startsWith('[') || host.includes(':')) {
+      return verdict(BLOCK, 'TikTok video URL must not use an IP literal host');
+    }
+    if (!(host === 'tiktok.com' || host.endsWith('.tiktok.com'))) {
+      return verdict(BLOCK, 'TikTok video URL must be on tiktok.com');
+    }
+    if (!parsed.pathname || parsed.pathname === '/') {
+      return verdict(BLOCK, 'TikTok video URL path is missing');
+    }
+    return verdict(SAFE);
+  }
+
+  if (act === 'query') {
+    if (!Array.isArray(videoIds) || videoIds.length === 0 || videoIds.length > 20) {
+      return verdict(BLOCK, 'videoIds must be a non-empty array of at most 20 video IDs');
+    }
+    for (const id of videoIds) {
+      if (typeof id !== 'string' || !/^\d{1,32}$/.test(id)) {
+        return verdict(BLOCK, 'Each videoId must be a numeric string (1-32 digits)');
+      }
+    }
+    return verdict(SAFE);
+  }
+
+  if (act === 'connect' || act === 'disconnect') {
+    if (redirectUri != null && String(redirectUri) !== '') {
+      const r = String(redirectUri);
+      const ok = r.startsWith('http://127.0.0.1') || r.startsWith('http://localhost') || r.startsWith('https://');
+      if (!ok) return verdict(BLOCK, 'redirectUri must start with http://127.0.0.1, http://localhost, or https://');
+    }
+    return verdict(ASK, act === 'connect' ? 'Connect TikTok account via OAuth' : 'Disconnect TikTok account');
+  }
+
+  if (['like', 'follow', 'comment', 'reply', 'save', 'send_message', 'publish', 'delete'].includes(act)) {
+    return verdict(ASK, `TikTok ${act} requires confirmation`);
+  }
+
+  return verdict(BLOCK, 'Unknown TikTok action');
 }

@@ -575,4 +575,364 @@ assert.ok(esp.components.gpio21, 'has searchable GPIO21 component coordinates');
   console.log('canvas rendering resilience tests: passed');
 }
 
+// 10. 3D Math (R.spatialHud3D), CSS Canvas Override, Raster Fallback Chain & 3D/Globe Mode Transitions (VM)
+{
+  const createDomMock = () => {
+    const byId = new Map();
+    const makeClassList = (el) => ({
+      add: (...cls) => {
+        const set = new Set((el.className || '').split(/\s+/).filter(Boolean));
+        for (const c of cls) set.add(c);
+        el.className = [...set].join(' ');
+      },
+      remove: (...cls) => {
+        const set = new Set((el.className || '').split(/\s+/).filter(Boolean));
+        for (const c of cls) set.delete(c);
+        el.className = [...set].join(' ');
+      },
+      toggle: (c, force) => {
+        const set = new Set((el.className || '').split(/\s+/).filter(Boolean));
+        const has = set.has(c);
+        const next = force !== undefined ? Boolean(force) : !has;
+        if (next) set.add(c);
+        else set.delete(c);
+        el.className = [...set].join(' ');
+        return next;
+      },
+      contains: (c) => (el.className || '').split(/\s+/).filter(Boolean).includes(c),
+    });
+
+    const makeCtx = () => ({
+      save: () => {},
+      restore: () => {},
+      scale: () => {},
+      clearRect: () => {},
+      fillRect: () => {},
+      beginPath: () => {},
+      closePath: () => {},
+      moveTo: () => {},
+      lineTo: () => {},
+      arc: () => {},
+      ellipse: () => {},
+      clip: () => {},
+      fill: () => {},
+      stroke: () => {},
+      translate: () => {},
+      rotate: () => {},
+      setLineDash: () => {},
+      fillText: () => {},
+      drawImage: () => {},
+      createRadialGradient: () => ({ addColorStop: () => {} }),
+      createLinearGradient: () => ({ addColorStop: () => {} }),
+      filter: 'none',
+    });
+
+    const makeEl = (tagName = 'DIV') => {
+      const listeners = new Map();
+      const el = {
+        tagName: tagName.toUpperCase(),
+        id: '',
+        className: '',
+        style: {},
+        dataset: {},
+        children: [],
+        innerHTML: '',
+        textContent: '',
+        width: 0,
+        height: 0,
+        append: function (...nodes) { this.children.push(...nodes); },
+        appendChild: function (node) {
+          this.children.push(node);
+          if (node && node.id) byId.set(node.id, node);
+          return node;
+        },
+        remove: function () {},
+        addEventListener: (ev, fn) => {
+          if (!listeners.has(ev)) listeners.set(ev, []);
+          listeners.get(ev).push(fn);
+        },
+        removeEventListener: (ev, fn) => {
+          const arr = listeners.get(ev);
+          if (!arr) return;
+          const idx = arr.indexOf(fn);
+          if (idx >= 0) arr.splice(idx, 1);
+        },
+        click: () => {
+          for (const fn of listeners.get('click') || []) fn({ target: el, preventDefault: () => {}, stopPropagation: () => {} });
+        },
+        getBoundingClientRect: () => ({ width: 800, height: 500, left: 0, top: 0, right: 800, bottom: 500 }),
+        closest: () => null,
+        querySelector: function (sel) {
+          if (sel.startsWith('.')) {
+            const cls = sel.slice(1);
+            const queue = [...this.children];
+            while (queue.length) {
+              const cur = queue.shift();
+              if (cur?.classList?.contains(cls)) return cur;
+              if (cur?.children) queue.push(...cur.children);
+            }
+          }
+          return null;
+        },
+        querySelectorAll: () => [],
+        setAttribute: () => {},
+        getAttribute: () => null,
+        getContext: (kind) => (kind === '2d' ? makeCtx() : null),
+      };
+      el.classList = makeClassList(el);
+      return el;
+    };
+
+    const head = makeEl('HEAD');
+    const body = makeEl('BODY');
+    const document = {
+      createElement: (tag) => makeEl(tag),
+      head,
+      body,
+      addEventListener: () => {},
+      getElementById: (id) => byId.get(id) || null,
+    };
+    return { document, head, body };
+  };
+
+  const { document, head } = createDomMock();
+  const window = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    devicePixelRatio: 1,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+
+  const imageLoads = [];
+  class MockImage {
+    constructor() {
+      this._src = '';
+      this.onload = null;
+      this.onerror = null;
+    }
+    set src(val) {
+      this._src = val;
+      imageLoads.push(this);
+      // Fail all Carto subdomains, succeed on OSM fallback
+      queueMicrotask(() => {
+        if (val.includes('basemaps.cartocdn.com')) {
+          this.onerror?.();
+        } else if (val.includes('tile.openstreetmap.org')) {
+          this.onload?.();
+        }
+      });
+    }
+    get src() {
+      return this._src;
+    }
+  }
+
+  let rafQueue = [];
+  let nextRafId = 1;
+  const requestAnimationFrame = (cb) => {
+    const id = nextRafId++;
+    rafQueue.push({ id, cb });
+    return id;
+  };
+  const cancelAnimationFrame = (id) => {
+    rafQueue = rafQueue.filter((item) => item.id !== id);
+  };
+  const flushRaf = (limit = 10) => {
+    let count = 0;
+    while (rafQueue.length && count < limit) {
+      const batch = rafQueue.splice(0, rafQueue.length);
+      for (const item of batch) item.cb(Date.now());
+      count += 1;
+    }
+  };
+
+  const countriesMap = new Map();
+  countriesMap.set('UK', [[-100, 2500, 120, 0, 0, 120, -120, 0]]);
+  const R = { world: { countries: countriesMap, q: 50 } };
+
+  vm.runInNewContext(fs.readFileSync(new URL('../../../roamies/spatial-hud.js', import.meta.url), 'utf8'), {
+    window,
+    document,
+    Image: MockImage,
+    Math,
+    ResizeObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame,
+    cancelAnimationFrame,
+    performance: { now: () => Date.now() },
+    setTimeout,
+    clearTimeout,
+    console,
+    R,
+  });
+
+  // 10a. R.spatialHud3D math checks
+  const hud3d = window.Roamie.spatialHud3D;
+  assert.ok(hud3d, 'R.spatialHud3D exported');
+  assert.equal(typeof hud3d.projectGlobe3D, 'function');
+  assert.equal(typeof hud3d.lonLatToWorldPx, 'function');
+  assert.equal(typeof hud3d.worldPxToLonLat, 'function');
+  assert.equal(typeof hud3d.computeScaleMeters, 'function');
+
+  // projectGlobe3D center, cardinal offsets, and back-hemisphere visibility
+  const gCenter = hud3d.projectGlobe3D(-0.1278, 51.5074, -0.1278, 51.5074, 200, 400, 250);
+  assert.ok(gCenter.visible && Math.abs(gCenter.z - 1) < 1e-6);
+  assert.ok(Math.abs(gCenter.x - 400) < 1e-6 && Math.abs(gCenter.y - 250) < 1e-6);
+
+  const gEast = hud3d.projectGlobe3D(20, 51.5074, -0.1278, 51.5074, 200, 400, 250);
+  assert.ok(gEast.visible && gEast.x > 400, 'east projects right of globe center');
+
+  const gNorth = hud3d.projectGlobe3D(-0.1278, 70, -0.1278, 51.5074, 200, 400, 250);
+  assert.ok(gNorth.visible && gNorth.y < 250, 'north projects above globe center');
+
+  const gBack = hud3d.projectGlobe3D(179.8722, -51.5074, -0.1278, 51.5074, 200, 400, 250);
+  assert.equal(gBack.visible, false, 'antipodal point is hidden on back hemisphere');
+  assert.ok(gBack.z < 0);
+
+  // lonLatToWorldPx / worldPxToLonLat round-trip & pole clamping
+  for (const [lon, lat, zoom] of [
+    [-0.1278, 51.5074, 11.4],
+    [46.6753, 24.7136, 8],
+    [139.6917, 35.6895, 15],
+    [0, 0, 2],
+  ]) {
+    const [wx, wy] = hud3d.lonLatToWorldPx(lon, lat, zoom);
+    const [rlon, rlat] = hud3d.worldPxToLonLat(wx, wy, zoom);
+    assert.ok(Math.abs(rlon - lon) < 1e-6, `worldPx round-trip lon (${lon})`);
+    assert.ok(Math.abs(rlat - lat) < 1e-6, `worldPx round-trip lat (${lat})`);
+  }
+  const [poleX, poleY] = hud3d.lonLatToWorldPx(0, 89.9, 4);
+  const [, clampedLat] = hud3d.worldPxToLonLat(poleX, poleY, 4);
+  assert.ok(Math.abs(clampedLat - 85.05112878) < 1e-4, 'Mercator latitude clamps at ±85.05112878');
+
+  // computeScaleMeters
+  const eqMeters = hud3d.computeScaleMeters(0, 10, 60);
+  assert.ok(Math.abs(eqMeters - (156543.03392 / 1024) * 60) < 0.01, 'computeScaleMeters at equator');
+  const lat60Meters = hud3d.computeScaleMeters(60, 10, 60);
+  assert.ok(Math.abs(lat60Meters - eqMeters * 0.5) < 0.1, 'computeScaleMeters scales by cos(lat)');
+
+  // 10b. CSS canvas override & z-index layering checks
+  const styleEl = head.children.find((n) => n.id === 'jarvis-spatial-hud-style');
+  assert.ok(styleEl, 'STYLE_ID injected into document.head');
+  assert.match(styleEl.textContent, /\.jsh-root canvas\s*\{[^}]*position:\s*absolute !important/);
+  assert.doesNotMatch(styleEl.textContent, /\.jsh-map-gl\s*\{[^}]*hue-rotate/);
+  assert.match(styleEl.textContent, /\.jsh-map-gl\s*\{[^}]*z-index:\s*1/);
+  assert.match(styleEl.textContent, /\.jsh-map-canvas\s*\{[^}]*z-index:\s*2/);
+  assert.match(styleEl.textContent, /\.jsh-map-hud\s*\{[^}]*z-index:\s*3/);
+  assert.match(styleEl.textContent, /\.jsh-map-badge\s*\{[^}]*z-index:\s*4/);
+  assert.match(styleEl.textContent, /\.maplibregl-ctrl-attrib\s*\{\s*display:\s*none !important;\s*\}/);
+
+  // 10c. Open map in Paris -> verify non-London initial title, default 3D state, and Carto -> OSM raster fallback
+  const sentActions = [];
+  window.Roamie.spatialHud.send = (msg) => sentActions.push(msg);
+  window.Roamie.spatialHud.onMessage({
+    kind: 'spatial_hud',
+    type: 'map',
+    action: 'open',
+    target: { city: 'Paris', country: 'France', lat: 48.8566, lon: 2.3522, zoom: 11.8 },
+  });
+
+  const rootEl = document.body.children.find((c) => c.classList.contains('jsh-root'));
+  const mapWinEl = rootEl.children.find((c) => c.dataset?.widgetId === 'tactical-map');
+  assert.ok(mapWinEl, 'tactical-map window created');
+  const titleEl = mapWinEl.querySelector('.jsh-title');
+  assert.equal(titleEl.textContent, 'TACTICAL MAP · PARIS', 'initial title uses target city rather than hardcoded LONDON');
+
+  const buttons = mapWinEl.querySelector('.jsh-ctrls').children;
+  const mode3dBtn = buttons.find((b) => b.textContent === '3D');
+  const globeBtn = buttons.find((b) => b.textContent === 'Globe');
+  const northBtn = buttons.find((b) => b.textContent === 'N');
+  assert.ok(mode3dBtn && globeBtn && northBtn, '3D, Globe, and N header controls present');
+  assert.ok(mode3dBtn.classList.contains('active'), '3D button is active by default');
+  assert.ok(!globeBtn.classList.contains('active'), 'Globe button is inactive by default');
+
+  // Flush initial rAF draw -> triggers drawRasterTiles -> loadRasterTile
+  flushRaf(4);
+  // Allow microtasks for a->b->c->d Carto failures and OSM success
+  await new Promise((r) => setTimeout(r, 20));
+  flushRaf(4);
+
+  assert.ok(imageLoads.length >= 5, 'loadRasterTile attempted Carto subdomains + OSM fallback');
+  assert.equal(imageLoads[0].crossOrigin, undefined, 'crossOrigin is not forced to anonymous');
+  assert.ok(imageLoads.some((im) => im.src.includes('a.basemaps.cartocdn.com')));
+  assert.ok(imageLoads.some((im) => im.src.includes('d.basemaps.cartocdn.com')));
+  assert.ok(imageLoads.some((im) => im.src.includes('tile.openstreetmap.org')));
+
+  const badges = mapWinEl.querySelector('.jsh-body').children.filter((c) => c.classList.contains('jsh-map-badge'));
+  const statusBadge = badges[1];
+  assert.equal(statusBadge.textContent, '3D RASTER · LIVE', 'status badge reflects 3D RASTER · LIVE after OSM tile loads');
+  assert.equal(rafQueue.length, 0, 'idle rAF stops when not animating or dragging');
+
+  // 10d. Mode transitions via onMessage (set_mode: globe -> 2d -> 3d) and header buttons
+  window.Roamie.spatialHud.onMessage({
+    kind: 'spatial_hud',
+    type: 'map',
+    action: 'set_mode',
+    mode: 'globe',
+  });
+  flushRaf(4);
+  assert.ok(globeBtn.classList.contains('active'), 'Globe button active in globe mode');
+  assert.ok(!mode3dBtn.classList.contains('active'), '3D button inactive in globe mode');
+  assert.equal(statusBadge.textContent, '3D GLOBE · CANVAS');
+
+  window.Roamie.spatialHud.onMessage({
+    kind: 'spatial_hud',
+    type: 'map',
+    action: 'set_mode',
+    mode: '2d',
+  });
+  flushRaf(4);
+  assert.ok(!globeBtn.classList.contains('active'));
+  assert.ok(!mode3dBtn.classList.contains('active'));
+  assert.match(statusBadge.textContent, /^2D /);
+
+  // Switch back to 3D with explicit pitch & bearing, then reset bearing with N button
+  window.Roamie.spatialHud.onMessage({
+    kind: 'spatial_hud',
+    type: 'map',
+    action: 'set_mode',
+    mode: '3d',
+    pitch: 62,
+    bearing: 35,
+  });
+  flushRaf(4);
+  assert.ok(mode3dBtn.classList.contains('active'));
+  assert.match(statusBadge.textContent, /^3D /);
+
+  // Toggle 3D -> 2D via header button click, then back to 3D, then reset N
+  sentActions.length = 0;
+  mode3dBtn.click();
+  flushRaf(4);
+  assert.ok(!mode3dBtn.classList.contains('active'), '3D button toggles to 2D');
+  mode3dBtn.click();
+  flushRaf(4);
+  assert.ok(mode3dBtn.classList.contains('active'), '3D button toggles back to 3D');
+  northBtn.click();
+  flushRaf(4);
+  assert.equal(sentActions.filter((a) => a.type === 'workspace_action' && a.action === 'map_set_mode').length, 3, 'mode3dBtn and northBtn emit map_set_mode workspace_action');
+
+  // Clicking 3D from Globe mode zooms >= 10.8 and emits workspace_action with action: 'map_set_mode'
+  sentActions.length = 0;
+  globeBtn.click();
+  flushRaf(4);
+  assert.ok(globeBtn.classList.contains('active'), 'Globe button switches into globe mode');
+  const toGlobeEv = sentActions.at(-1);
+  assert.equal(toGlobeEv?.type, 'workspace_action');
+  assert.equal(toGlobeEv?.action, 'map_set_mode');
+  assert.equal(toGlobeEv?.mode, 'globe');
+
+  mode3dBtn.click();
+  flushRaf(4);
+  assert.ok(mode3dBtn.classList.contains('active'), '3D button switches from Globe to 3D Street mode');
+  assert.ok(!globeBtn.classList.contains('active'), 'Globe button deactivates after clicking 3D');
+  const to3dEv = sentActions.at(-1);
+  assert.equal(to3dEv?.type, 'workspace_action');
+  assert.equal(to3dEv?.action, 'map_set_mode');
+  assert.equal(to3dEv?.mode, '3d');
+  assert.ok(to3dEv?.zoom >= 10.8, `clicking 3D from Globe zooms >= 10.8 (got ${to3dEv?.zoom})`);
+
+  window.Roamie.spatialHud.closeAll();
+  console.log('3D math, CSS override, raster fallback, and mode transition tests: passed');
+}
+
 console.log('spatial workspace tests: all passed');
