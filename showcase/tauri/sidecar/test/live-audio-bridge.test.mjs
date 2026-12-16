@@ -158,6 +158,8 @@ const settle = () => new Promise((r) => setTimeout(r, 10));
   assert.equal(m0.bargeInMs, 240);
   assert.equal(m0.bargeThreshold, 0.62);
   assert.equal(m0.echoTailMs, 350);
+  assert.equal(m0.echoGuard, 'auto');
+  assert.equal(m0.interruptedWhileSpeaking, 0);
 
   // Model starts speaking
   const loudPcm = Buffer.alloc(64);
@@ -264,6 +266,7 @@ const settle = () => new Promise((r) => setTimeout(r, 10));
   assert.equal(m.selfInterruptSuppressed, 0);
   assert.equal(m.realBargeInCount, 0);
   assert.equal(m.totalFramesWhileSpeaking, 0);
+  assert.equal(m.interruptedWhileSpeaking, 0);
 
   bridge.stop();
   assert.equal(bridge.modelSpeaking, false);
@@ -306,6 +309,175 @@ const settle = () => new Promise((r) => setTimeout(r, 10));
   assert.equal(m.bargeInMs, 160, 'headset bargeInMs');
   assert.equal(m.bargeThreshold, 0.58, 'headset bargeThreshold');
   assert.equal(m.echoTailMs, 200, 'headset echoTailMs');
+}
+
+// 7. echoGuard="strict" mode: suppresses ALL mic chunks while modelSpeaking || inTail
+{
+  let now = 1000;
+  let scheduled = [];
+  const pushedAudio = [];
+  const session = { pushAudio: (pcm) => pushedAudio.push(pcm) };
+  const player = { write: () => {}, flush: () => {} };
+  const screenStream = { forceFrame: () => {} };
+
+  const bridge = createLiveAudioBridge({
+    session,
+    player,
+    screenStream,
+    echoGuard: 'strict',
+    detectAecResult: { aec: 'none', safeFullDuplex: false, warning: 'Use headphones' },
+    now: () => now,
+    setTimeoutImpl: (fn, ms) => { const entry = { fn, at: now + ms, cleared: false }; scheduled.push(entry); return entry; },
+    clearTimeoutImpl: (e) => { if (e) e.cleared = true; },
+  });
+
+  const loudPcm = Buffer.alloc(64);
+  for (let i = 0; i < 32; i++) loudPcm.writeInt16LE(12000, i * 2);
+  bridge.handleModelAudio(loudPcm);
+  assert.equal(bridge.modelSpeaking, true);
+
+  // Even very loud mic input should be suppressed in strict mode
+  bridge.handleMicChunk({ pcm: 'loud-echo', level: 0.95 });
+  assert.equal(pushedAudio.length, 0, 'strict mode suppresses loud echo');
+
+  // Quiet mic input also suppressed
+  bridge.handleMicChunk({ pcm: 'quiet-echo', level: 0.10 });
+  assert.equal(pushedAudio.length, 0, 'strict mode suppresses quiet echo');
+
+  // Check metrics
+  let m = bridge.getMetrics();
+  assert.equal(m.selfInterruptSuppressed, 2, 'strict mode counts all suppressed frames');
+  assert.equal(m.echoGuard, 'strict');
+
+  // After handleInterrupted, mic should pass through again
+  bridge.handleInterrupted();
+  m = bridge.getMetrics();
+  assert.ok(m.interruptedWhileSpeaking >= 1, 'interruptedWhileSpeaking incremented');
+
+  pushedAudio.length = 0;
+  bridge.handleMicChunk({ pcm: 'real-speech', level: 0.70 });
+  assert.deepEqual(pushedAudio, ['real-speech'], 'mic passes through after handleInterrupted');
+
+  bridge.stop();
+}
+
+// 8. echoGuard="auto" with sustained speaker echo at 0.65-0.75 RMS for 300ms+ (must be suppressed)
+{
+  let now = 1000;
+  let scheduled = [];
+  const pushedAudio = [];
+  const session = { pushAudio: (pcm) => pushedAudio.push(pcm) };
+  const player = { write: () => {}, flush: () => {} };
+  const screenStream = { forceFrame: () => {} };
+
+  const bridge = createLiveAudioBridge({
+    session,
+    player,
+    screenStream,
+    echoGuard: 'auto',
+    detectAecResult: { aec: 'none', safeFullDuplex: false, warning: 'Use headphones' },
+    now: () => now,
+    setTimeoutImpl: (fn, ms) => { const entry = { fn, at: now + ms, cleared: false }; scheduled.push(entry); return entry; },
+    clearTimeoutImpl: (e) => { if (e) e.cleared = true; },
+  });
+
+  // Send ~400ms of LOUD model audio so modelEnergy builds up enough to raise adaptive threshold above 0.70
+  // 400ms at 24kHz = 400 * 48 = 19200 bytes
+  // Use amplitude 28000 (RMS ~0.85) so attackAlpha=0.35 gives modelEnergy ~0.30, threshold ~0.70
+  const loudPcm = Buffer.alloc(19200);
+  for (let i = 0; i < 9600; i++) loudPcm.writeInt16LE(28000, i * 2);
+  bridge.handleModelAudio(loudPcm);
+  assert.equal(bridge.modelSpeaking, true);
+
+  // Simulate sustained speaker echo at 0.70 RMS for ~300ms (8 chunks @ 40ms = 320ms)
+  // This should NOT barge in because adaptive threshold will be raised by modelEnergy
+  for (let i = 0; i < 8; i++) {
+    now += 40;
+    bridge.handleMicChunk({ pcm: `echo-${i}`, level: 0.70 });
+    assert.equal(pushedAudio.length, 0, `echo chunk ${i} at 0.70 RMS must be suppressed by adaptive threshold`);
+  }
+
+  let m = bridge.getMetrics();
+  assert.equal(m.selfInterruptSuppressed, 8, 'all 8 echo chunks suppressed');
+  assert.equal(m.realBargeInCount, 0, 'no real barge-in yet');
+  assert.ok(m.modelEnergy > 0, 'modelEnergy should be tracked');
+
+  // Now simulate real loud barge-in (close-mic human speech at 0.90 RMS sustained)
+  // This should overcome the adaptive threshold and barge in after bargeInMs (240ms = 6 chunks)
+  for (let i = 0; i < 8; i++) {
+    now += 40;
+    bridge.handleMicChunk({ pcm: `barge-${i}`, level: 0.90 });
+  }
+  // Barge-in occurs at chunk 5 (6th chunk, 240ms) because bargeInMs=240
+  assert.deepEqual(pushedAudio, ['barge-5', 'barge-6', 'barge-7'], 'real loud barge-in overcomes adaptive threshold after bargeInMs');
+  m = bridge.getMetrics();
+  assert.ok(m.realBargeInCount >= 1, 'real barge-in counted');
+
+  bridge.stop();
+}
+
+// 9. pipewire/headset fast full-duplex <=300ms still works (echo guard disabled for those modes)
+{
+  let now = 1000;
+  const pushedAudio = [];
+  const session = { pushAudio: (pcm) => pushedAudio.push(pcm) };
+  const player = { write: () => {}, flush: () => {} };
+  const screenStream = { forceFrame: () => {} };
+
+  // Test pipewire mode
+  const bridgePw = createLiveAudioBridge({
+    session,
+    player,
+    screenStream,
+    echoGuard: 'auto',
+    detectAecResult: { aec: 'pipewire', safeFullDuplex: true, warning: null },
+    now: () => now,
+    setTimeoutImpl: (fn, ms) => ({ fn, at: now + ms, cleared: false }),
+    clearTimeoutImpl: (e) => { if (e) e.cleared = true; },
+  });
+
+  const loudPcm = Buffer.alloc(64);
+  for (let i = 0; i < 32; i++) loudPcm.writeInt16LE(12000, i * 2);
+  bridgePw.handleModelAudio(loudPcm);
+  bridgePw.handleMicChunk({ pcm: 'soft-speech-pw', level: 0.22 });
+  assert.deepEqual(pushedAudio, ['soft-speech-pw'], 'pipewire full-duplex forwards soft speech');
+  let m = bridgePw.getMetrics();
+  assert.equal(m.aecMode, 'pipewire');
+  assert.equal(m.safeFullDuplex, true);
+
+  // Test headset mode
+  pushedAudio.length = 0;
+  const bridgeHs = createLiveAudioBridge({
+    session,
+    player,
+    screenStream,
+    echoGuard: 'auto',
+    detectAecResult: { aec: 'headset', safeFullDuplex: true, warning: null },
+    now: () => now,
+    setTimeoutImpl: (fn, ms) => ({ fn, at: now + ms, cleared: false }),
+    clearTimeoutImpl: (e) => { if (e) e.cleared = true; },
+  });
+
+  bridgeHs.handleModelAudio(loudPcm);
+  bridgeHs.handleMicChunk({ pcm: 'soft-speech-hs', level: 0.22 });
+  assert.deepEqual(pushedAudio, ['soft-speech-hs'], 'headset full-duplex forwards soft speech');
+  m = bridgeHs.getMetrics();
+  assert.equal(m.aecMode, 'headset');
+  assert.equal(m.safeFullDuplex, true);
+
+  bridgePw.stop();
+  bridgeHs.stop();
+}
+
+// 10. selectPreferredInputSource integration: verify it's called and logged
+{
+  const lines = `42\techo-cancel-source\tPipeWire\ts16le 1ch 48000Hz\tRUNNING
+10\talsa_input.pci-0000_00_1f.3.analog-stereo.monitor\tPipeWire\tRUNNING`;
+  const picked = selectPreferredInputSource(lines);
+  assert.ok(picked, 'should pick echo-cancel source');
+  assert.equal(picked.isEchoCancel, true);
+  assert.equal(picked.name, 'echo-cancel-source');
+  assert.equal(picked.index, '42');
 }
 
 console.log('live-audio-bridge tests: all passed');

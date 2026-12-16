@@ -197,6 +197,21 @@ WEP/WPA1، Evil Twin (نفس SSID بـ BSSID مختلفة)، والإشارة ا
   (قائمة الأدوات المراجَعة تضم `security_harden_plan`) ناجحة داخل `npm test`.
 - التعديلات الحالية (10 و11 ديسمبر) غير مُودَعة في git.
 
+## تحديث 16 ديسمبر 2026
+
+**الإصلاحات التي تم التحقق منها اليوم:**
+1. **Web search signal ctx** — `sidecar/tools.mjs`: تمرير `ctx` و `signal` في `wrap()` للأدوات `web_search` و `web_fetch` و `web_fetch.outline` و `web_fetch.follow`؛ اختبار `test/web-tools.test.mjs` (11 اختبارًا) ناجح.
+2. **Tactical Map 3-tier + draw.mjs checkDraw** — `showcase/roamies/spatial-hud.js`: ثلاث طبقات (MapLibre GL + Carto/OSM، Canvas Raster، Offline Vector) مع pan/zoom تفاعلي؛ `draw.mjs`: حماية `marks` المفقود و`labels`؛ اختبارات `test/spatial-workspace.test.mjs` و `test/draw.test.mjs` ناجحة.
+3. **Live Call AEC + PipeWire** — `sidecar/live/audio-bridge.mjs`: تتبع `modelEnergy`، حارس صدى `echoGuard` (strict/auto/off)، مقياس `interruptedWhileSpeaking`؛ `sidecar/live/index.mjs`: توصيل `selectPreferredInputSource` و `detectLinuxAec` وتكوين `echoGuard` من متغير البيئة؛ اختبار `test/live-audio-bridge.test.mjs` (8 كتل اختبار جديدة) ناجح.
+4. **Platform Capabilities Skill + Memory** — `sidecar/platform-guide.mjs` (جديد): مهارة تصريحية `jarvis-platform-capabilities` مع محفزات عربية/إنجليزية، ذاكرة `procedure` نوع `memoryType` بذرة لا تتكرر؛ `sidecar/sidekick.mjs`: استدعاء `seedPlatformCapabilities()` عند البدء؛ اختبار `test/platform-guide.test.mjs` (17 اختبارًا معزولًا) و `test/skills-proactive.test.mjs` و `test/memory-v2.test.mjs` و `test/prompt.test.mjs` و `test/about.test.mjs` ناجحة.
+5. **Security new-listener Noise Fix** — `sidecar/security/guardian.mjs`: دالة `isNoisyListener()` تستثني منافذ mDNS (224.0.0.251:5353، ff02::fb:5353)، منافذ معروفة (22/80/443/5353/5355/1900)، نطاق KDE Connect (1714–1764)، ومنافذ مؤقتة (32768–60999) ما لم تكن في `SUSPICIOUS_OUTBOUND_PORTS`؛ `listenerKey()` يزيل `,fd=N` وعدادات الطابور؛ `runAudit()` يفلتر المستمعين الضجيجين، يتتبع `seenListeners` و `seenFindingIds` من الأساس، ويبلغ الانتقالات الجديدة مرة واحدة فقط؛ اختبار `test/security-guardian.test.mjs` يتحقق من أسطر تشخيص 15 ديسمبر (brave mDNS، brave UDP 54599، opencode-cli 49374) = صفر إنذارات، ومفتاح يطابق عبر fd متغير، ومستمع حقيقي غير متوقع (4444) ينبه مرة واحدة في الاستطلاع 2 ولا يتكرر في 3/4.
+6. **Overlay refreshHitRects + starts_interaction** — `showcase/roamies/host.js`: استدعاء `refreshHitRects()` فوري بعد `openAsk(m)` وبعد `Roamie.ink?.reminders(m)`، مع `setTimeout(refreshHitRects, 400)` على `list` لتحديث hit-rects على XWayland عند الفتح وبعد التween؛ `src-tauri/src/main.rs`: إضافة `"spatial_hud"` إلى `starts_interaction`.
+
+**فحوصات الأجهزة المتبقية (Hardware checks):**
+- `--list` تشغيل سطح المكتب: التحقق من ظهور نافذة القائمة على Wayland/X11.
+- مكالمة AEC حقيقية بمكبر صوت: اختبار 2–3 دقائق حوار متبادل، قياس تقطّع `interruptedWhileSpeaking`، ضبط `echoTailMs` إن لزم.
+- تحقّق بصري Hybrid: الشخصية تظهر بلا وميض على KDE/Wayland في الوضع العادي وEco Mode.
+
 ## ترتيب العمل المقترح
 
 1. تحقّق بصري من Hybrid على KDE/Wayland (بند 3أ).

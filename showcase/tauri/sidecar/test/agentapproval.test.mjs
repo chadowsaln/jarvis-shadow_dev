@@ -372,16 +372,20 @@ const press = (request, decision, now = Date.now()) => answerFor(request, decisi
   // Batch 9.1: Respan authenticated reading via local bridge shares visible page content only with explicit consent (observe + approval).
   // Batch 10: persistent memory - list/search observe, save/update/delete trusted with approval.
   // Batch 11: Exa search integration - optional observe-level web search/retrieval (no approval, no site actions).
+  // Batch 12: Gmail integration - observe for read/list/search/status, trusted for draft/modify (approval), sensitive for send (approval).
   // Linux may also expose native computer-control tools (observe/approval-gated) depending on capabilities; include actual reviewed set.
   const apps = process.platform === 'linux';
   const readOnlyBrowser = ['browser_discover', 'browser_navigate', 'browser_open', 'browser_read_page', 'browser_respan_bridge_status', 'exa_find_similar', 'exa_get_contents', 'exa_search', 'exa_search_status'];
   const readOnlyApps = apps ? ['find_app', 'list_apps', 'running_apps', 'system_status'] : [];
   const readOnlyMemory = ['memory_list', 'memory_search', 'memory_semantic_search'];
+  const readOnlyGmail = ['gmail_status', 'gmail_list', 'gmail_search', 'gmail_read'];
   const mutatingApps = apps ? ['launch_app'] : [];
   const mutatingMemory = ['memory_delete', 'memory_save', 'memory_update', 'skill_save'];
+  const trustedGmail = ['gmail_draft', 'gmail_modify'];
+  const sensitiveGmail = ['gmail_send'];
   // Exa research spends money per run, so it is observe-level but asks before every run.
   const observeAsk = [...(apps ? ['screen_capture', 'screen_ocr'] : []), 'browser_read_respan_authenticated', 'exa_research'];
-  const readOnly = [...readOnlyFile, ...readOnlyApps, ...readOnlyBrowser, ...readOnlyMemory], mutating = [...mutatingFile, ...mutatingApps, ...mutatingMemory];
+  const readOnly = [...readOnlyFile, ...readOnlyApps, ...readOnlyBrowser, ...readOnlyMemory, ...readOnlyGmail], mutating = [...mutatingFile, ...mutatingApps, ...mutatingMemory];
   // Batch 1: the reviewed set is the whole tool list. Every tool here declares its level, so nothing is dropped -
   // a tool the chat can see must be one the executor can authorise, and a missing line here is a regression.
   // security_harden_plan only reads and writes a plan: observe-level, no approval, like the other audits.
@@ -405,13 +409,21 @@ const press = (request, decision, now = Date.now()) => answerFor(request, decisi
   const observeAgents = ['agent_status'];
   const trustedAgents = ['agent_cancel'];
   const sensitiveAgents = ['agent_start'];
-  const expected = [...desktop, ...memoryWrites, ...shell, ...nativeHands, ...linuxNative, ...readOnly, ...observeAsk, ...mutating, ...readOnlyDesktop, ...trustedDesktop, ...assistDesktop, ...sensitiveDesktop, ...desktopControl, ...browserControl, ...observeAgents, ...trustedAgents, ...sensitiveAgents].sort();
+  const expected = [...desktop, ...memoryWrites, ...shell, ...nativeHands, ...linuxNative, ...readOnly, ...observeAsk, ...mutating, ...readOnlyDesktop, ...trustedDesktop, ...assistDesktop, ...sensitiveDesktop, ...desktopControl, ...browserControl, ...observeAgents, ...trustedAgents, ...sensitiveAgents, ...trustedGmail, ...sensitiveGmail].sort();
   assert.deepEqual(names, expected, 'every tool is offered, and only the reviewed ones');
   // V2.5 agent tools: exact permission level and requiresApproval for each.
   const agentPerm = (n) => defaultToolPermission(rt.tools.find((t) => t.name === n));
   assert.deepEqual([agentPerm('agent_status').level, agentPerm('agent_status').requiresApproval], ['observe', false], 'agent_status is observe, no approval');
   assert.deepEqual([agentPerm('agent_cancel').level, agentPerm('agent_cancel').requiresApproval], ['trusted', false], 'agent_cancel is trusted, no approval');
   assert.deepEqual([agentPerm('agent_start').level, agentPerm('agent_start').requiresApproval], ['sensitive', true], 'agent_start is sensitive, requires approval');
+  // V2.6 Gmail tools: exact permission level and requiresApproval for each.
+  assert.deepEqual([agentPerm('gmail_status').level, agentPerm('gmail_status').requiresApproval], ['observe', false], 'gmail_status is observe, no approval');
+  assert.deepEqual([agentPerm('gmail_list').level, agentPerm('gmail_list').requiresApproval], ['observe', false], 'gmail_list is observe, no approval');
+  assert.deepEqual([agentPerm('gmail_search').level, agentPerm('gmail_search').requiresApproval], ['observe', false], 'gmail_search is observe, no approval');
+  assert.deepEqual([agentPerm('gmail_read').level, agentPerm('gmail_read').requiresApproval], ['observe', false], 'gmail_read is observe, no approval');
+  assert.deepEqual([agentPerm('gmail_draft').level, agentPerm('gmail_draft').requiresApproval], ['trusted', true], 'gmail_draft is trusted, requires approval');
+  assert.deepEqual([agentPerm('gmail_modify').level, agentPerm('gmail_modify').requiresApproval], ['trusted', true], 'gmail_modify is trusted, requires approval');
+  assert.deepEqual([agentPerm('gmail_send').level, agentPerm('gmail_send').requiresApproval], ['sensitive', true], 'gmail_send is sensitive, requires approval');
   // The desktop operator's own verbs are reachable at the default grant (trusted).
   for (const n of ['open', 'take_screenshot', 'draw', 'read_file']) {
     const t = rt.tools.find((x) => x.name === n);

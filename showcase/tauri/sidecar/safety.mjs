@@ -962,3 +962,75 @@ export async function checkWorkspaceAsset(target, home, { lookup = dns.lookup } 
   }
   return { ...verdict(SAFE), kind: 'file', path: fileVerdict.path };
 }
+
+/**
+ * Validate Gmail actions (send, draft, modify) for safety.
+ * - BLOCK any \r or \n in to/cc/bcc/subject (header injection)
+ * - For send/draft: require valid email syntax on every recipient
+ * - to required for send, max 20 total recipients across to/cc/bcc
+ * - non-empty subject for send
+ * - Returns ASK for send (mentioning recipient count + subject), ASK for draft/modify
+ * - Returns SAFE for status/list/search/read
+ * - For modify: validate id matches /^[A-Za-z0-9_-]{4,128}$/ and action is in allowed list (BLOCK delete/unknown)
+ */
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const ALLOWED_MODIFY_ACTIONS = new Set(['mark_read', 'mark_unread', 'archive', 'star', 'unstar', 'trash']);
+const ID_RE = /^[A-Za-z0-9_-]{4,128}$/;
+
+function parseRecipients(field) {
+  if (!field) return [];
+  return String(field).split(',').map((s) => s.trim()).filter(Boolean);
+}
+
+function validateRecipients(field, fieldName) {
+  const addrs = parseRecipients(field);
+  for (const addr of addrs) {
+    if (!EMAIL_RE.test(addr)) return { valid: false, reason: `Invalid email in ${fieldName}: ${addr}` };
+  }
+  return { valid: true, addrs };
+}
+
+export function checkGmailAction({ action, to, cc, bcc, subject, body, id, modifyAction } = {}) {
+  const act = String(action ?? '').toLowerCase();
+  // BLOCK CRLF in any header field
+  for (const [fieldName, value] of Object.entries({ to, cc, bcc, subject })) {
+    if (value && /[\r\n]/.test(String(value))) {
+      return verdict(BLOCK, `CRLF detected in ${fieldName} (header injection attempt)`);
+    }
+  }
+  if (act === 'send') {
+    const toCheck = validateRecipients(to, 'to');
+    if (!toCheck.valid) return verdict(BLOCK, toCheck.reason);
+    if (toCheck.addrs.length === 0) return verdict(BLOCK, 'Send requires at least one recipient in "to"');
+    const ccCheck = validateRecipients(cc, 'cc');
+    if (!ccCheck.valid) return verdict(BLOCK, ccCheck.reason);
+    const bccCheck = validateRecipients(bcc, 'bcc');
+    if (!bccCheck.valid) return verdict(BLOCK, bccCheck.reason);
+    const total = toCheck.addrs.length + ccCheck.addrs.length + bccCheck.addrs.length;
+    if (total > 20) return verdict(BLOCK, `Too many recipients (max 20): ${total}`);
+    if (!subject || !String(subject).trim()) return verdict(BLOCK, 'Send requires a non-empty subject');
+    return verdict(ASK, `Send email to ${total} recipient${total === 1 ? '' : 's'} (to: ${toCheck.addrs.join(', ')}${ccCheck.addrs.length ? `, cc: ${ccCheck.addrs.join(', ')}` : ''}${bccCheck.addrs.length ? `, bcc: ${bccCheck.addrs.join(', ')}` : ''}) — Subject: "${String(subject).slice(0, 80)}${subject.length > 80 ? '…' : ''}"`);
+  }
+  if (act === 'draft') {
+    const toCheck = validateRecipients(to, 'to');
+    if (!toCheck.valid) return verdict(BLOCK, toCheck.reason);
+    const ccCheck = validateRecipients(cc, 'cc');
+    if (!ccCheck.valid) return verdict(BLOCK, ccCheck.reason);
+    const bccCheck = validateRecipients(bcc, 'bcc');
+    if (!bccCheck.valid) return verdict(BLOCK, bccCheck.reason);
+    const total = toCheck.addrs.length + ccCheck.addrs.length + bccCheck.addrs.length;
+    if (total > 20) return verdict(BLOCK, `Too many recipients (max 20): ${total}`);
+    return verdict(ASK, `Create draft${to ? ` to ${toCheck.addrs.join(', ')}` : ''}${cc ? `, cc: ${ccCheck.addrs.join(', ')}` : ''}${bcc ? `, bcc: ${bccCheck.addrs.join(', ')}` : ''}${subject ? ` — Subject: "${String(subject).slice(0, 80)}"` : ''}`);
+  }
+  if (act === 'modify') {
+    if (!id || !ID_RE.test(id)) return verdict(BLOCK, 'Invalid message ID format');
+    const modAct = String(modifyAction ?? '').toLowerCase();
+    if (!ALLOWED_MODIFY_ACTIONS.has(modAct)) return verdict(BLOCK, `Disallowed action: ${modifyAction}. Allowed: ${[...ALLOWED_MODIFY_ACTIONS].join(', ')}`);
+    return verdict(ASK, `Modify message ${id}: ${modifyAction}`);
+  }
+  // status, list, search, read are safe (observe-only)
+  if (['status', 'list', 'search', 'read'].includes(act)) {
+    return verdict(SAFE);
+  }
+  return verdict(BLOCK, `Unknown Gmail action: ${action}`);
+}

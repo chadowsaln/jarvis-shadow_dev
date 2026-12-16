@@ -79,6 +79,16 @@ function applyAecTuning(aecMode, explicitOverrides = {}) {
   };
 }
 
+/**
+ * Smooth decay helper for model energy tracking.
+ * Returns the decayed value given current value, elapsed ms, and half-life.
+ */
+function decayEnergy(current, elapsedMs, halfLifeMs) {
+  if (current <= 0) return 0;
+  const factor = Math.pow(0.5, elapsedMs / halfLifeMs);
+  return current * factor;
+}
+
 export function createLiveAudioBridge({
   session,
   player,
@@ -120,10 +130,49 @@ export function createLiveAudioBridge({
   let lastMicAt = 0;
   let echoSkipped = 0;
 
+  // Model energy tracking: smoothed/peak outgoing model audio level
+  let modelEnergy = 0;          // current smoothed energy (0..1)
+  let modelEnergyPeak = 0;      // peak during current turn
+  let lastModelEnergyAt = 0;    // timestamp of last modelEnergy update
+  const MODEL_ENERGY_HALF_LIFE_MS = 180; // decay half-life for smooth tracking
+
   // Metrics
   let selfInterruptSuppressed = 0;
   let realBargeInCount = 0;
   let totalFramesWhileSpeaking = 0;
+  let interruptedWhileSpeaking = 0; // count of handleInterrupted while modelSpeaking || inTail
+
+  function updateModelEnergy(rms, t) {
+    if (lastModelEnergyAt > 0) {
+      const elapsed = t - lastModelEnergyAt;
+      modelEnergy = decayEnergy(modelEnergy, elapsed, MODEL_ENERGY_HALF_LIFE_MS);
+    }
+    // Smooth towards new RMS with attack faster than decay
+    const attackAlpha = 0.35;
+    modelEnergy = modelEnergy + attackAlpha * (rms - modelEnergy);
+    if (modelEnergy > modelEnergyPeak) modelEnergyPeak = modelEnergy;
+    lastModelEnergyAt = t;
+  }
+
+  function decayModelEnergyIfNeeded(t) {
+    // Don't decay model energy while model audio is still playing out of speakers
+    // (playbackEndAt tracks when the last chunk of model audio finishes playing)
+    if (t < playbackEndAt) return;
+    if (modelEnergy > 0 && lastModelEnergyAt > 0) {
+      const elapsed = t - lastModelEnergyAt;
+      if (elapsed > 0) {
+        modelEnergy = decayEnergy(modelEnergy, elapsed, MODEL_ENERGY_HALF_LIFE_MS);
+        lastModelEnergyAt = t;
+      }
+    }
+  }
+
+  function getAdaptiveBargeThreshold() {
+    // Raise effective threshold proportionally to recent model energy
+    // At modelEnergy=0.0 -> base threshold; at modelEnergy=0.8 -> threshold + 0.18
+    const energyBoost = Math.min(0.22, modelEnergy * 0.28);
+    return Math.min(0.85, bargeThreshold + energyBoost);
+  }
 
   function handleMicChunk({ pcm, level }) {
     onLevel({ source: 'mic', level });
@@ -151,9 +200,29 @@ export function createLiveAudioBridge({
     // the user off; without the run a single echo spike cut the model's own voice instead.
     if (aec === 'none' && echoGuard !== 'off') {
       const inTail = t < playbackEndAt + echoTailMs;
-      if (modelSpeaking || inTail) {
+      const isActive = modelSpeaking || inTail;
+
+      if (isActive) {
         totalFramesWhileSpeaking++;
-        if (level < bargeThreshold) {
+        // Always decay model energy when not receiving new model audio
+        decayModelEnergyIfNeeded(t);
+
+        // STRICT MODE: suppress ALL mic chunks while model is active (speaking or in echo tail)
+        if (echoGuard === 'strict') {
+          if (level < 0.05) {
+            // Very quiet - just count as suppressed
+            selfInterruptSuppressed++;
+          } else {
+            // Above noise floor - this is echo, suppress and count
+            selfInterruptSuppressed++;
+          }
+          return;
+        }
+
+        // AUTO MODE (default for aec===none): adaptive threshold based on modelEnergy
+        const adaptiveThreshold = getAdaptiveBargeThreshold();
+
+        if (level < adaptiveThreshold) {
           loudRunMs = 0;
           echoSkipped++;
           selfInterruptSuppressed++;
@@ -165,7 +234,7 @@ export function createLiveAudioBridge({
           return;
         }
         if (echoSkipped > 0) {
-          log('live_barge_in', { afterMs: Math.round(loudRunMs), echoSkipped });
+          log('live_barge_in', { afterMs: Math.round(loudRunMs), echoSkipped, adaptiveThreshold: Number(adaptiveThreshold.toFixed(3)), modelEnergy: Number(modelEnergy.toFixed(3)) });
           echoSkipped = 0;
         }
         realBargeInCount++;
@@ -195,11 +264,25 @@ export function createLiveAudioBridge({
       sum += v * v;
     }
     const rms = samples ? Math.sqrt(sum / samples) : 0;
+    updateModelEnergy(rms, t);
     onLevel({ source: 'model', level: rms });
     player?.write?.(pcmBuf);
   }
 
   function handleInterrupted() {
+    const t = now();
+    const inTail = t < playbackEndAt + echoTailMs;
+    if (modelSpeaking || inTail) {
+      interruptedWhileSpeaking++;
+      log('live_interrupted_while_speaking', {
+        modelSpeaking,
+        inTail,
+        modelEnergy: Number(modelEnergy.toFixed(3)),
+        modelEnergyPeak: Number(modelEnergyPeak.toFixed(3)),
+        totalFramesWhileSpeaking,
+        interruptedWhileSpeaking,
+      });
+    }
     modelSpeaking = false;
     playbackEndAt = 0;
     loudRunMs = 0;
@@ -224,6 +307,9 @@ export function createLiveAudioBridge({
     playbackEndAt = 0;
     loudRunMs = 0;
     echoSkipped = 0;
+    modelEnergy = 0;
+    modelEnergyPeak = 0;
+    lastModelEnergyAt = 0;
     if (turnEndTimer) { clearTimeoutImpl(turnEndTimer); turnEndTimer = null; }
     player?.flush?.();
   }
@@ -233,11 +319,15 @@ export function createLiveAudioBridge({
       selfInterruptSuppressed,
       realBargeInCount,
       totalFramesWhileSpeaking,
+      interruptedWhileSpeaking,
+      modelEnergy: Number(modelEnergy.toFixed(3)),
+      modelEnergyPeak: Number(modelEnergyPeak.toFixed(3)),
       aecMode: aec,
       safeFullDuplex,
       bargeInMs,
       bargeThreshold,
       echoTailMs,
+      echoGuard,
     };
   }
 
@@ -245,6 +335,10 @@ export function createLiveAudioBridge({
     selfInterruptSuppressed = 0;
     realBargeInCount = 0;
     totalFramesWhileSpeaking = 0;
+    interruptedWhileSpeaking = 0;
+    modelEnergy = 0;
+    modelEnergyPeak = 0;
+    lastModelEnergyAt = 0;
   }
 
   return {

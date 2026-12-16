@@ -57,6 +57,10 @@ import { STT_MODEL, STT_MODELS, sttAccount, transcribe } from './stt.mjs';
 import { createSecrets, retryLoad, runInput } from './secrets.mjs';
 import { initRespan, respanStatus, startRequestTrace, endRequestTrace, recordLlmTurn, recordToolCall, recordAgentStep, flushRespan, shutdownRespan, gatewayTarget } from './respan.mjs';
 import { exaSearch, exaStatus, setExaEnabled, setExaKey } from './exa.mjs';
+import {
+  gmailProfile, gmailStatus, setGmailEnabled, setGmailCredentials, clearGmailCredentials,
+  startGmailOAuthFlow,
+} from './gmail.mjs';
 import { showTrayIcon } from './wintray.mjs';
 import { createActivity } from './activity.mjs';
 import { canCircle, canSnap, hasDesktopControl, hasHands, hasHotkeys, hasVoice, linuxSession, micTrouble, needsVoiceModel, platformLine, samePair, seesPointer, writeChord, writeChords } from './platform.mjs';
@@ -67,6 +71,7 @@ import { detailsText, explain } from './errors.mjs';
 import { aboutLittleBoy } from './about.mjs';
 import { lifecycleLog, readStartup } from './lifecycle.mjs';
 import { whatsNewOnStart } from './whatsnew.mjs';
+import { seedPlatformCapabilities } from './platform-guide.mjs';
 import { z } from 'zod';
 
 console.log = console.info = (...a) => console.error(...a);
@@ -174,6 +179,11 @@ const DEFAULTS = {
   // Exa (optional). The key is saved in the secure store when entered in the panel; EXA_API_KEY still works.
   exaEnabled: true,
   exaKeySaved: false,
+  // Gmail (optional). Credentials live in the secure store; GMAIL_ACCESS_TOKEN / GMAIL_REFRESH_TOKEN / GMAIL_CLIENT_ID / GMAIL_CLIENT_SECRET still work.
+  gmailEnabled: true,
+  gmailConnected: false,
+  gmailEmail: '',
+  gmailClientSaved: false,
   // Custom tint color for the avatar (hex string like #7ff3ff). Empty means use the default / system LED palette.
   customColor: '',
   // Automatically harmonize JARVIS colors with the desktop system accent color (e.g. KDE Plasma kdeglobals).
@@ -466,6 +476,125 @@ async function exaTest() {
   setExaKey(await exaSavedKey());
   return panelNote(r.ok ? 'Exa answered: the key works.' : r.hint || `Exa did not answer: ${r.error || r.status}.`, !r.ok);
 }
+
+// ---------- Gmail (optional email) ----------
+// Secrets (must match /^[a-z0-9-]{1,40}$/): gmail-client-id, gmail-client-secret, gmail-refresh-token
+const GMAIL_CLIENT_ID_KEY = 'gmail-client-id';
+const GMAIL_CLIENT_SECRET_KEY = 'gmail-client-secret';
+const GMAIL_REFRESH_TOKEN_KEY = 'gmail-refresh-token';
+
+async function gmailSavedClientId() {
+  try { const s = await secrets.get(GMAIL_CLIENT_ID_KEY); return s ? String(s).trim() : null; } catch { return null; }
+}
+async function gmailSavedClientSecret() {
+  try { const s = await secrets.get(GMAIL_CLIENT_SECRET_KEY); return s ? String(s).trim() : null; } catch { return null; }
+}
+async function gmailSavedRefreshToken() {
+  try { const s = await secrets.get(GMAIL_REFRESH_TOKEN_KEY); return s ? String(s).trim() : null; } catch { return null; }
+}
+
+// On startup (gmailLoaded), read keyring entries safely in try/catch, call setGmailEnabled(config.gmailEnabled !== false),
+// and ONLY call setGmailCredentials(...) if refreshToken is present (so saving clientId/clientSecret before Connect Gmail never crashes startup).
+const gmailLoaded = (async () => {
+  setGmailEnabled(config.gmailEnabled !== false);
+  const rt = await gmailSavedRefreshToken();
+  if (rt) {
+    const clientId = await gmailSavedClientId();
+    const clientSecret = await gmailSavedClientSecret();
+    if (clientId && clientSecret) {
+      setGmailCredentials({ clientId, clientSecret, refreshToken: rt });
+    }
+  }
+})();
+
+// What the Connections page shows, with no key in it.
+const gmailInfo = () => ({
+  ...gmailStatus({}),
+  clientSaved: !!config.gmailClientSaved,
+  connected: !!config.gmailConnected,
+  email: config.gmailEmail || gmailStatus({}).email || '',
+});
+
+async function gmailCheck(clientId, clientSecret, refreshToken) {
+  setGmailCredentials({ clientId, clientSecret, refreshToken });
+  const r = await gmailProfile({});
+  if (!r.ok) { clearGmailCredentials(); return r; }
+  return r;
+}
+
+async function gmailKeyLogin({ clientId, clientSecret, note = panelNote }) {
+  const id = String(clientId || '').trim().slice(0, 512);
+  const secret = String(clientSecret || '').trim().slice(0, 512);
+  if (!id || !secret) return note('Paste a Client ID and Client Secret first.', true);
+  // Save client credentials first (no refresh token yet, so setGmailCredentials won't be called)
+  try {
+    await secrets.set(GMAIL_CLIENT_ID_KEY, id);
+    await secrets.set(GMAIL_CLIENT_SECRET_KEY, secret);
+  } catch (e) {
+    const p = problem('key', e, { store: KEY_STORE });
+    return note(p.text, true, p);
+  }
+  config.gmailClientSaved = true;
+  saveConfig();
+  if (panelOpen) panel();
+  note('Gmail client credentials saved. Now click Connect Gmail to authorize.');
+}
+
+async function gmailConnect({ openUrl, note = panelNote }) {
+  const clientId = await gmailSavedClientId();
+  const clientSecret = await gmailSavedClientSecret();
+  if (!clientId || !clientSecret) return note('Save Client ID and Client Secret first.', true);
+  const res = await startGmailOAuthFlow({ clientId, clientSecret, openUrl });
+  if (!res.ok) {
+    const hint = res.hint || res.error || `OAuth failed${res.httpStatus ? ` (HTTP ${res.httpStatus})` : ''}`;
+    return note(hint, true);
+  }
+  // Save refresh token
+  try { await secrets.set(GMAIL_REFRESH_TOKEN_KEY, res.refreshToken); } catch (e) {
+    const p = problem('key', e, { store: KEY_STORE });
+    return note(p.text, true, p);
+  }
+  // Save credentials with refresh token
+  setGmailCredentials({ clientId, clientSecret, refreshToken: res.refreshToken, accessToken: res.accessToken, expiresAt: res.expiresAt, email: res.email });
+  config.gmailConnected = true;
+  config.gmailEmail = res.email || '';
+  saveConfig();
+  if (panelOpen) panel();
+  note(`Connected as ${res.email || 'Gmail'}. Gmail tools are ready.`);
+}
+
+async function gmailDisconnect({ clearClient, note = panelNote }) {
+  try { await secrets.delete(GMAIL_REFRESH_TOKEN_KEY); } catch { return note("I couldn't remove the refresh token. Try again in a moment.", true); }
+  if (clearClient) {
+    try { await secrets.delete(GMAIL_CLIENT_ID_KEY); } catch {}
+    try { await secrets.delete(GMAIL_CLIENT_SECRET_KEY); } catch {}
+    config.gmailClientSaved = false;
+  }
+  clearGmailCredentials();
+  config.gmailConnected = false;
+  config.gmailEmail = '';
+  saveConfig();
+  if (panelOpen) panel();
+  note(clearClient ? 'Gmail disconnected and client credentials removed.' : 'Gmail disconnected. Client credentials kept for next time.');
+}
+
+async function gmailTest({ note = panelNote }) {
+  const rt = await gmailSavedRefreshToken();
+  if (!rt) return note('Connect Gmail first: there is nothing to test yet.', true);
+  const clientId = await gmailSavedClientId();
+  const clientSecret = await gmailSavedClientSecret();
+  if (!clientId || !clientSecret) return note('Client credentials missing.', true);
+  const r = await gmailCheck(clientId, clientSecret, rt);
+  // Restore credentials from saved refresh token
+  const freshRt = await gmailSavedRefreshToken();
+  if (freshRt) {
+    const freshId = await gmailSavedClientId();
+    const freshSecret = await gmailSavedClientSecret();
+    if (freshId && freshSecret) setGmailCredentials({ clientId: freshId, clientSecret: freshSecret, refreshToken: freshRt });
+  }
+  return note(r.ok ? `Gmail answered: connected as ${r.email || 'unknown'}.` : r.hint || `Gmail did not answer: ${r.error || r.status}.`, !r.ok);
+}
+
 let voiceProblemAt = 0;
 // Beats made on this computer (a Gemini voice's, or a Fish voice the app doesn't ship) are kept, so each voice
 // and model's are only made once.
@@ -2634,6 +2763,7 @@ function panelState() {
     // Connections: the two optional services, each with its own switch and key state (never the key itself).
     respan: { ...respanStatus(), enabled: !!config.respanEnabled, keySaved: !!config.respanKeySaved, env: config.respanEnv, gateway: !!config.respanGateway },
     exa: exaInfo(),
+    gmail: gmailInfo(),
   };
 }
 
@@ -2962,6 +3092,8 @@ async function onMenu(id, via) {
     if (Number.isFinite(v) && v >= 0.75 && v <= 1.3) { config.speechRate = v; speech.setRate(v); saveConfig(); panel(); }
   }
   else if (id === 'sttkey_remove') removeSttKey().catch((e) => console.error('stt key remove', e.message));
+  else if (id === 'gmailkey_remove') gmailDisconnect({ clearClient: true, note: panelNote });
+  else if (id === 'gmail_disconnect') gmailDisconnect({ clearClient: false, note: panelNote });
   else if (id === 'sound') { config.sound = !config.sound; saveConfig(); ui({ kind: 'sound', on: config.sound }); voiceConfig(); menu(); }
   else if (id === 'livescreen:all' || id === 'livescreen:single') {
     const mode = id.slice(11);
@@ -3693,7 +3825,22 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   } else if (m.type === 'panel_exakey' && typeof m.key === 'string') exaKeyLogin(m.key).catch((e) => panelNote(String(e?.message || e), true));
   else if (m.type === 'panel_exakey_remove') removeExaKey().catch((e) => panelNote(String(e?.message || e), true));
   else if (m.type === 'panel_exatest') exaTest().catch((e) => panelNote(String(e?.message || e), true));
-  else if ((m.type === 'panel_fishkey' || m.type === 'panel_geminikey') && typeof m.key === 'string') voiceKeyLogin({ provider: m.type === 'panel_geminikey' ? 'gemini' : 'fish', given: m.key.slice(0, 1000), note: panelNote }).catch((e) => console.error('voice key', e));
+  else if (m.type === 'panel_gmail' && m.settings && typeof m.settings === 'object') {
+    const on = m.settings.enabled !== false;
+    config.gmailEnabled = on;
+    setGmailEnabled(on);
+    saveConfig();
+    if (panelOpen) panel();
+    panelNote(on ? 'Gmail tools are on.' : 'Gmail tools are off.');
+  } else if (m.type === 'panel_gmail_config' && m.clientId && typeof m.clientId === 'string') {
+    gmailKeyLogin({ clientId: m.clientId, clientSecret: m.clientSecret || '', note: panelNote }).catch((e) => panelNote(String(e?.message || e), true));
+  } else if (m.type === 'panel_gmail_connect') {
+    gmailConnect({ openUrl, note: panelNote }).catch((e) => panelNote(String(e?.message || e), true));
+  } else if (m.type === 'panel_gmail_test') {
+    gmailTest({ note: panelNote }).catch((e) => panelNote(String(e?.message || e), true));
+  } else if (m.type === 'panel_gmail_disconnect') {
+    gmailDisconnect({ clearClient: !!m.clearClient, note: panelNote }).catch((e) => panelNote(String(e?.message || e), true));
+  } else if ((m.type === 'panel_fishkey' || m.type === 'panel_geminikey') && typeof m.key === 'string') voiceKeyLogin({ provider: m.type === 'panel_geminikey' ? 'gemini' : 'fish', given: m.key.slice(0, 1000), note: panelNote }).catch((e) => console.error('voice key', e));
   else if (m.type === 'panel_sttkey' && typeof m.key === 'string') sttKeyLogin({ given: m.key.slice(0, 1000), note: panelNote }).catch((e) => console.error('stt key', e));
   else if (m.type === 'answer') { pending.get(m.id)?.(m.text ?? null); pending.delete(m.id); }
   // An approval from the panel: only the exact request it was shown, once, before it expires.
@@ -3798,6 +3945,19 @@ overlays();
 sendKeys();
 emitSidecarReady();
 send({ type: 'login_item' });
+// Seed Platform Capabilities skill & memory (idempotent)
+try {
+  const { getSkillRegistry } = await import('./skills/index.mjs');
+  const registry = getSkillRegistry();
+  await seedPlatformCapabilities({
+    skillRegistry: registry,
+    memorySave: memSave,
+    memoryList: memList,
+    memoryUpdate: memUpdate,
+  });
+} catch (e) {
+  console.error('seedPlatformCapabilities failed:', e);
+}
 logLine('start', { version: VERSION, platform: process.platform, ...(LINUX ? { session: SESSION } : {}), model: config.model });
 
 // Retired sign-ins (Claude from before Claude Code, the old ChatGPT, Kimi, Grok and Google ones) no longer work:

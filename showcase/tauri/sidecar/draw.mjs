@@ -156,7 +156,9 @@ export function checkDraw(args) {
   const out = [], beats = args.beats ?? [], edits = args.edit ?? [];
   if (!beats.length && !edits.length) out.push('Give beats to draw, or edit to change what is drawn.');
   beats.forEach((b, i) => {
-    b.marks.forEach((m, j) => {
+    const marks = Array.isArray(b?.marks) ? b.marks : [];
+    if (!marks.length) out.push(`beat ${i + 1}: needs marks (at least one mark to draw).`);
+    marks.forEach((m, j) => {
       const where = `beat ${i + 1} mark ${j + 1} (${m.kind})`, need = (ok, what) => { if (!ok) out.push(`${where}: needs ${what}.`); };
       if (PATHS.has(m.kind)) need(m.points?.length >= 2 || hasAt(m.at), 'points ([x, y] screenshot pixels, at least 2) or at');
       else if (m.kind === 'connect') { need(hasAt(m.at), 'at'); need(hasAt(m.to), 'to'); }
@@ -202,7 +204,7 @@ export function checkDraw(args) {
         }
       });
     });
-    if (b.wait && !b.marks.some((m) => SCREEN.includes(m.kind) && hasAt(m.at))) out.push(`beat ${i + 1}: wait needs a mark on the thing to ${b.wait} (a target or hover with at).`);
+    if (b.wait && !(b.marks ?? []).some((m) => SCREEN.includes(m.kind) && hasAt(m.at))) out.push(`beat ${i + 1}: wait needs a mark on the thing to ${b.wait} (a target or hover with at).`);
   });
   edits.forEach((e, i) => {
     if (e.do !== 'clear' && !e.part) out.push(`edit ${i + 1} (${e.do}): needs part (an id like p3).`);
@@ -257,7 +259,7 @@ const CHECKS = {
   },
   labels(m) {
     const out = [];
-    m.labels.forEach((l, k) => { if (!(l.x >= 0 && l.x <= 1 && l.y >= 0 && l.y <= 1)) out.push(`label ${k + 1} ("${l.text}"): x and y are fractions of the picture from its top left (0 to 1), not pixels.`); });
+    (m.labels ?? []).forEach((l, k) => { if (!(l.x >= 0 && l.x <= 1 && l.y >= 0 && l.y <= 1)) out.push(`label ${k + 1} ("${l.text}"): x and y are fractions of the picture from its top left (0 to 1), not pixels.`); });
     return out;
   },
   map(m) {

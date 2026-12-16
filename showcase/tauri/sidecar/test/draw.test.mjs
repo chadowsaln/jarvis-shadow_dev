@@ -492,3 +492,44 @@ console.log('shape radius tests: passed');
   assert.ok(x / world.q >= b[0] - 0.1 && x / world.q <= b[2] + 0.1 && y / world.q >= b[1] - 0.1 && y / world.q <= b[3] + 0.1, 'outlines are in degrees × q');
   console.log('world outline tests: passed');
 }
+
+// Regression: checkDraw must not throw on missing/non-array b?.marks (Dec 15 log crash)
+{
+  const { checkDraw } = await import('../draw.mjs');
+  
+  // Empty beats array with beat object missing marks
+  const result1 = checkDraw({ beats: [{}] });
+  assert.ok(result1.some((msg) => msg.includes('needs marks')), 'beat with missing marks array returns validation error');
+  assert.ok(!result1.some((msg) => msg.includes('Cannot read properties')), 'no TypeError thrown');
+  
+  // beat with marks: null
+  const result2 = checkDraw({ beats: [{ marks: null }] });
+  assert.ok(result2.some((msg) => msg.includes('needs marks')), 'beat with null marks returns validation error');
+  
+  // beat with marks: undefined
+  const result3 = checkDraw({ beats: [{ marks: undefined }] });
+  assert.ok(result3.some((msg) => msg.includes('needs marks')), 'beat with undefined marks returns validation error');
+  
+  // beat with marks: not an array
+  const result4 = checkDraw({ beats: [{ marks: 'not-an-array' }] });
+  assert.ok(result4.some((msg) => msg.includes('needs marks')), 'beat with non-array marks returns validation error');
+  
+  // Multiple beats, some with marks, some without
+  const result5 = checkDraw({ beats: [
+    { say: 'First', marks: [{ kind: 'target', at: { text: 'OK' } }] },
+    { say: 'Second' },  // missing marks
+    { say: 'Third', marks: [] },  // empty marks
+  ] });
+  assert.ok(result5.some((msg) => msg.includes('beat 2: needs marks')), 'beat 2 missing marks caught');
+  assert.ok(result5.some((msg) => msg.includes('beat 3: needs marks')), 'beat 3 empty marks caught');
+  assert.ok(!result5.some((msg) => msg.includes('Cannot read properties')), 'no TypeError thrown');
+  
+  // Labels check guards against missing m.labels
+  const result6 = checkDraw({ beats: [{ say: 'x', marks: [{ kind: 'photo', query: 'test', labels: null }] }] });
+  assert.ok(!result6.some((msg) => msg.includes('Cannot read properties')), 'labels check guards against null');
+  
+  const result7 = checkDraw({ beats: [{ say: 'x', marks: [{ kind: 'photo', query: 'test' }] }] });
+  assert.ok(!result7.some((msg) => msg.includes('Cannot read properties')), 'labels check guards against undefined');
+  
+  console.log('checkDraw regression tests: passed');
+}

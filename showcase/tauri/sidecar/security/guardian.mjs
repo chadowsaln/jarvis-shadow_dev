@@ -41,6 +41,9 @@ const EPHEMERAL_PORT_MAX = 60999;
 const BENIGN_LISTEN_PORTS = new Set([22, 80, 443, 5353, 5355, 1900]);
 const BENIGN_LISTEN_RANGES = [[1714, 1764]]; // KDE Connect pairing / transfer sockets
 
+// mDNS multicast addresses (IPv4 + IPv6 link-local)
+const MDNS_MULTICAST_ADDRS = new Set(['224.0.0.251', 'ff02::fb']);
+
 // The same listener shows up once per socket (IPv4, IPv6, two processes): count each finding once.
 function dedupeById(findings) {
   const seen = new Set();
@@ -53,10 +56,46 @@ function dedupeById(findings) {
 
 // One `ss` line without its two queue counters. Recv-Q/Send-Q change while a socket lives, so comparing raw lines
 // reported the same listener as "new" on every poll (the mDNS socket of a browser, every 3 minutes).
-function listenerKey(line) {
+// Also strip volatile ,fd=N from the users:(("proc",pid=123,fd=456)) part.
+export function listenerKey(line) {
   const cols = String(line ?? '').trim().split(/\s+/).filter(Boolean);
   if (cols.length >= 4 && /^\d+$/.test(cols[2]) && /^\d+$/.test(cols[3])) cols.splice(2, 2);
-  return cols.join(' ');
+  return cols.join(' ').replace(/,fd=\d+/g, '');
+}
+
+// A listener is "noisy" (not worth alerting) if its local port is benign (mDNS, LLMNR, SSDP, KDE Connect,
+// SSH/HTTP/HTTPS), ephemeral (32768..60999) unless it's a known suspicious outbound port, or its local
+// address is an mDNS multicast address (224.0.0.251 or ff02::fb).
+export function isNoisyListener(line) {
+  const cols = String(line ?? '').trim().split(/\s+/).filter(Boolean);
+  if (cols.length < 5) return false;
+  const localAddrPort = cols[4] || '';
+  // Parse local address and port (IPv4: 0.0.0.0:5353, IPv6: [::]:5353, or *:5353)
+  let port = null;
+  let addr = null;
+  const m = localAddrPort.match(/^(?:\[?([^\]:\*]+)\]?|\*):(\d+)$/);
+  if (m) {
+    addr = m[1];
+    port = Number(m[2]);
+  } else {
+    // Fallback: try to find :PORT at end
+    const pm = localAddrPort.match(/:(\d+)$/);
+    if (pm) port = Number(pm[1]);
+  }
+  if (port != null) {
+    // mDNS multicast addresses are always benign
+    if (addr && MDNS_MULTICAST_ADDRS.has(addr)) return true;
+    // Benign well-known ports
+    if (BENIGN_LISTEN_PORTS.has(port)) return true;
+    // Benign ranges (KDE Connect)
+    if (BENIGN_LISTEN_RANGES.some(([a, b]) => port >= a && port <= b)) return true;
+    // Ephemeral ports are benign UNLESS they are suspicious outbound ports
+    if (port >= EPHEMERAL_PORT_MIN && port <= EPHEMERAL_PORT_MAX) {
+      if (SUSPICIOUS_OUTBOUND_PORTS.has(port)) return false;
+      return true;
+    }
+  }
+  return false;
 }
 
 function maskSecret(v) {
@@ -689,6 +728,9 @@ export function createSecurityGuardian({ onAlert = () => {}, onDefense = () => {
   // The same alert reached the log and the panel three times in one tick when two audits ran together. Say each
   // distinct alert once per cooldown window instead.
   const recentAlerts = new Map();
+  // Track seen listeners and finding IDs so each unexpected listener/state transition alerts ONCE, not forever.
+  let seenListeners = new Set();
+  let seenFindingIds = new Set();
   function say(alert) {
     const at = alert.checkedAt || Date.now();
     const key = `${alert.type}|${JSON.stringify(alert.detail ?? null)}`;
@@ -707,12 +749,21 @@ export function createSecurityGuardian({ onAlert = () => {}, onDefense = () => {
       home: override.home || home,
     });
     if (baseline) {
-      const baseListeners = new Set((baseline.listeners || []).map(listenerKey));
-      const newPorts = [...new Set((r.listeners || []).map(listenerKey).filter((l) => !baseListeners.has(l)))];
-      if (newPorts.length) say({ type: 'new-listener', detail: newPorts.slice(0, 20), checkedAt: r.checkedAt });
-      const baseIds = new Set((baseline.findings || []).map((f) => f.id));
-      const newFindings = r.findings.filter((f) => !baseIds.has(f.id) && !f.unverified);
-      if (newFindings.length) say({ type: 'new-finding', detail: newFindings.map((f) => f.id), checkedAt: r.checkedAt });
+      // Filter out noisy listeners (benign ports, ephemeral, mDNS multicast) before comparing
+      const currentListeners = (r.listeners || []).filter((l) => !isNoisyListener(l));
+      const baseListenerKeys = new Set((baseline.listeners || []).filter((l) => !isNoisyListener(l)).map(listenerKey));
+      const newListenerKeys = [...new Set(currentListeners.map(listenerKey).filter((l) => !baseListenerKeys.has(l) && !seenListeners.has(l)))];
+      if (newListenerKeys.length) {
+        say({ type: 'new-listener', detail: newListenerKeys.slice(0, 20), checkedAt: r.checkedAt });
+        // Add to seen so they don't alert again even after cooldown
+        for (const l of newListenerKeys) seenListeners.add(l);
+      }
+      const baseFindingIds = new Set((baseline.findings || []).map((f) => f.id));
+      const newFindings = r.findings.filter((f) => !baseFindingIds.has(f.id) && !f.unverified && !seenFindingIds.has(f.id));
+      if (newFindings.length) {
+        say({ type: 'new-finding', detail: newFindings.map((f) => f.id), checkedAt: r.checkedAt });
+        for (const f of newFindings) seenFindingIds.add(f.id);
+      }
       // Only a firewall the audit could read, and read as off, is news. "unknown" is a failed read, not a change.
       const firewallRead = r.firewall && r.firewall.tool && r.firewall.tool !== 'none';
       if (baseline.firewall?.active && firewallRead && r.firewall.active === false) {
@@ -729,8 +780,13 @@ export function createSecurityGuardian({ onAlert = () => {}, onDefense = () => {
         if (critical.length) onDefense({ type: 'defense', findings: critical.map((f) => f.id), checkedAt: r.checkedAt });
       }
     } else {
+      // Initialize seen sets from baseline (filtering noisy listeners)
       baseline = r;
+      seenListeners = new Set((baseline.listeners || []).filter((l) => !isNoisyListener(l)).map(listenerKey));
+      seenFindingIds = new Set((baseline.findings || []).map((f) => f.id));
     }
+    // Update baseline with filtered listeners
+    baseline = r;
     status = r;
     return r;
   }

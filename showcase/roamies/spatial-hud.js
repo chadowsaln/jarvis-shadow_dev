@@ -1,7 +1,9 @@
 // Spatial HUD Workspace for JARVIS V2 (Unconstrained Desktop Overlay):
 // - Floating & Backdrop Tactical Map Widget: MapLibre GL + OpenFreeMap dark street-level vector tiles online,
-//   backed by an instant 60fps Canvas tactical graticule + R.world vector fallback so flyTo("London" -> "Paris" -> "Edinburgh")
-//   starts animating on frame 1 even offline.
+//   backed by a 3-tier renderer so it NEVER opens blank on Linux WebKitGTK or offline:
+//   Tier 1: MapLibre GL WebGL ("STREET VECTOR · LIVE") when st.glReady && st.glTilesRendered
+//   Tier 2: Zero-WebGL Canvas XYZ Raster Tile Layer ("RASTER MAP · LIVE") using Image() + bounded tile cache (max 96)
+//   Tier 3: High-Contrast Offline Tactical Vector ("TACTICAL VECTOR · OFFLINE") with graticule, R.world coastlines, city rings, compass/scalebar, pins
 // - Floating Schematic & Engineering Document Viewer Widget: interactive pan/zoom SVG schematics with glowing component/pin
 //   target rings, sandboxed PDF/image/netlist viewing, pinout quick-jump chips, and 1-click native OS viewer handoff.
 // - Wake Pulse HUD Ring: pointer-events:none center summon pulse ("JARVIS · ONLINE") with zero click-blocking.
@@ -26,6 +28,28 @@
     return [x, y];
   }
 
+  // ---- 3-Tier Tile Math (exported for unit testing) ----
+  function lonLatToTileFloat(lon, lat, z) {
+    const n = Math.pow(2, z);
+    const x = (lon + 180) / 360 * n;
+    const latRad = lat * Math.PI / 180;
+    const y = (1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2 * n;
+    return { x, y };
+  }
+  function tileFloatToLonLat(tx, ty, z) {
+    const n = Math.pow(2, z);
+    const lon = tx / n * 360 - 180;
+    const latRad = Math.atan(Math.sinh(Math.PI * (1 - 2 * ty / n)));
+    const lat = latRad * 180 / Math.PI;
+    return { lon, lat };
+  }
+  function tileBounds(tx, ty, z) {
+    const { lon: minLon, lat: maxLat } = tileFloatToLonLat(tx, ty, z);
+    const { lon: maxLon, lat: minLat } = tileFloatToLonLat(tx + 1, ty + 1, z);
+    return { minLon, minLat, maxLon, maxLat };
+  }
+
+  R.spatialHudTileMath = { lonLatToTileFloat, tileFloatToLonLat, tileBounds };
   R.spatialHudProject = projectLonLat;
   if (typeof document === 'undefined') return;
 
@@ -504,7 +528,14 @@
     badgeSub.textContent = '51.5074° N, 0.1278° W · ZOOM 11.4';
     badge.append(badgeCity, badgeSub);
 
-    entry.body.append(glHost, canvas, hudBox, badge);
+    // Online/Offline status badge (always visible, top-right)
+    const statusBadge = document.createElement('div');
+    statusBadge.className = 'jsh-map-badge';
+    statusBadge.style.left = 'auto';
+    statusBadge.style.right = '14px';
+    statusBadge.style.top = '12px';
+    statusBadge.textContent = 'TACTICAL VECTOR · INITIALIZING';
+    entry.body.append(glHost, canvas, hudBox, badge, statusBadge);
 
     const quickCities = [
       ['London', 51.5074, -0.1278, 11.4],
@@ -547,7 +578,21 @@
       pins: [],
       glMap: null,
       glReady: false,
+      glTilesRendered: false,
+      glLoadTimer: null,
+      // Tier 2: Canvas Raster Tile Layer state
+      rasterCache: new Map(), // key: 'z/x/y' -> { img, loaded, failed, srcIndex, timestamp }
+      rasterLoading: new Set(),
+      rasterDrawn: false,
+      rasterSubdomains: ['a', 'b', 'c', 'd'],
+      // Interaction state for canvas pan/zoom
+      isDragging: false,
+      dragStartLon: 0,
+      dragStartLat: 0,
+      dragStartX: 0,
+      dragStartY: 0,
       raf: 0,
+      resizeObserver: null,
     };
     entry.mapState = st;
 
@@ -562,6 +607,138 @@
       entry.titleEl.textContent = `TACTICAL MAP · ${st.city.toUpperCase()}`;
       badgeCity.textContent = label;
       badgeSub.textContent = formatCoords(st.lat, st.lon, st.zoom);
+    }
+
+    function updateStatusBadge() {
+      const isOnlineReady = st.glReady && st.glTilesRendered;
+      const isRasterReady = st.rasterDrawn && !isOnlineReady;
+      if (isOnlineReady) {
+        statusBadge.textContent = 'STREET VECTOR · LIVE';
+        statusBadge.style.borderColor = 'rgba(var(--jsh-acc-rgb), 0.6)';
+        statusBadge.style.background = 'rgba(4, 14, 18, 0.9)';
+        telemetryEl.textContent = 'STREET VECTOR · LIVE';
+      } else if (isRasterReady) {
+        statusBadge.textContent = 'RASTER MAP · LIVE';
+        statusBadge.style.borderColor = 'rgba(56, 189, 248, 0.6)';
+        statusBadge.style.background = 'rgba(4, 18, 24, 0.9)';
+        telemetryEl.textContent = 'RASTER MAP · LIVE';
+      } else if (st.glReady && !st.glTilesRendered) {
+        statusBadge.textContent = 'STREET VECTOR · LOADING TILES…';
+        statusBadge.style.borderColor = 'rgba(255, 207, 92, 0.6)';
+        statusBadge.style.background = 'rgba(20, 14, 4, 0.9)';
+        telemetryEl.textContent = 'STREET VECTOR · LOADING TILES…';
+      } else {
+        statusBadge.textContent = 'TACTICAL VECTOR · OFFLINE';
+        statusBadge.style.borderColor = 'rgba(var(--jsh-acc-rgb), 0.38)';
+        statusBadge.style.background = 'rgba(4, 14, 18, 0.84)';
+        telemetryEl.textContent = 'TACTICAL VECTOR · OFFLINE';
+      }
+    }
+
+    // ---- Tier 2: Canvas Raster Tile Layer ----
+    function getRasterTileUrl(z, x, y, srcIndex) {
+      // Primary: Carto Dark Matter
+      const subdomain = st.rasterSubdomains[srcIndex % st.rasterSubdomains.length];
+      return `https://${subdomain}.basemaps.cartocdn.com/dark_all/${z}/${x}/${y}.png`;
+    }
+    function getFallbackTileUrl(z, x, y) {
+      // Fallback: OpenStreetMap standard tiles
+      return `https://tile.openstreetmap.org/${z}/${x}/${y}.png`;
+    }
+
+    function loadRasterTile(z, x, y, srcIndex = 0) {
+      const key = `${z}/${x}/${y}`;
+      if (st.rasterCache.has(key) || st.rasterLoading.has(key)) return;
+      const cacheEntry = { loaded: false, failed: false, img: null, srcIndex, isFallback: false, timestamp: Date.now() };
+      st.rasterCache.set(key, cacheEntry);
+      st.rasterLoading.add(key);
+
+      const tryLoad = (url, isFallback) => {
+        const img = new Image();
+        img.crossOrigin = 'anonymous';
+        img.onload = () => {
+          cacheEntry.img = img;
+          cacheEntry.loaded = true;
+          cacheEntry.failed = false;
+          cacheEntry.isFallback = isFallback;
+          st.rasterLoading.delete(key);
+          st.rasterDrawn = true;
+          updateStatusBadge();
+          kickCanvas();
+        };
+        img.onerror = () => {
+          if (!isFallback && srcIndex < 3) {
+            // Try next Carto subdomain
+            loadRasterTile(z, x, y, srcIndex + 1);
+          } else if (!isFallback) {
+            // Try OSM fallback
+            const fallbackUrl = getFallbackTileUrl(z, x, y);
+            tryLoad(fallbackUrl, true);
+          } else {
+            cacheEntry.failed = true;
+            st.rasterLoading.delete(key);
+            kickCanvas();
+          }
+        };
+        img.src = url;
+      };
+
+      tryLoad(getRasterTileUrl(z, x, y, srcIndex), false);
+    }
+
+    function pruneRasterCache(maxTiles = 96) {
+      if (st.rasterCache.size <= maxTiles) return;
+      // Remove oldest non-loading tiles
+      const entries = [...st.rasterCache.entries()].filter(([k]) => !st.rasterLoading.has(k));
+      entries.sort((a, b) => a[1].timestamp - b[1].timestamp);
+      const toRemove = entries.slice(0, st.rasterCache.size - maxTiles);
+      for (const [key] of toRemove) st.rasterCache.delete(key);
+    }
+
+    function drawRasterTiles(ctx, cw, ch, dpr) {
+      const tz = Math.max(1, Math.min(18, Math.floor(st.zoom)));
+      const centerTile = lonLatToTileFloat(st.lon, st.lat, tz);
+      const tileSize = 256;
+      const tilesX = Math.ceil(cw / tileSize) + 2;
+      const tilesY = Math.ceil(ch / tileSize) + 2;
+      const centerTx = Math.floor(centerTile.x);
+      const centerTy = Math.floor(centerTile.y);
+      const startTx = centerTx - Math.floor(tilesX / 2);
+      const startTy = centerTy - Math.floor(tilesY / 2);
+      const n = Math.pow(2, tz);
+      const scale = Math.pow(2, st.zoom - tz);
+
+      let anyDrawn = false;
+      for (let ty = startTy; ty < startTy + tilesY; ty++) {
+        // Web Mercator Y does not wrap at poles
+        if (ty < 0 || ty >= n) continue;
+        for (let tx = startTx; tx < startTx + tilesX; tx++) {
+          const wrappedTx = ((tx % n) + n) % n;
+          const key = `${tz}/${wrappedTx}/${ty}`;
+          const entry = st.rasterCache.get(key);
+          if (entry?.loaded && entry.img) {
+            const screenX = (tx - centerTile.x) * tileSize * scale + cw / 2;
+            const screenY = (ty - centerTile.y) * tileSize * scale + ch / 2;
+            const drawW = tileSize * scale;
+            const drawH = tileSize * scale;
+            // Apply dark tactical filter to OSM fallback tiles
+            const isFallback = entry.isFallback === true;
+            if (isFallback && 'filter' in ctx) {
+              ctx.save();
+              ctx.filter = 'invert(0.92) hue-rotate(165deg) brightness(0.85) contrast(1.15)';
+              ctx.drawImage(entry.img, screenX, screenY, drawW, drawH);
+              ctx.restore();
+            } else {
+              ctx.drawImage(entry.img, screenX, screenY, drawW, drawH);
+            }
+            anyDrawn = true;
+          } else if (!entry?.failed) {
+            loadRasterTile(tz, wrappedTx, ty);
+          }
+        }
+      }
+      pruneRasterCache();
+      return anyDrawn;
     }
 
     function drawTacticalCanvas(ts) {
@@ -592,13 +769,16 @@
         if (u >= 1) st.animStart = 0;
       }
 
-      // When WebGL street tiles aren't ready yet (or offline), draw R.world vector coastlines + tactical grid
-      if (!st.glReady) {
+      const isOnlineReady = st.glReady && st.glTilesRendered;
+
+      // Tier 3: Draw offline vector base layer FIRST whenever WebGL is not ready
+      // This ensures no blank/transparent flashes when panning to uncached areas
+      if (!isOnlineReady) {
         ctx.fillStyle = '#041015';
         ctx.fillRect(0, 0, cw, ch);
 
         // Tactical graticule grid
-        ctx.strokeStyle = 'rgba(120, 255, 226, 0.08)';
+        ctx.strokeStyle = 'rgba(120, 255, 226, 0.16)';
         ctx.lineWidth = 1;
         const stepDeg = st.zoom > 9 ? 0.5 : st.zoom > 6 ? 2 : 10;
         const startLon = Math.floor((st.lon - 30) / stepDeg) * stepDeg;
@@ -644,7 +824,7 @@
           }
         }
 
-        // Simulated tactical urban arterial rings when zoomed into a city offline
+        // Simulated tactical urban arterial rings when zoomed into a city
         if (st.zoom >= 8.5) {
           const [cx, cy] = projectLonLat(st.targetLon, st.targetLat, st.lon, st.lat, st.zoom, cw, ch);
           const urbanScale = Math.pow(2, st.zoom - 10) * 42;
@@ -663,7 +843,62 @@
             ctx.stroke();
           }
         }
+
+        // Compass indicator (top-left)
+        ctx.save();
+        ctx.translate(30, 30);
+        ctx.strokeStyle = 'rgba(120, 255, 226, 0.45)';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(0, -18);
+        ctx.lineTo(0, 18);
+        ctx.moveTo(-18, 0);
+        ctx.lineTo(18, 0);
+        ctx.stroke();
+        ctx.fillStyle = 'rgba(120, 255, 226, 0.8)';
+        ctx.beginPath();
+        ctx.moveTo(0, -22);
+        ctx.lineTo(-4, -12);
+        ctx.lineTo(4, -12);
+        ctx.closePath();
+        ctx.fill();
+        ctx.font = '500 8px "Martian Mono", monospace';
+        ctx.fillStyle = 'rgba(120, 255, 226, 0.6)';
+        ctx.textAlign = 'center';
+        ctx.fillText('N', 0, -26);
+        ctx.restore();
+
+        // Scale bar (bottom-left)
+        const scaleKm = Math.round(40000 / Math.pow(2, st.zoom) * (cw / 800) * 1000);
+        const scaleLabel = scaleKm >= 1000 ? `${(scaleKm / 1000).toFixed(1)} km` : `${scaleKm} m`;
+        ctx.font = '500 8px "Martian Mono", monospace';
+        ctx.fillStyle = 'rgba(120, 255, 226, 0.45)';
+        ctx.textAlign = 'left';
+        ctx.fillText(scaleLabel, 8, ch - 22);
+        ctx.strokeStyle = 'rgba(120, 255, 226, 0.45)';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(8, ch - 14);
+        ctx.lineTo(8 + 60, ch - 14);
+        ctx.stroke();
+
+        // Draw coordinate labels at bottom-left for orientation (top-right reserved for statusBadge)
+        ctx.font = '500 9px "Martian Mono", monospace';
+        ctx.fillStyle = 'rgba(120, 255, 226, 0.35)';
+        ctx.textAlign = 'left';
+        ctx.fillText(`${st.lat.toFixed(2)}° ${st.lat >= 0 ? 'N' : 'S'}  ${st.lon.toFixed(2)}° ${st.lon >= 0 ? 'E' : 'W'}`, 8, ch - 8);
+        ctx.textAlign = 'right';
+        ctx.fillText(`Z${st.zoom.toFixed(1)}`, cw - 8, ch - 8);
+        ctx.textAlign = 'left';
       }
+
+      // Tier 2: Draw raster tiles on top of Tier 3 base when WebGL is not ready
+      // Raster tiles paint over the offline vector layer as they load
+      let rasterDrawnThisFrame = false;
+      if (!isOnlineReady) {
+        rasterDrawnThisFrame = drawRasterTiles(ctx, cw, ch, dpr);
+      }
+      st.rasterDrawn = rasterDrawnThisFrame;
 
       // Always draw tactical HUD reticle & pins overlay cleanly on top
       const cx = cw / 2, cy = ch / 2;
@@ -679,8 +914,8 @@
         ctx.stroke();
       }
 
-      // Render tactical pins (when using canvas projection)
-      if (!st.glReady && Array.isArray(st.pins)) {
+      // Render tactical pins (when using canvas projection / offline / raster)
+      if (!isOnlineReady && Array.isArray(st.pins)) {
         for (const p of st.pins) {
           const [px, py] = projectLonLat(p.lon, p.lat, st.lon, st.lat, st.zoom, cw, ch);
           if (px < -20 || py < -20 || px > cw + 20 || py > ch + 20) continue;
@@ -694,7 +929,8 @@
       }
 
       ctx.restore();
-      if (st.animStart > 0 || !st.glReady) {
+      // Continue animation loop if animating or if WebGL isn't fully ready with tiles
+      if (st.animStart > 0 || !isOnlineReady) {
         st.raf = requestAnimationFrame(drawTacticalCanvas);
       } else {
         st.raf = 0;
@@ -705,39 +941,211 @@
       if (!st.raf) st.raf = requestAnimationFrame(drawTacticalCanvas);
     }
 
-    // Boot online street-level MapLibre GL asynchronously
-    loadMapLibre().then((maplibregl) => {
-      if (!maplibregl || !windows.has(ID)) return;
-      try {
-        const map = new maplibregl.Map({
-          container: glHost,
-          style: 'https://tiles.openfreemap.org/styles/dark',
-          center: [st.targetLon, st.targetLat],
-          zoom: st.targetZoom,
-          attributionControl: false,
-        });
-        st.glMap = map;
-        st.glMarkers = [];
-        map.on('load', () => {
-          st.glReady = true;
-          telemetryEl.textContent = 'STREET VECTOR · LIVE';
-          syncGlPins();
+    // ResizeObserver to handle deferred redraw when body starts at 0x0
+    function setupResizeObserver() {
+      if (typeof ResizeObserver !== 'function') return;
+      if (st.resizeObserver) st.resizeObserver.disconnect();
+      st.resizeObserver = new ResizeObserver(() => {
+        const rect = entry.body.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
           kickCanvas();
-        });
-        map.on('move', () => {
-          const c = map.getCenter();
-          st.lat = c.lat;
-          st.lon = c.lng;
-          st.zoom = map.getZoom();
+        }
+      });
+      st.resizeObserver.observe(entry.body);
+    }
+
+    // Interactive Canvas Pan & Zoom (when MapLibre GL is not active)
+    function setupCanvasInteraction() {
+      const isWebGLActive = () => st.glReady && st.glTilesRendered;
+      let onPointerMove = null;
+      let onPointerUp = null;
+      
+      entry.body.addEventListener('pointerdown', (e) => {
+        if (isWebGLActive()) return;
+        if (e.target.closest('button, .jsh-chip, .jsh-map-badge, .jsh-head, .jsh-foot')) return;
+        e.preventDefault();
+        st.isDragging = true;
+        st.dragStartX = e.clientX;
+        st.dragStartY = e.clientY;
+        st.dragStartLon = st.lon;
+        st.dragStartLat = st.lat;
+        entry.body.style.cursor = 'grabbing';
+
+        onPointerMove = (ev) => {
+          if (!st.isDragging || isWebGLActive()) return;
+          ev.preventDefault();
+          const dx = ev.clientX - st.dragStartX;
+          const dy = ev.clientY - st.dragStartY;
+          const rect = entry.body.getBoundingClientRect();
+          // Simple degree-per-pixel pan matching projectLonLat
+          const scale = 256 * Math.pow(2, st.zoom) / 360;
+          const cosLat = Math.cos((clamp(st.lat, -82, 82) * Math.PI) / 180) || 0.0001;
+          const dLon = dx / (rect.width * scale * cosLat * 1.35) * 360;
+          const dLat = -dy / (rect.height * scale * 1.35) * 360;
+          let newLon = st.dragStartLon - dLon;
+          let newLat = st.dragStartLat - dLat;
+          // Clamp latitude
+          newLat = clamp(newLat, -82, 82);
+          // Wrap longitude
+          while (newLon > 180) newLon -= 360;
+          while (newLon < -180) newLon += 360;
+          st.lon = newLon;
+          st.lat = newLat;
           updateLabels();
-        });
-        map.on('error', () => {
-          if (!st.glReady) telemetryEl.textContent = 'TACTICAL VECTOR · OFFLINE';
-        });
-      } catch {
-        telemetryEl.textContent = 'TACTICAL VECTOR · OFFLINE';
+          kickCanvas();
+        };
+        onPointerUp = () => {
+          if (st.isDragging) {
+            st.isDragging = false;
+            entry.body.style.cursor = '';
+          }
+          window.removeEventListener('pointermove', onPointerMove);
+          window.removeEventListener('pointerup', onPointerUp);
+          onPointerMove = null;
+          onPointerUp = null;
+        };
+        window.addEventListener('pointermove', onPointerMove);
+        window.addEventListener('pointerup', onPointerUp);
+      });
+
+      entry.body.addEventListener('wheel', (e) => {
+        if (isWebGLActive()) return;
+        e.preventDefault();
+        // Additive zoom step
+        const zoomStep = e.deltaY < 0 ? 0.6 : -0.6;
+        const newZoom = clamp(st.zoom + zoomStep, 1.5, 18.5);
+        // Zoom towards cursor position
+        const rect = entry.body.getBoundingClientRect();
+        const cx = e.clientX - rect.left;
+        const cy = e.clientY - rect.top;
+        // Adjust center to keep cursor over same geo point
+        const oldScale = 256 * Math.pow(2, st.zoom) / 360;
+        const newScale = 256 * Math.pow(2, newZoom) / 360;
+        const cosLat = Math.cos((clamp(st.lat, -82, 82) * Math.PI) / 180) || 0.0001;
+        const dLon = (cx - rect.width / 2) * (1 / oldScale - 1 / newScale) / cosLat / 1.35;
+        const dLat = -(cy - rect.height / 2) * (1 / oldScale - 1 / newScale) / 1.35;
+        st.zoom = newZoom;
+        st.lon = clamp(st.lon + dLon, -180, 180);
+        st.lat = clamp(st.lat + dLat, -82, 82);
+        // Wrap longitude
+        while (st.lon > 180) st.lon -= 360;
+        while (st.lon < -180) st.lon += 360;
+        updateLabels();
+        kickCanvas();
+      }, { passive: false });
+
+      // Store cleanup handlers
+      st.cleanupCanvasInteraction = () => {
+        if (onPointerMove) window.removeEventListener('pointermove', onPointerMove);
+        if (onPointerUp) window.removeEventListener('pointerup', onPointerUp);
+      };
+    }
+
+    // Boot online street-level MapLibre GL asynchronously with timeout fallback
+    function bootMapLibre() {
+      // Timeout fallback: if MapLibre doesn't load and render tiles within 15s, stay in vector mode
+      // This timer stays active until tiles actually render (glTilesRendered), not just when maplibregl loads
+      function startTileTimeout() {
+        if (st.glLoadTimer) clearTimeout(st.glLoadTimer);
+        st.glLoadTimer = setTimeout(() => {
+          if (!st.glTilesRendered) {
+            console.debug('[TacticalMap] Tile render timeout, falling back to vector mode');
+            if (st.glMap) {
+              try { st.glMap.remove(); } catch {}
+              st.glMap = null;
+              st.glMarkers = [];
+            }
+            st.glReady = false;
+            st.glTilesRendered = false;
+            updateStatusBadge();
+            kickCanvas();
+          }
+        }, 15000);
       }
-    });
+
+      startTileTimeout();
+
+      loadMapLibre().then((maplibregl) => {
+        if (!maplibregl || !windows.has(ID)) return;
+        try {
+          const map = new maplibregl.Map({
+            container: glHost,
+            style: 'https://tiles.openfreemap.org/styles/dark',
+            center: [st.targetLon, st.targetLat],
+            zoom: st.targetZoom,
+            attributionControl: false,
+            failIfMajorPerformanceCaveat: true, // Fail fast on WebKitGTK without WebGL
+          });
+          st.glMap = map;
+          st.glMarkers = [];
+          
+          let tilesLoaded = false;
+          map.on('load', () => {
+            st.glReady = true;
+            updateStatusBadge();
+            syncGlPins();
+            kickCanvas();
+            // Map loaded, now wait for tiles - restart timeout for tile rendering
+            startTileTimeout();
+          });
+          
+          // Track actual tile rendering - style.load fires before tiles, render events indicate tiles drawn
+          map.on('render', () => {
+            if (!tilesLoaded && map.areTilesLoaded()) {
+              tilesLoaded = true;
+              st.glTilesRendered = true;
+              if (st.glLoadTimer) clearTimeout(st.glLoadTimer);
+              updateStatusBadge();
+              kickCanvas(); // One more frame to ensure clean handoff
+            }
+          });
+          
+          map.on('move', () => {
+            const c = map.getCenter();
+            st.lat = c.lat;
+            st.lon = c.lng;
+            st.zoom = map.getZoom();
+            updateLabels();
+          });
+          
+          map.on('error', (e) => {
+            console.debug('[TacticalMap] MapLibre error:', e?.error?.message || e);
+            if (!st.glTilesRendered) {
+              // Tiles never rendered successfully, stay in vector mode
+              st.glReady = false;
+              st.glTilesRendered = false;
+              try { map.remove(); } catch {}
+              st.glMap = null;
+              if (st.glLoadTimer) clearTimeout(st.glLoadTimer);
+              updateStatusBadge();
+              kickCanvas();
+            }
+          });
+          
+          // Style load error (network, CORS, etc.)
+          map.on('style.error', (e) => {
+            console.debug('[TacticalMap] Style load error:', e?.error?.message || e);
+            if (!st.glTilesRendered) {
+              st.glReady = false;
+              st.glTilesRendered = false;
+              try { map.remove(); } catch {}
+              st.glMap = null;
+              if (st.glLoadTimer) clearTimeout(st.glLoadTimer);
+              updateStatusBadge();
+              kickCanvas();
+            }
+          });
+          
+        } catch (e) {
+          console.debug('[TacticalMap] MapLibre init failed:', e?.message || e);
+          st.glReady = false;
+          st.glTilesRendered = false;
+          if (st.glLoadTimer) clearTimeout(st.glLoadTimer);
+          updateStatusBadge();
+          kickCanvas();
+        }
+      });
+    }
 
     function syncGlPins() {
       if (!st.glMap || !window.maplibregl) return;
@@ -763,7 +1171,7 @@
         st.targetLat = lat;
         st.targetLon = lon;
         st.targetZoom = zoom ?? st.zoom ?? 11.5;
-        if (st.glMap && st.glReady) {
+        if (st.glMap && st.glReady && st.glTilesRendered) {
           st.glMap.flyTo({ center: [lon, lat], zoom: st.targetZoom, speed: 1.45, curve: 1.32, essential: true });
         } else {
           st.animStart = performance.now();
@@ -771,7 +1179,7 @@
         }
       } else if (typeof zoom === 'number') {
         st.targetZoom = zoom;
-        if (st.glMap && st.glReady) st.glMap.zoomTo(zoom, { duration: 450 });
+        if (st.glMap && st.glReady && st.glTilesRendered) st.glMap.zoomTo(zoom, { duration: 450 });
         else { st.zoom = zoom; kickCanvas(); }
       }
       updateLabels();
@@ -786,9 +1194,20 @@
     };
     entry.cleanup = () => {
       if (st.raf) cancelAnimationFrame(st.raf);
+      if (st.glLoadTimer) clearTimeout(st.glLoadTimer);
+      if (st.resizeObserver) st.resizeObserver.disconnect();
       try { st.glMap?.remove(); } catch {}
+      // Clean up Tier 2 raster state
+      st.rasterCache.clear();
+      st.rasterLoading.clear();
+      st.rasterDrawn = false;
+      // Clean up canvas interaction handlers
+      if (st.cleanupCanvasInteraction) st.cleanupCanvasInteraction();
     };
 
+    setupResizeObserver();
+    setupCanvasInteraction();
+    bootMapLibre();
     kickCanvas();
     return entry;
   }

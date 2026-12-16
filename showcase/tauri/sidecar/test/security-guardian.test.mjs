@@ -20,6 +20,8 @@ const execOk = async (cmd, args = []) => {
   if (cmd === 'firewall-cmd' && args.includes('--list-ports')) return { stdout: '\n' };
   if (cmd === 'getenforce') return { stdout: 'Enforcing\n' };
   if (cmd === 'resolvectl') return { stdout: 'DNSOverTLS setting: opportunistic\n' };
+  if (cmd === 'nmcli') return { stdout: 'yes:TestNet:AA:BB:CC:DD:EE:FF:WPA2:80\n' };
+  if (cmd === 'ip' && args.includes('default')) return { stdout: 'default via 192.168.1.1 dev wlan0 proto dhcp metric 600\n' };
   throw new Error('unknown');
 };
 const fsMock = {
@@ -188,6 +190,64 @@ assert.ok(wr.findings.some((f) => f.id === 'wifi-open-network' || f.id.startsWit
 assert.ok(wr.findings.some((f) => f.id.startsWith('wifi-evil-twin-')));
 assert.ok(wr.findings.some((f) => f.id === 'wifi-weak-signal'));
 assert.equal(typeof wr.wifi.ssid, 'string');
+
+// ---------- new-listener noise fix (Dec 15) ----------
+{
+  const { isNoisyListener, listenerKey } = await import('../security/guardian.mjs');
+
+  // Exact Dec 15 diagnostic lines that must trigger ZERO new-listener alerts
+  // 1. brave mDNS 224.0.0.251:5353
+  // 2. brave UDP 0.0.0.0:54599 (ephemeral)
+  // 3. opencode-cli 127.0.0.1:49374 (ephemeral, localhost only)
+  const header = 'Netid State Recv-Q Send-Q Local Address:Port Peer Address:Port\n';
+  const dec15Lines = header + [
+    'udp UNCONN 0      0      224.0.0.251:5353   0.0.0.0:*    users:(("brave",pid=3888,fd=213))',
+    'udp UNCONN 0      0      0.0.0.0:54599      0.0.0.0:*    users:(("brave",pid=3888,fd=281))',
+    'tcp LISTEN 0      128    127.0.0.1:49374    0.0.0.0:*    users:(("opencode-cli",pid=1234,fd=5))',
+  ].join('\n');
+
+  const withSsDec15 = (out) => async (cmd, args = []) => (cmd === 'ss' ? { stdout: out } : execOk(cmd, args));
+
+  const dec15Alerts = [];
+  const gDec15 = createSecurityGuardian({ onAlert: (a) => dec15Alerts.push(a), execFileImpl: withSsDec15(dec15Lines), fsImpl: fsMock, home: '/tmp/x', pollMs: 100000 });
+  await gDec15.runAudit();
+  await gDec15.runAudit(); // Second poll should not alert either
+  const newListenerAlerts = dec15Alerts.filter((a) => a.type === 'new-listener');
+  assert.equal(newListenerAlerts.length, 0, `Dec 15 lines must trigger ZERO new-listener alerts, got: ${JSON.stringify(newListenerAlerts.map(a => a.detail))}`);
+  gDec15.stop();
+
+  // listenerKey matches across fd=281 vs fd=213 (volatile fd stripped)
+  const line1 = 'udp UNCONN 0 0 0.0.0.0:54599 0.0.0.0:* users:(("brave",pid=3888,fd=281))';
+  const line2 = 'udp UNCONN 0 0 0.0.0.0:54599 0.0.0.0:* users:(("brave",pid=3888,fd=213))';
+  assert.equal(listenerKey(line1), listenerKey(line2), 'listenerKey must strip ,fd=N');
+  // Also test that it strips Recv-Q/Send-Q
+  const lineWithQueue = 'udp UNCONN 0 5 0.0.0.0:54599 0.0.0.0:* users:(("brave",pid=3888,fd=281))';
+  assert.equal(listenerKey(line1), listenerKey(lineWithQueue), 'listenerKey must strip Recv-Q/Send-Q');
+}
+
+{
+  // A genuine unexpected listener (0.0.0.0:4444 or 0.0.0.0:8888) alerts ONCE on poll 2
+  // and does NOT repeat on polls 3/4 even after alertCooldownMs
+  const header = 'Netid State Recv-Q Send-Q Local Address:Port Peer Address:Port\n';
+  const baselineLines = header + 'tcp LISTEN 0 128 127.0.0.1:22 0.0.0.0:*\n';
+  const newListenerLines = header + 'tcp LISTEN 0 128 127.0.0.1:22 0.0.0.0:*\ntcp LISTEN 0 128 0.0.0.0:4444 0.0.0.0:* users:(("unknown",pid=999,fd=1))\n';
+
+  const withSsBaseline = (out) => async (cmd, args = []) => (cmd === 'ss' ? { stdout: out } : execOk(cmd, args));
+  const withSsNew = (out) => async (cmd, args = []) => (cmd === 'ss' ? { stdout: out } : execOk(cmd, args));
+
+  const genuineAlerts = [];
+  const gGenuine = createSecurityGuardian({ onAlert: (a) => genuineAlerts.push(a), execFileImpl: withSsBaseline(baselineLines), fsImpl: fsMock, home: '/tmp/x', pollMs: 100000, alertCooldownMs: 100 });
+  await gGenuine.runAudit(); // Poll 1: baseline
+  await gGenuine.runAudit({ execFileImpl: withSsNew(newListenerLines) }); // Poll 2: new listener appears
+  await gGenuine.runAudit({ execFileImpl: withSsNew(newListenerLines) }); // Poll 3: same listener
+  await gGenuine.runAudit({ execFileImpl: withSsNew(newListenerLines) }); // Poll 4: same listener
+
+  const newListenerAlerts = genuineAlerts.filter((a) => a.type === 'new-listener');
+  assert.equal(newListenerAlerts.length, 1, `genuine unexpected listener must alert ONCE, got ${newListenerAlerts.length} alerts`);
+  assert.ok(newListenerAlerts[0].detail.some((d) => d.includes('4444')), 'alert detail must include the port 4444');
+  gGenuine.stop();
+}
+
 // ---------- hardening: sshd, the rest of the kernel settings, the gateway, and the plan ----------
 {
   const { parseSshdConfig, parseSshdRules, sshFixCommand, checkSshHardening, buildHardeningPlan, planText } = await import('../security/hardening.mjs');

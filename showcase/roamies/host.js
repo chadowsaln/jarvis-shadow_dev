@@ -555,11 +555,11 @@
       return;
     }
     if (m.kind === 'say') { if (!ask || ask.bar) getAgent().say(m.text, { mood: m.mood ?? null }); } // the field leaves the bubble free
-    else if (m.kind === 'ask') openAsk(m);
+    else if (m.kind === 'ask') { openAsk(m); refreshHitRects(); }
     else if (m.kind === 'cancel_ask') { if (ask?.id === m.id) { ask.id = null; finishAsk(null); } }
     else if (m.kind === 'agent') onAgent(m.e);
     else if (m.kind === 'voice') { Roamie.voiceHud?.onMessage(m); onVoice(m); }
-    else if (m.kind === 'list') Roamie.ink?.reminders(m);
+    else if (m.kind === 'list') { Roamie.ink?.reminders(m); refreshHitRects(); setTimeout(refreshHitRects, 400); }
   };
 
   // ---------- Esc ----------

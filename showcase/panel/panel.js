@@ -1218,6 +1218,7 @@
   function connectionsPage() {
     const r = state.respan ?? {};
     const e = state.exa ?? {};
+    const g = state.gmail ?? {};
     const setRespan = (settings) => send({ type: 'panel_respan', settings });
     const respanLine = !r.enabled ? 'Off: nothing is recorded and nothing leaves this computer.'
       : r.ready ? `Connected. ${r.stats?.traces ? `${r.stats.traces} trace${r.stats.traces === 1 ? '' : 's'} so far this session.` : 'Traces are sent as you use JARVIS.'}`
@@ -1227,6 +1228,10 @@
     const exaLine = !e.enabled ? 'Off: the research tools say they are unavailable.'
       : e.configured ? `Ready${e.source === 'env' ? ' (key from the environment)' : ''}.`
         : 'No key saved yet: searching with Exa is unavailable.';
+    const gmailLine = !g.enabled ? 'Off: Gmail tools are disabled.'
+      : g.connected ? `Connected as ${g.email || 'Gmail'}.`
+        : g.clientSaved ? 'Client credentials saved. Click Connect Gmail to authorize.'
+          : 'Not configured: add a Desktop OAuth Client ID + Secret, then click Connect Gmail. Or set GMAIL_ACCESS_TOKEN / GMAIL_REFRESH_TOKEN in the environment.';
     return [
       group('Respan tracing', 'What each request did: model, provider, tokens, timing, tool calls and errors. Optional, and never needed for JARVIS to work.', null,
         toggle('Send traces to Respan', 'Off means nothing is recorded', r.enabled, () => setRespan({ enabled: !r.enabled }), 'respan'),
@@ -1266,6 +1271,29 @@
         el('p', { className: 'why wrap', textContent: exaLine }),
         el('p', { className: 'why wrap', textContent: 'A key is checked with one real search before it is saved. Research runs are paid per run, so JARVIS asks before starting one.' }),
         e.configured ? el('div', { className: 'links' }, link('Test connection', () => send({ type: 'panel_exatest' }), { k: 'exatest', aria: 'Run one small Exa search to test the key' })) : null),
+      group('Gmail', 'Email tools the agent can use: list, search, read, draft, send, and modify messages. Optional: without it the Gmail tools are unavailable.', null,
+        toggle('Use Gmail tools', 'Off means the Gmail tools say they are unavailable', g.enabled !== false, () => send({ type: 'panel_gmail', settings: { enabled: g.enabled === false } }), 'gmail'),
+        el('div', { className: 'setting' },
+          el('span', {}, 'Client ID', el('small', { textContent: g.clientSaved ? `Saved in ${where()}` : 'Desktop OAuth Client ID (required)' })),
+          el('span', { className: 'row-btns' },
+            link(ui.key === 'gmail' ? 'Cancel' : g.clientSaved ? 'Change' : 'Add', () => toggleKey('gmail'), { k: 'addkey:gmail', aria: g.clientSaved ? 'Change the Gmail Client ID' : 'Add a Gmail Client ID' }),
+            g.clientSaved && ui.key !== 'gmail' ? armed('Remove', 'Confirm', 'gmailkey-remove', 'gmailkey_remove', 'Remove Gmail OAuth credentials') : null)),
+        el('div', { className: 'keykinds', hidden: ui.key !== 'gmail', 'data-anim': 'key-gmail' },
+          el('div', { className: 'px field' }, el('input', { type: 'text', id: 'gmail-client-id', autocomplete: 'off', spellcheck: false, placeholder: 'Client ID', 'aria-label': 'Gmail Client ID', maxLength: 512 })),
+          el('div', { className: 'px field' }, el('input', { type: 'password', id: 'gmail-client-secret', autocomplete: 'off', spellcheck: false, placeholder: 'Client Secret', 'aria-label': 'Gmail Client Secret', maxLength: 512 })),
+          btn('Save', () => {
+            const clientId = document.getElementById('gmail-client-id')?.value.trim();
+            const clientSecret = document.getElementById('gmail-client-secret')?.value.trim();
+            if (!clientId || !clientSecret) return;
+            send({ type: 'panel_gmail_config', clientId, clientSecret });
+            closeKey();
+          }, { k: 'gmailkey-save', aria: 'Save Gmail Client ID and Secret' })),
+        el('p', { className: 'why wrap', textContent: gmailLine }),
+        el('p', { className: 'why wrap', textContent: 'Client credentials are saved locally. Connect Gmail opens a browser for OAuth consent; the refresh token is then stored. Alternatively, set GMAIL_ACCESS_TOKEN and GMAIL_REFRESH_TOKEN in the environment to skip OAuth.' }),
+        g.clientSaved ? el('div', { className: 'links' },
+          link('Connect Gmail', () => send({ type: 'panel_gmail_connect' }), { k: 'gmailconnect', aria: 'Open browser to authorize Gmail access' }),
+          link('Test connection', () => send({ type: 'panel_gmail_test' }), { k: 'gmailtest', aria: 'Verify Gmail connection works' }),
+          armed('Disconnect', 'Confirm', 'gmail-disconnect', 'gmail_disconnect', 'Disconnect Gmail')) : null),
     ];
   }
   // Wayland: the commands to bind to keys in the desktop's settings (no app may hold its own shortcuts there).
@@ -2051,8 +2079,10 @@
           { label: 'Desktop ready', sinceStart: new URLSearchParams(location.search).has('slow') ? 41200 : 2140, detail: null, bad: false },
         ],
       },
-    };
-    const q = new URLSearchParams(location.search);
+    // Gmail preview defaults
+    gmail: { enabled: true, configured: false, clientSaved: false, connected: false, email: '' },
+  };
+  const q = new URLSearchParams(location.search);
     // The talk key's words and whether its button is locked come from the sidekick's rules (talkkey.mjs), not a copy here.
     let talk = null;
     const talkNow = () => {

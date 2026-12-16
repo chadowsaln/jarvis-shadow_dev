@@ -1,6 +1,6 @@
 // The safety rules: what runs on its own, what needs a yes, what never runs. Run: npm test
 import assert from 'node:assert/strict';
-import { ASK, BLOCK, SAFE, checkDrawAction, checkLink, checkLinuxInputTarget, checkLiveScreenApp, checkOpen, checkRead, checkUrl, checkWrite, classifyCommand, isPrivateAddress, isYes, redactLiveEvent, splitCommand } from '../safety.mjs';
+import { ASK, BLOCK, SAFE, checkDrawAction, checkGmailAction, checkLink, checkLinuxInputTarget, checkLiveScreenApp, checkOpen, checkRead, checkUrl, checkWrite, classifyCommand, isPrivateAddress, isYes, redactLiveEvent, splitCommand } from '../safety.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import nodePath from 'node:path';
@@ -635,4 +635,53 @@ import { checkBrowserAction } from '../safety.mjs';
   assert.equal(b('data:text/html,x', { allowLocalhost: true }).decision, 'BLOCK', 'data: still blocked with allowLocalhost');
   console.log('checkBrowserAction allowLocalhost fix tests: passed');
 }
+
+// Gmail safety guardrails
+{
+  const g = checkGmailAction;
+  // BLOCK CRLF in header fields
+  assert.equal(g({ action: 'send', to: 'a@b.com\r\n', subject: 'Sub' }).level, BLOCK);
+  assert.equal(g({ action: 'send', to: 'a@b.com\n', subject: 'Sub' }).level, BLOCK);
+  assert.equal(g({ action: 'send', subject: 'Sub\r\n' }).level, BLOCK);
+  // BLOCK invalid email syntax
+  assert.equal(g({ action: 'send', to: 'not-an-email', subject: 'Sub' }).level, BLOCK);
+  assert.equal(g({ action: 'send', to: 'a@b.com', cc: 'bad-email', subject: 'Sub' }).level, BLOCK);
+  assert.equal(g({ action: 'draft', to: 'invalid', subject: 'Sub' }).level, BLOCK);
+  // BLOCK send with empty to
+  assert.equal(g({ action: 'send', to: '', subject: 'Sub' }).level, BLOCK);
+  // BLOCK send with empty subject
+  assert.equal(g({ action: 'send', to: 'a@b.com', subject: '' }).level, BLOCK);
+  assert.equal(g({ action: 'send', to: 'a@b.com', subject: '   ' }).level, BLOCK);
+  // BLOCK too many recipients (>20)
+  assert.equal(g({ action: 'send', to: Array(21).fill('a@b.com').join(','), subject: 'Sub' }).level, BLOCK);
+  assert.equal(g({ action: 'draft', to: Array(21).fill('a@b.com').join(','), subject: 'Sub' }).level, BLOCK);
+  // ASK for send with valid inputs
+  const sendRes = g({ action: 'send', to: 'a@b.com', cc: 'c@d.com', subject: 'Hello', body: 'World' });
+  assert.equal(sendRes.level, ASK);
+  assert.ok(sendRes.reason.includes('Send email to 2 recipient'));
+  assert.ok(sendRes.reason.includes('Subject: "Hello"'));
+  // ASK for draft
+  assert.equal(g({ action: 'draft', to: 'a@b.com', subject: 'Draft' }).level, ASK);
+  // ASK for modify with valid id and action
+  assert.equal(g({ action: 'modify', id: 'msg123', modifyAction: 'mark_read' }).level, ASK);
+  // BLOCK modify with invalid id format
+  assert.equal(g({ action: 'modify', id: 'sho', modifyAction: 'mark_read' }).level, BLOCK);
+  assert.equal(g({ action: 'modify', id: 'invalid@id', modifyAction: 'mark_read' }).level, BLOCK);
+  // BLOCK modify with disallowed action
+  assert.equal(g({ action: 'modify', id: 'validmsg123', modifyAction: 'delete_forever' }).level, BLOCK);
+  assert.equal(g({ action: 'modify', id: 'validmsg123', modifyAction: 'purge' }).level, BLOCK);
+  // SAFE for status/list/search/read
+  for (const act of ['status', 'list', 'search', 'read']) {
+    assert.equal(g({ action: act }).level, SAFE, `${act} should be safe`);
+  }
+  // BLOCK unknown action
+  assert.equal(g({ action: 'unknown' }).level, BLOCK);
+  console.log('checkGmailAction tests: passed');
+}
+
+if (failures.length) {
+  console.error('SAFETY TEST FAILURES:\n' + failures.join('\n'));
+  process.exit(1);
+}
+console.log('All safety tests passed.');
 

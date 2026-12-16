@@ -12,7 +12,7 @@ import { BROWSER_ACTIONS, browserDiscover, browserOpenUrl, browserStatusText, de
 import { EXA_SEARCH_TYPES, exaStatus, exaSearch, exaGetContents, exaFindSimilar, exaResearch } from './exa.mjs';
 import { z } from 'zod';
 import { parseSipsSize, readProblem, rematch, sameBounds, shotFits, shotMap, shotProblem, snapRect, toScreen } from './pointing.mjs';
-import { ASK, BLOCK, checkAppTarget, checkBrowserAction, checkDiagnosticCommand, checkLinuxInputTarget, checkDrawAction, checkFetch, checkFileCreate, checkFileDelete, checkFileDest, checkFileRead, checkFileSource, checkOpen, checkRead, checkWrite, classifyCommand, DIAGNOSTIC_NAMES, isRiskyClick, isYes, riskyKind } from './safety.mjs';
+import { ASK, BLOCK, checkAppTarget, checkBrowserAction, checkDiagnosticCommand, checkGmailAction, checkLinuxInputTarget, checkDrawAction, checkFetch, checkFileCreate, checkFileDelete, checkFileDest, checkFileRead, checkFileSource, checkOpen, checkRead, checkWrite, classifyCommand, DIAGNOSTIC_NAMES, isRiskyClick, isYes, riskyKind } from './safety.mjs';
 import { CARDS, DrawArgs, LIMITS, checkDraw, createParts, createPhotos, describeParts, faviconFor, pickTextMatch, quizNote, resolveTargets } from './draw.mjs';
 import { plain } from './intro.mjs';
 import { linuxSession, seesPointer } from './platform.mjs';
@@ -2133,9 +2133,10 @@ A drawing stays until the user clears it or the window changes; your next drawin
         permission: kind === 'web_search'
           ? { level: 'observe', requiresApproval: false, description: 'Search the web' }
           : { level: 'observe', requiresApproval: false, description: 'Read a web page' },
-        execute: async (args) => {
+        execute: async (args, ctx) => {
+          const execCtx = ctx?.signal ? ctx : { ...(ctx || {}), signal: new AbortController().signal };
           try {
-            const r = await tool.execute(args);
+            const r = await tool.execute(args, execCtx);
             if (kind === 'web_search') ui({ kind: 'browser', action: 'search', query: String(args?.query || ''), results: r?.results || [], count: (r?.results || []).length, at: Date.now() });
             else ui({ kind: 'browser', action: 'read', url: String(args?.url || r?.url || ''), title: r?.title || '', text: String(r?.text || r?.markdown || '').slice(0, 1200), truncated: !!r?.truncated, at: Date.now() });
             return r;
@@ -3586,6 +3587,116 @@ A drawing stays until the user clears it or the window changes; your next drawin
         workspace.setOrbAnchor(anchor);
         ui({ kind: 'spatial_hud', type: 'control', action: 'orb_anchor', orbAnchor: anchor });
         return `JARVIS orb anchor set to ${anchor}.`;
+      },
+    },
+
+    // ---------- Gmail tools ----------
+    {
+      name: 'gmail_status',
+      description: `Check whether Gmail API is configured and available in JARVIS V2 (observe, read-only). Returns enabled/configured status, whether credentials are saved or from env, and the authenticated email address if available.`,
+      parameters: z.object({}),
+      permission: { level: 'observe', requiresApproval: false, description: 'Check Gmail provider configuration/status' },
+      execute: async () => {
+        const { gmailStatus } = await import('./gmail.mjs');
+        const st = gmailStatus({});
+        ui({ kind: 'gmail', action: 'status', configured: st.configured, email: st.email, at: Date.now() });
+        return st;
+      },
+    },
+    {
+      name: 'gmail_list',
+      description: `List Gmail messages (observe-only). Supports query (Gmail search syntax), labelIds filter, and maxResults (1-500, default 10). Returns message IDs, thread IDs, and snippets. Use gmail_read to get full message content.`,
+      parameters: z.object({
+        query: z.string().max(2000).optional().describe('Gmail search query (e.g. "from:me is:unread", "subject:invoice").'),
+        labelIds: z.array(z.string()).optional().describe('Label IDs to filter by (e.g. ["INBOX", "UNREAD"]).'),
+        maxResults: z.number().int().min(1).max(500).optional().describe('Maximum messages to return (1-500, default 10).'),
+      }),
+      permission: { level: 'observe', requiresApproval: false, description: 'List Gmail messages' },
+      execute: async ({ query = '', labelIds = [], maxResults = 10 }, ctx) => {
+        const { gmailListMessages } = await import('./gmail.mjs');
+        return gmailListMessages({ query, labelIds, maxResults }, { fetchImpl: ctx?.fetchImpl, signal: ctx?.signal, timeoutMs: ctx?.timeoutMs, env: ctx?.env });
+      },
+    },
+    {
+      name: 'gmail_search',
+      description: `Search Gmail messages (observe-only). Alias for gmail_list with search query emphasis. Supports full Gmail search syntax. Returns message IDs, thread IDs, and snippets.`,
+      parameters: z.object({
+        query: z.string().min(1).max(2000).describe('Gmail search query (e.g. "from:boss has:attachment", "newer_than:7d").'),
+        labelIds: z.array(z.string()).optional().describe('Label IDs to filter by.'),
+        maxResults: z.number().int().min(1).max(500).optional().describe('Maximum messages to return (1-500, default 10).'),
+      }),
+      permission: { level: 'observe', requiresApproval: false, description: 'Search Gmail messages' },
+      execute: async ({ query, labelIds = [], maxResults = 10 }, ctx) => {
+        const { gmailSearchMessages } = await import('./gmail.mjs');
+        return gmailSearchMessages({ query, labelIds, maxResults }, { fetchImpl: ctx?.fetchImpl, signal: ctx?.signal, timeoutMs: ctx?.timeoutMs, env: ctx?.env });
+      },
+    },
+    {
+      name: 'gmail_read',
+      description: `Read a full Gmail message (observe-only). Returns headers (from, to, cc, subject, date, message-id, in-reply-to, references), body (text/plain preferred, fallback to stripped text/html clipped to maxChars), and attachment metadata (filename, mimeType, size).`,
+      parameters: z.object({
+        id: z.string().min(4).max(128).regex(/^[A-Za-z0-9_-]+$/).describe('Gmail message ID.'),
+        maxChars: z.number().int().min(200).max(50000).optional().describe('Max body characters (200-50000, default 8000).'),
+      }),
+      permission: { level: 'observe', requiresApproval: false, description: 'Read a Gmail message' },
+      execute: async ({ id, maxChars = 8000 }, ctx) => {
+        const { gmailReadMessage } = await import('./gmail.mjs');
+        return gmailReadMessage({ id, maxChars }, { fetchImpl: ctx?.fetchImpl, signal: ctx?.signal, timeoutMs: ctx?.timeoutMs, env: ctx?.env });
+      },
+    },
+    {
+      name: 'gmail_draft',
+      description: `Create a Gmail draft (trusted, requires approval). Validates recipients, subject, and body via safety check. Does NOT send. Use gmail_send to send.`,
+      parameters: z.object({
+        to: z.string().max(2000).optional().describe('Comma-separated To recipients.'),
+        cc: z.string().max(2000).optional().describe('Comma-separated CC recipients.'),
+        bcc: z.string().max(2000).optional().describe('Comma-separated BCC recipients.'),
+        subject: z.string().max(500).optional().describe('Email subject.'),
+        body: z.string().max(100000).describe('Email body (plain text).'),
+        threadId: z.string().optional().describe('Thread ID to reply to.'),
+        inReplyTo: z.string().optional().describe('Message-ID to reply to.'),
+      }),
+      permission: { level: 'trusted', requiresApproval: true, description: 'Create a Gmail draft' },
+      execute: async ({ to, cc, bcc, subject, body, threadId, inReplyTo }, ctx) => {
+        const { gmailCreateDraft } = await import('./gmail.mjs');
+        const check = checkGmailAction({ action: 'draft', to, cc, bcc, subject, body });
+        if (check.level !== 'ask') throw new Error(check.reason || 'Draft blocked by safety');
+        return gmailCreateDraft({ to, cc, bcc, subject, body, threadId, inReplyTo }, { fetchImpl: ctx?.fetchImpl, signal: ctx?.signal, timeoutMs: ctx?.timeoutMs, env: ctx?.env });
+      },
+    },
+    {
+      name: 'gmail_send',
+      description: `Send a Gmail message (sensitive, requires approval). VALIDATES ALL RECIPIENTS AND SUBJECT via safety check. SHOW THE EXACT TEXT (to, cc, bcc, subject, body) TO THE USER AND WAIT FOR APPROVAL BEFORE CALLING. Max 20 total recipients. No permanent delete scope.`,
+      parameters: z.object({
+        to: z.string().min(1).max(2000).describe('Comma-separated To recipients (required).'),
+        cc: z.string().max(2000).optional().describe('Comma-separated CC recipients.'),
+        bcc: z.string().max(2000).optional().describe('Comma-separated BCC recipients.'),
+        subject: z.string().min(1).max(500).describe('Email subject (required).'),
+        body: z.string().max(100000).describe('Email body (plain text).'),
+        threadId: z.string().optional().describe('Thread ID to reply to.'),
+        inReplyTo: z.string().optional().describe('Message-ID to reply to.'),
+      }),
+      permission: { level: 'sensitive', requiresApproval: true, description: 'Send a Gmail message' },
+      execute: async ({ to, cc, bcc, subject, body, threadId, inReplyTo }, ctx) => {
+        const { gmailSendMessage } = await import('./gmail.mjs');
+        const check = checkGmailAction({ action: 'send', to, cc, bcc, subject, body });
+        if (check.level !== 'ask') throw new Error(check.reason || 'Send blocked by safety');
+        return gmailSendMessage({ to, cc, bcc, subject, body, threadId, inReplyTo }, { fetchImpl: ctx?.fetchImpl, signal: ctx?.signal, timeoutMs: ctx?.timeoutMs, env: ctx?.env });
+      },
+    },
+    {
+      name: 'gmail_modify',
+      description: `Modify a Gmail message (trusted, requires approval). Reversible actions only: mark_read, mark_unread, archive, star, unstar, trash. No permanent delete.`,
+      parameters: z.object({
+        id: z.string().min(4).max(128).regex(/^[A-Za-z0-9_-]+$/).describe('Gmail message ID.'),
+        action: z.enum(['mark_read', 'mark_unread', 'archive', 'star', 'unstar', 'trash']).describe('Action to perform (reversible only).'),
+      }),
+      permission: { level: 'trusted', requiresApproval: true, description: 'Modify a Gmail message' },
+      execute: async ({ id, action }, ctx) => {
+        const { gmailModifyMessage } = await import('./gmail.mjs');
+        const check = checkGmailAction({ action: 'modify', id, modifyAction: action });
+        if (check.level !== 'ask') throw new Error(check.reason || 'Modify blocked by safety');
+        return gmailModifyMessage({ id, action }, { fetchImpl: ctx?.fetchImpl, signal: ctx?.signal, timeoutMs: ctx?.timeoutMs, env: ctx?.env });
       },
     },
   ];

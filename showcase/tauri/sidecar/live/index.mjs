@@ -8,10 +8,11 @@
 // - stop() is idempotent and always tears down every subsystem in reverse order even if one throws.
 
 import { resolveToolSchema } from '@kenkaiiii/gg-ai';
+import { execFile } from 'node:child_process';
 import { createScreenStream, normalizeScreenMode, probeScreenStream, clearScreenToken as clearScreenTokenDefault } from './screen-stream.mjs';
 import { LiveCallSession } from './live-call.mjs';
 import { LIVE_CALL_MODELS, buildLiveCallInstruction } from './live-protocol.mjs';
-import { createLiveAudioBridge, detectLinuxAec } from './audio-bridge.mjs';
+import { createLiveAudioBridge, detectLinuxAec, selectPreferredInputSource } from './audio-bridge.mjs';
 import { createLiveLinuxPlayer } from '../player-linux.mjs';
 import { createPrivacyGuard } from './privacy-guard.mjs';
 import { createLiveToolBridge, toGeminiLiveDeclarationsAsync } from './tool-bridge.mjs';
@@ -146,6 +147,8 @@ export function createLiveCallController({
   getStrictPrivacy = () => false,
   onActiveChange = () => {},
   log = () => {},
+  // Echo guard configuration: 'auto' | 'strict' | 'off' (also JARVIS_LIVE_ECHO_GUARD env var)
+  echoGuard = process.env.JARVIS_LIVE_ECHO_GUARD || 'auto',
   // Injectable factories for unit/integration testing:
   probeScreenStreamImpl = probeScreenStream,
   clearScreenTokenImpl = clearScreenTokenDefault,
@@ -154,6 +157,7 @@ export function createLiveCallController({
   createLivePlayerImpl = createLiveLinuxPlayer,
   createAudioBridgeImpl = createLiveAudioBridge,
   detectAecImpl = detectLinuxAec,
+  selectPreferredInputSourceImpl = selectPreferredInputSource,
   createPrivacyGuardImpl = createPrivacyGuard,
   createToolBridgeImpl = createLiveToolBridge,
   toGeminiLiveDeclarationsAsyncImpl = toGeminiLiveDeclarationsAsync,
@@ -537,6 +541,7 @@ export function createLiveCallController({
         session: liveSession,
         player,
         screenStream,
+        echoGuard,
         onLevel: ({ source, level }) => {
           const now = Date.now();
           const key = source === 'model' ? 'model' : 'mic';
@@ -575,6 +580,21 @@ export function createLiveCallController({
         .then((aecInfo) => {
           if (!aecInfo || state === 'idle' || state === 'stopping') return;
           audioBridge?.setAec?.(aecInfo);
+        })
+        .then(() => {
+          // Probe for preferred input source (echo-cancel or monitor) for logging
+          return new Promise((resolve) => {
+            execFile('pactl', ['list', 'short', 'sources'], { timeout: 1500 }, (err, stdout) => {
+              if (!err && stdout) {
+                const preferred = selectPreferredInputSourceImpl(String(stdout));
+                if (preferred) {
+                  log('live_audio', { msg: 'preferred_input_source', source: preferred.name, index: preferred.index, isEchoCancel: preferred.isEchoCancel });
+                  emit({ kind: 'live_call', type: 'audio_source', source: preferred.name, index: preferred.index, isEchoCancel: preferred.isEchoCancel });
+                }
+              }
+              resolve();
+            });
+          });
         })
         .catch(() => {});
     }

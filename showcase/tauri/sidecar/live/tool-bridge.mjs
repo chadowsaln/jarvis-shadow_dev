@@ -16,6 +16,8 @@ const ALLOWLIST_BASE = [
   // Spatial HUD floating workspace tools (tactical map, schematic/datasheet viewer, and layout/orb docking):
   // own transparent overlay windows only, safe in Live Call with NON_BLOCKING execution.
   'workspace_map', 'workspace_schematic', 'workspace_control',
+  // Gmail read-only tools (observe, no approval): status, list, search, read
+  'gmail_status', 'gmail_list', 'gmail_search', 'gmail_read',
 ];
 const DESKTOP = [
   'desktop_click', 'desktop_drag', 'desktop_scroll', 'desktop_type', 'desktop_key',
